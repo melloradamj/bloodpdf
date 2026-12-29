@@ -2881,6 +2881,47 @@ pub fn css_text_depends_on_viewport(css: str) -> bool {
     false
 }
 
+// Does the CSS text depend on the viewport's size: viewport units (vw, vh, vmin, vmax,
+// vi, vb and their s/l/d forms) or a media query on width, height, aspect-ratio or
+// orientation? (`@media print` alone does not.) Chrome lays a document wider than the page
+// out again on a wider viewport (shrink to fit), so such a document changes there.
+pub fn css_text_depends_on_viewport_size(css: str) -> bool {
+    let n = css.len()
+    let i: u64 = 0
+    while i + 1u64 < n {
+        let b = css.byte(i)
+        if b == '@' && i + 6u64 <= n && std.text.ascii_lower_str(css_slice(css, i, i + 6u64)) == "@media" {
+            let j = i + 6u64
+            while j < n && css.byte(j) != '{' && css.byte(j) != ';' {
+                j = j + 1u64
+            }
+            let prelude = std.text.ascii_lower_str(css_slice(css, i + 6u64, j))
+            if prelude.contains("width") || prelude.contains("height") || prelude.contains("aspect-ratio") || prelude.contains("orientation") {
+                return true
+            }
+            i = j
+            continue
+        }
+        if (b >= '0' && b <= '9') || b == '.' {
+            let j = i + 1u64
+            if j < n {
+                let c = css.byte(j) | 0x20u8
+                if (c == 's' || c == 'l' || c == 'd') && j + 1u64 < n {
+                    j = j + 1u64
+                }
+            }
+            if j + 1u64 < n && (css.byte(j) | 0x20u8) == 'v' {
+                let u = css.byte(j + 1u64) | 0x20u8
+                if u == 'w' || u == 'h' || u == 'i' || u == 'b' || u == 'm' {
+                    return true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
 pub fn parse_stylesheet_with_order_vp(css: str, start_order: u32, vw_pt: f64, vh_pt: f64) -> (Stylesheet, u32) {
     let clean = css_strip_comments(css)
     let rules: Vec<CssRule> = []

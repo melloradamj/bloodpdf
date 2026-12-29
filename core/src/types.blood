@@ -3462,6 +3462,10 @@ pub struct RenderOptions {
     // without text adds no strut unless it has inline padding or border. Quirks-mode style rules
     // (tables not inheriting fonts, body and cell margins) are the caller's CSS.
     pub quirks: bool = false
+    // Set by the engine: the document's CSS depends on the viewport's size (viewport units,
+    // width/height media queries). Chrome's shrink to fit lays such a document out again on a
+    // wider viewport, which re-evaluates them; bloodpdf keeps them, so the result may differ.
+    pub viewport_dependent: bool = false
 }
 
 pub fn RenderOptions.default() -> RenderOptions {

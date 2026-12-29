@@ -1699,6 +1699,20 @@ priv fn all_children_are_text_lines(b: LayoutBox) -> bool {
     true
 }
 
+// Lines with floats among them (a floated ::first-letter, a floated image in the text): a
+// paragraph too (place_text_block keeps each float with the lines beside it).
+priv fn children_are_lines_and_floats(b: LayoutBox, style_pool: StylePool) -> bool {
+    let has_line = false
+    for i in 0..b.children.len() {
+        if b.children[i].kind == BoxKind.TextLine {
+            has_line = true
+        } else if style_pool.styles[b.children[i].style_id.to_u64()].float == FloatKind.None {
+            return false
+        }
+    }
+    has_line
+}
+
 priv fn min_keep_height_for_next(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, max_cap: f64) -> f64 {
     if b.rect.h <= max_cap {
         return b.rect.h
@@ -2741,7 +2755,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
             is_multicol = box.extra_id != BOX_EXTRA_NONE
                 && box.extra_id.to_u64() < p.extras.len()
                 && p.extras[box.extra_id.to_u64()].mc_info.is_some()
-            all_text = all_children_are_text_lines(box)
+            all_text = children_are_lines_and_floats(box, p.style_pool)
             has_own_runs = box.run_len > 0u16
             if has_own_runs && box.children.is_empty() && kind == BoxKind.Block && box.run_len == 1u16 {
                 // A one-line block laid out as a single run at the top of its content box.
@@ -3018,8 +3032,38 @@ priv fn Paginator.place_text_block(
     fonts: FontRegistry,
     images: [DecodedImage],
 ) -> () {
-    let lines = std.mem.take(mut box.children)
+    let kids = std.mem.take(mut box.children)
+    let lines: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(kids.len())
+    let floats: Vec<LayoutBox> = []
+    for kb in move kids {
+        if kb.kind == BoxKind.TextLine {
+            lines.push(move kb)
+        } else {
+            floats.push(move kb)
+        }
+    }
     let total_lines = lines.len()
+    // A float goes with the first line beside it (it moves with that line); that line goes to the
+    // next page when the float does not fit below its top (float_need[j]: height from line j's top
+    // to the bottom of its floats). The paragraph may still break beside a float that fits.
+    let float_line: Vec<u64> = Vec.with_capacity<u64>(floats.len())
+    let float_need: Vec<f64> = Vec.with_capacity<f64>(total_lines)
+    for j in 0..total_lines {
+        float_need.push(0.0)
+    }
+    for fi in 0..floats.len() {
+        let f_top = floats[fi].rect.y
+        let f_bot = floats[fi].rect.y + floats[fi].rect.h
+        let li: u64 = 0
+        while li + 1u64 < total_lines && lines[li].rect.y + lines[li].rect.h <= f_top + 0.01 {
+            li = li + 1u64
+        }
+        float_line.push(li)
+        if total_lines > 0u64 {
+            float_need[li] = std.f64.max(float_need[li], f_bot - lines[li].rect.y)
+        }
+    }
+    let float_slots = wrap_box_slots(move floats)
     let line_slots = wrap_box_slots(move lines)
     let sid = box.style_id.to_u64()
     let orphans = std.num.max(1u64, p.style_pool.styles[sid].orphans.to_u64())
@@ -3046,7 +3090,7 @@ priv fn Paginator.place_text_block(
             let lh = if line_slots[idx + fit] is .Some(lb) { lb.rect.h } else { 0.0 }
             let is_final_line = idx + fit + 1u64 == total_lines
             let extra_bot = if is_final_line { end_bot } else { 0.0 }
-            if used + lh + extra_bot <= rem + 0.5 {
+            if used + std.f64.max(lh + extra_bot, float_need[idx + fit]) <= rem + 0.5 {
                 used = used + lh
                 fit = fit + 1u64
             } else {
@@ -3099,6 +3143,25 @@ priv fn Paginator.place_text_block(
         let slice_children: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(fit)
         let line_y = slice_y + slice_top_inset
         let lines_h = 0.0
+        // Floats paint before the lines' text (CSS 2.1 Appendix E)
+        for fi in 0..float_slots.len() {
+            let fl_i = float_line[fi]
+            if fl_i >= idx && fl_i < idx + fit && line_slots[fl_i] is .Some(anchor) {
+                let anchor_y = anchor.rect.y
+                let off = 0.0
+                for k in idx..fl_i {
+                    if line_slots[k] is .Some(lk) {
+                        off = off + lk.rect.h
+                    }
+                }
+                if std.mem.take(mut float_slots[fi]) is .Some(fl_box) {
+                    let fdy = (line_y + off) - anchor_y
+                    shift_box_tree_pools(mut fl_box, dx, fdy, mut p.run_pool, mut p.extras)
+                    record_subtree_metadata(mut p, fl_box, page_idx)
+                    slice_children.push(move fl_box)
+                }
+            }
+        }
         for k in 0..fit {
             if std.mem.take(mut line_slots[idx + k]) is .Some(line_box) {
                 let dy = line_y - line_box.rect.y

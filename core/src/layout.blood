@@ -176,6 +176,10 @@ priv struct LayoutState {
     // Widths measured over a long table's rows beyond the first batch (see TableColHint).
     col_hints: Vec<TableColHint> = []
     sid_font_cache: Vec<SidFontMetrics>
+    // ::first-line of a block whose first line is in its first block child (CSS Pseudo 4 §2.3):
+    // that child's node and the style of the block with the ::first-line
+    fl_target: u32 = 0xFFFF_FFFFu32
+    fl_origin_sid: u32 = 0
     edge_mru_a: BoxEdges
     edge_mru_a_id: u32
     edge_mru_b: BoxEdges
@@ -1805,6 +1809,13 @@ priv fn measure_node_intrinsic(
         let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
         pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing) + s.word_spacing
     }
+    // text-indent widens the first line (Blink adds it to the first line's max-content; a
+    // percentage resolves against zero here)
+    let indent_w = if s.text_indent > 0.0 { s.text_indent } else { 0.0 }
+    if has_inline_content {
+        cur_inline_max = cur_inline_max + indent_w
+        indent_w = 0.0
+    }
 
     let cid = state.dom.first_child(node_id)
     while cid != DOM_NONE {
@@ -1829,7 +1840,8 @@ priv fn measure_node_intrinsic(
                 }
                 pending_space_w = 0.0
                 cur_inline_min = std.f64.max(cur_inline_min, iw.min_w)
-                cur_inline_max = cur_inline_max + iw.max_w
+                cur_inline_max = cur_inline_max + iw.max_w + indent_w
+                indent_w = 0.0
                 has_inline_content = true
             }
             if had_trail_ws && has_inline_content {
@@ -1845,6 +1857,7 @@ priv fn measure_node_intrinsic(
                 continue
             }
             let ctag = state.dom.node_tag(cid)
+            let cs_float = state.styled.pool.styles[csid.to_u64()].float
             if ctag == "br" {
                 best_min = std.f64.max(best_min, cur_inline_min)
                 best_max = std.f64.max(best_max, cur_inline_max)
@@ -1852,6 +1865,13 @@ priv fn measure_node_intrinsic(
                 cur_inline_max = 0.0
                 has_inline_content = false
                 pending_space_w = 0.0
+                indent_w = 0.0
+            } else if cs_float != FloatKind.None {
+                // A float among inline content sits on the line beside it (Blink adds floats to
+                // the current line's max-content)
+                let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
+                cur_inline_min = std.f64.max(cur_inline_min, iw.min_w)
+                cur_inline_max = cur_inline_max + iw.max_w
             } else if is_inline_level_display(cs_disp) || is_replaced_tag(ctag) {
                 let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
                 if has_inline_content && pending_space_w > 0.0 {
@@ -1859,9 +1879,11 @@ priv fn measure_node_intrinsic(
                 }
                 pending_space_w = 0.0
                 cur_inline_min = std.f64.max(cur_inline_min, iw.min_w)
-                cur_inline_max = cur_inline_max + iw.max_w
+                cur_inline_max = cur_inline_max + iw.max_w + indent_w
+                indent_w = 0.0
                 has_inline_content = true
             } else {
+                indent_w = 0.0
                 best_min = std.f64.max(best_min, cur_inline_min)
                 best_max = std.f64.max(best_max, cur_inline_max)
                 cur_inline_min = 0.0
@@ -2699,6 +2721,9 @@ priv struct InlineAtom {
     // text gives the line box the block's strut (Blink LogicalLineBuilder: EnsureTextMetrics on
     // the line box state).
     root_text: bool = false
+    // Style the atom was made with (push_text_atoms), STYLE_NONE for other atoms: a ::first-line
+    // measures the atoms of the first line again with their first-line style
+    src_sid: u32 = 0xFFFF_FFFFu32
 }
 
 priv fn inline_has_chrome(s: ComputedStyle) -> bool {
@@ -3192,10 +3217,9 @@ priv fn push_text_atoms_impl(
             )
         }
     }
-    if reset_vertical_align {
-        for ai in start_atom_idx..atoms.len() {
-            atoms[ai].root_text = true
-        }
+    for ai in start_atom_idx..atoms.len() {
+        atoms[ai].root_text = reset_vertical_align
+        atoms[ai].src_sid = style_id
     }
     if span_chrome && atoms.len() > start_atom_idx {
         atoms[start_atom_idx].span_pad_left = pad_l
@@ -3868,6 +3892,183 @@ priv fn quirks_line_has_strut(atoms: [InlineAtom], ls: u64, le: u64, hard_brk: b
     hard_brk && !any_content
 }
 
+// ============================================================================
+// ::first-line (CSS Pseudo-Elements 4 §2.3)
+// ============================================================================
+
+priv fn str_list_eq(a: [str], b: [str]) -> bool {
+    a.len() == b.len() && for k in 0..a.len() {
+        if a[k] != b[k] {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+// The style a box with style `sid` takes on the first line of a block with style `bsid` (Blink
+// lays the first line out with each box's "first line style", which inherits from the
+// ::first-line style): the properties ::first-line sets (those allowed on it, with a value other
+// than the block's) replace those the box inherits from the block (where its value is the
+// block's). Text decorations and background are only drawn, they are not inherited.
+priv fn first_line_derive_sid(mut state: LayoutState, bsid: u32, sid: u32, mut cache: Map<u32, u32>) -> u32 {
+    if cache.lookup(sid) is .Some(v) {
+        return v
+    }
+    let b = state.styled.pool.styles[bsid.to_u64()]
+    let f = state.styled.pool.styles[b.first_line_sid.to_u64()]
+    let s = state.styled.pool.styles[sid.to_u64()].clone()
+    if f.color != b.color && s.color == b.color { s.color = f.color }
+    if !str_list_eq(f.font_family.view_of(), b.font_family.view_of()) && str_list_eq(s.font_family.view_of(), b.font_family.view_of()) {
+        s.font_family = f.font_family.clone()
+    }
+    if f.font_size != b.font_size && s.font_size == b.font_size { s.font_size = f.font_size }
+    if f.font_weight != b.font_weight && s.font_weight == b.font_weight { s.font_weight = f.font_weight }
+    if f.font_style != b.font_style && s.font_style == b.font_style { s.font_style = f.font_style }
+    if f.font_variant != b.font_variant && s.font_variant == b.font_variant { s.font_variant = f.font_variant }
+    if f.letter_spacing != b.letter_spacing && s.letter_spacing == b.letter_spacing { s.letter_spacing = f.letter_spacing }
+    if f.word_spacing != b.word_spacing && s.word_spacing == b.word_spacing { s.word_spacing = f.word_spacing }
+    if f.text_transform != b.text_transform && s.text_transform == b.text_transform { s.text_transform = f.text_transform }
+    let f_lh = (f.line_height, f.line_height_is_mult, f.line_height_is_normal)
+    let b_lh = (b.line_height, b.line_height_is_mult, b.line_height_is_normal)
+    let s_lh = (s.line_height, s.line_height_is_mult, s.line_height_is_normal)
+    if f_lh != b_lh && s_lh == b_lh {
+        s.line_height = f.line_height
+        s.line_height_is_mult = f.line_height_is_mult
+        s.line_height_is_normal = f.line_height_is_normal
+    }
+    if f.text_underline || f.text_line_through || f.text_overline {
+        s.text_underline = s.text_underline || f.text_underline
+        s.text_line_through = s.text_line_through || f.text_line_through
+        s.text_overline = s.text_overline || f.text_overline
+        s.text_decoration_color = f.text_decoration_color
+        s.text_decoration_style = f.text_decoration_style
+        s.text_decoration_thickness = f.text_decoration_thickness
+    }
+    if sid == bsid {
+        // the block's own text: the ::first-line box's background is drawn behind it
+        s.background_color = f.background_color
+    }
+    let out = state.styled.pool.intern(move s)
+    cache.insert(sid, out)
+    out
+}
+
+// `a` measured again with style `nsid` (its style on the first line).
+priv fn first_line_restyle_atom(mut state: LayoutState, mut fonts: FontRegistry, mut a: InlineAtom, nsid: u32, prev_text: str) -> () {
+    let os = state.styled.pool.styles[a.src_sid.to_u64()]
+    let s = state.styled.pool.styles[nsid.to_u64()]
+    let primary = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+    let old_primary = fonts.resolve(os.font_family, os.font_weight, os.font_style)
+    let num_set = style_numeric_set(s)
+    let num_prev = fonts.set_numeric_variant(primary, num_set)
+    let ascent = fonts.ascent_pt(primary, s.font_size)
+    let descent = -fonts.descent_pt(primary, s.font_size)
+    let lh = resolve_line_height_for_font(fonts, primary, s)
+    let fid = primary
+    match a.kind {
+        InlineAtomKind.Word { text } => {
+            let t2 = if s.text_transform == os.text_transform {
+                text.clone()
+            } else if s.text_transform == TextTransform.Capitalize {
+                capitalize_text_after(text, prev_text)
+            } else {
+                transform_text_locale(text, s.text_transform, s.lang)
+            }
+            if a.font_id != old_primary && !t2.is_empty() {
+                fid = resolve_word_run_font(fonts, primary, s, t2, 0u64)
+            }
+            a.width = fonts.measure_text_mut(fid, t2, s.font_size, s.letter_spacing) + word_nbsp_spacing(fonts, fid, t2, s.word_spacing)
+            if t2 != text {
+                a.kind = InlineAtomKind.Word { text: t2 }
+            }
+            if s.line_height_is_normal && fid != primary {
+                ascent = fonts.ascent_pt(fid, s.font_size)
+                descent = -fonts.descent_pt(fid, s.font_size)
+                lh = fonts.normal_line_height_pt(fid, s.font_size)
+            }
+        }
+        InlineAtomKind.Space { text, .. } => {
+            fid = fonts.resolve_for_codepoint_with_primary(primary, s.font_family, s.font_weight, s.font_style, 32u32)
+            let spaces: u64 = 0
+            for k in 0..text.len() {
+                if text.byte(k) == 32u8 { spaces = spaces + 1u64 }
+            }
+            a.width = fonts.measure_text(fid, text, s.font_size, s.letter_spacing) + s.word_spacing * spaces.to_f64()
+        }
+        InlineAtomKind.SoftBreak => {
+            if a.width > 0.0 {
+                fid = fonts.resolve_for_codepoint_with_primary(primary, s.font_family, s.font_weight, s.font_style, 45u32)
+                a.width = fonts.measure_text(fid, "-", s.font_size, s.letter_spacing)
+            }
+        }
+        InlineAtomKind.AtomicBox { .. } => {
+            let _ = fonts.set_numeric_variant(primary, num_prev)
+            return
+        }
+        InlineAtomKind.HardBreak | InlineAtomKind.Strut { .. } => ()
+    }
+    if num_prev != num_set {
+        let _ = fonts.set_numeric_variant(primary, num_prev)
+    }
+    a.font_id = fid
+    a.ascent = ascent
+    a.descent = descent
+    a.line_height = lh
+    a.props.font_size = s.font_size
+    a.props.color = if s.visibility == Visibility.Hidden { Color.transparent() } else { s.color }
+    a.props.letter_spacing = s.letter_spacing
+    a.props.word_spacing = s.word_spacing
+    a.props.text_underline = s.text_underline
+    a.props.text_line_through = s.text_line_through
+    a.props.text_overline = s.text_overline
+    a.props.num_set = num_set
+    if a.props.shadow_sid != STYLE_NONE { a.props.shadow_sid = nsid }
+    if a.span_style_id != STYLE_NONE || s.text_underline || s.text_line_through || s.text_overline {
+        a.span_style_id = nsid
+    }
+    if !a.has_span_chrome && !s.background_color.is_transparent() && s.background_color != os.background_color {
+        // the ::first-line background, as an inline box around the line's text
+        a.span_style_id = nsid
+        a.has_span_chrome = true
+    }
+    a.src_sid = nsid
+}
+
+// The atoms of a block's first line as laid out with the first-line style: a copy of the atoms
+// from the start, far enough to fill the first line (up to a forced break, or a little beyond
+// twice the line width).
+priv fn first_line_restyle_prefix(mut state: LayoutState, mut fonts: FontRegistry, atoms: [InlineAtom], bsid: u32, max_width: f64) -> Vec<InlineAtom> {
+    let out: Vec<InlineAtom> = []
+    let cache = Map.new<u32, u32>()
+    let total = 0.0
+    let prev_text = ""
+    for i in 0..atoms.len() {
+        let a = atoms[i].clone()
+        if total > 2.0 * max_width + 100.0 && (a.kind is InlineAtomKind.Space { .. }) {
+            break
+        }
+        let is_hard = a.kind is InlineAtomKind.HardBreak
+        if a.src_sid != STYLE_NONE && a.src_sid.to_u64() < state.styled.pool.styles.len() {
+            let nsid = first_line_derive_sid(mut state, bsid, a.src_sid, mut cache)
+            if nsid != a.src_sid {
+                first_line_restyle_atom(mut state, mut fonts, mut a, nsid, prev_text)
+            }
+        }
+        prev_text = match a.kind {
+            InlineAtomKind.Word { text } => text.clone()
+            InlineAtomKind.SoftBreak | InlineAtomKind.Strut { .. } => prev_text
+            _ => ""
+        }
+        total = total + a.width
+        out.push(move a)
+        if is_hard {
+            break
+        }
+    }
+    out
+}
+
 priv fn layout_inline_atoms(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -3894,6 +4095,7 @@ priv fn layout_inline_atoms_with_floats(
     let no_inline_floats: Vec<InlineFloat> = []
     layout_inline_atoms_floats_ex(
         mut state, mut fonts, move atoms_in, container_x, start_y, max_width, block_sid, floats, mut no_inline_floats,
+        STYLE_NONE, [],
     )
 }
 
@@ -3936,6 +4138,11 @@ priv fn layout_inline_atoms_floats_ex(
     block_sid: u32,
     floats_in: [FloatExclusion],
     mut in_floats: Vec<InlineFloat>,
+    // ::first-line: its style (STYLE_NONE: none), and when there is one, the atoms at the start of
+    // `atoms_in` as they are after the first line (`atoms_in` has them measured with the first-line
+    // style); they take the place of those not on the first line once it is broken
+    fl_sid: u32,
+    move fl_base: Vec<InlineAtom>,
 ) -> (Vec<LayoutBox>, f64) {
     if atoms_in.is_empty() {
         return ([], 0.0)
@@ -3960,6 +4167,17 @@ priv fn layout_inline_atoms_floats_ex(
     let block_descent = -fonts.descent_pt(block_font_id, block_style.font_size)
     let block_lh = resolve_line_height_for_font(fonts, block_font_id, block_style)
     let est_lh = std.f64.max(1.0, block_lh)
+    // The first line's strut comes from the ::first-line style (Blink: the line box's first-line style)
+    let has_fl = fl_sid != STYLE_NONE
+    let fl_style = if has_fl { state.styled.pool.styles[fl_sid.to_u64()] } else { block_style }
+    let fl_font_id = if has_fl { fonts.resolve(fl_style.font_family, fl_style.font_weight, fl_style.font_style) } else { block_font_id }
+    let fl_ascent = if has_fl { fonts.ascent_pt(fl_font_id, fl_style.font_size) } else { block_ascent }
+    let fl_descent = if has_fl { -fonts.descent_pt(fl_font_id, fl_style.font_size) } else { block_descent }
+    let fl_lh = if has_fl { resolve_line_height_for_font(fonts, fl_font_id, fl_style) } else { block_lh }
+    let block_est_lh = est_lh
+    if has_fl {
+        est_lh = std.f64.max(1.0, fl_lh)
+    }
     // The line height quirk (quirks.spec.whatwg.org §3.3, Blink LineHeightMode::kQuirk): a line
     // box starts without the block's strut; it gets it only from text of the block itself or from
     // a <br> on a line with nothing else. A list item keeps the strut on every line.
@@ -4018,6 +4236,9 @@ priv fn layout_inline_atoms_floats_ex(
                             break
                         }
                         rotate_atom_back(mut src_atoms, j, src_pos)
+                        if j < fl_base.len() {
+                            rotate_atom_back(mut fl_base, j, src_pos)
+                        }
                         src_pos = src_pos + 1u64
                         continue
                     }
@@ -4350,6 +4571,16 @@ priv fn layout_inline_atoms_floats_ex(
             line_ranges.push((line_start, line_end, hard_brk, band_l, band_w, probe_y, hard_brk_lh))
             probe_y = probe_y + max_lh_est
             line_idx = line_idx + 1u64
+            if line_idx == 1u64 && has_fl {
+                // The first line is broken: the atoms after it take their own style again
+                let k = src_pos
+                while k < fl_base.len() {
+                    src_atoms[k] = fl_base[k].clone()
+                    k = k + 1u64
+                }
+                fl_base = []
+                est_lh = block_est_lh
+            }
         }
         if line_float_wait {
             place_inline_floats_below(mut in_floats, mut fl_all, line_wait_upto, probe_y, container_x, max_width)
@@ -4387,6 +4618,8 @@ priv fn layout_inline_atoms_floats_ex(
     let (strut_asc_lead, strut_desc_lead) = blink_leading_space(block_is_ttf, block_lh, block_ascent, block_descent)
     let strut_top = block_ascent + strut_asc_lead
     let strut_bot = block_descent + strut_desc_lead
+    let (fl_asc_lead, fl_desc_lead) = blink_leading_space(fonts.is_truetype(fl_font_id), fl_lh, fl_ascent, fl_descent)
+    let block_strut = (strut_top, strut_bot, block_lh)
     let sub_shift_pt = bs_font_size * 0.2 + 0.75
     let super_shift_pt = -(bs_font_size / 3.0 + 0.75)
     // vertical-align: middle puts a box's midpoint half the parent's x-height above the baseline
@@ -4452,6 +4685,11 @@ priv fn layout_inline_atoms_floats_ex(
         }
         let is_last_line = (li + 1u64 == total_lines) || hard_brk
         let indent = if li == 0u64 { resolved_indent } else { 0.0 }
+        let (strut_top, strut_bot, block_lh) = if li == 0u64 && has_fl {
+            (fl_ascent + fl_asc_lead, fl_descent + fl_desc_lead, fl_lh)
+        } else {
+            block_strut
+        }
 
         // CSS 2.1 §10.8.1 + Blink CalculateLeadingSpace & inline_box_state.cc vertical-align expansion
         let line_w = 0.0
@@ -7764,6 +8002,8 @@ priv fn compute_block_setup(
         && state.dom.nodes[fc.to_u64()].kind == NodeKind.Text
 
     let can_fast_leaf = !has_parent_floats
+        && s.first_line_sid == 0u32
+        && state.fl_target != node_id
         && is_single_text_child
         && !has_before
         && !has_after
@@ -8837,9 +9077,35 @@ priv fn flush_block_frame_inline(
     }
     let flush_atoms = std.mem.take(mut frame.pending_inline)
     let in_floats = std.mem.take(mut frame.inline_floats)
+    // ::first-line: these atoms start the block's first line when no line or in-flow block came
+    // before; the ::first-line is the block's own or that of an ancestor whose first line it is
+    let fl_bsid = f_sid
+    if state.styled.pool.styles[f_sid.to_u64()].first_line_sid == 0u32 && state.fl_target == frame.node_id {
+        fl_bsid = state.fl_origin_sid
+    }
+    let fl_sid = if fl_bsid.to_u64() < state.styled.pool.styles.len() { state.styled.pool.styles[fl_bsid.to_u64()].first_line_sid } else { 0u32 }
+    let fl_base: Vec<InlineAtom> = []
+    if fl_sid != 0u32 && frame.children_boxes.len() == frame.float_boxes {
+        if state.fl_target == frame.node_id {
+            state.fl_target = DOM_NONE
+        }
+        let pre = first_line_restyle_prefix(mut state, mut fonts, flush_atoms.view_of(), fl_bsid, frame.setup.flow_w)
+        // the first line's strut: the block's own style on the first line
+        let fl_cache = Map.new<u32, u32>()
+        fl_sid = first_line_derive_sid(mut state, fl_bsid, f_sid, mut fl_cache)
+        fl_base = Vec.with_capacity<InlineAtom>(pre.len())
+        let k: u64 = 0
+        for a in move pre {
+            fl_base.push(flush_atoms[k].clone())
+            flush_atoms[k] = move a
+            k = k + 1u64
+        }
+    } else {
+        fl_sid = STYLE_NONE
+    }
     let (lines, lh) = layout_inline_atoms_floats_ex(
         mut state, mut fonts, move flush_atoms, frame.setup.content_x, frame.cursor_y, frame.setup.flow_w,
-        f_sid, frame.active_floats.view_of(), mut in_floats,
+        f_sid, frame.active_floats.view_of(), mut in_floats, fl_sid, move fl_base,
     )
     // Floats paint before the line boxes' inline content (CSS 2.1 Appendix E)
     for f in move in_floats {
@@ -8870,6 +9136,15 @@ priv fn inline_contains_block(state: LayoutState, node_id: u32, depth: u32) -> b
             let ctag = state.dom.node_tag(cid)
             if !is_skipped_tag(ctag) {
                 let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+                if cs.display != Display.None
+                    && cs.position != Position.Absolute
+                    && cs.position != Position.Fixed
+                    && cs.float != FloatKind.None
+                {
+                    // A float in an inline element (a floated ::first-letter in a link): the
+                    // block's line breaker places it (layout_split_inline_node)
+                    return true
+                }
                 if cs.display != Display.None
                     && cs.position != Position.Absolute
                     && cs.position != Position.Fixed
@@ -9365,6 +9640,16 @@ priv fn layout_block_step_children(
             eff_h = dims.1
         }
 
+        if frame.children_boxes.len() == frame.float_boxes {
+            // No line yet: the block's first line, and its ::first-line, may be in this child
+            let own_fl = state.styled.pool.styles[f_sid.to_u64()].first_line_sid != 0u32
+            if own_fl || state.fl_target == frame.node_id {
+                if own_fl {
+                    state.fl_origin_sid = f_sid
+                }
+                state.fl_target = cid
+            }
+        }
         if is_plain_block_element(state, cid) {
             frame.waiting_child = true
             frame.pending_cid = cid
@@ -12901,7 +13186,7 @@ priv fn try_layout_plain_table_cell(
         return .None
     }
     let s = state.styled.pool.styles[cell_sid.to_u64()]
-    if s.position != Position.Static
+    if s.first_line_sid != 0u32 || s.position != Position.Static
         || s.float != FloatKind.None
         || s.column_count > 1u32
         || !s.column_width.is_auto()
@@ -14478,6 +14763,8 @@ priv struct AnonFixupUndo {
     nodes_len: u64
     node_style_len: u64
     tag_pool_len: u64
+    // ::before text moved into the DOM text (first_letter_host_before)
+    text_buf_len: u64 = 0
     saved_nodes: Vec<(u32, DomNode)>
     saved_styles: Vec<(u32, u32)>
     // (node, original pseudo style id) of ::before / ::after moved to a host
@@ -14887,6 +15174,329 @@ priv fn contents_fixup_dom(mut dom: DomTree, mut styled: StyledTree, mut undo: A
     }
 }
 
+// ============================================================================
+// ::first-letter (CSS Pseudo-Elements 4 §2.2)
+// ============================================================================
+
+// Unicode punctuation of the classes Ps, Pe, Pi, Pf and Po: it goes with the first letter when
+// it comes before or right after it (Blink IsPunctuationForFirstLetter). Dashes (Pd) and
+// connectors (Pc) are no such punctuation.
+priv fn first_letter_is_punct(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return (cp >= 0x21u32 && cp <= 0x23u32) || (cp >= 0x25u32 && cp <= 0x2Au32)
+            || cp == 0x2Cu32 || cp == 0x2Eu32 || cp == 0x2Fu32 || cp == 0x3Au32 || cp == 0x3Bu32
+            || cp == 0x3Fu32 || cp == 0x40u32 || (cp >= 0x5Bu32 && cp <= 0x5Du32)
+            || cp == 0x7Bu32 || cp == 0x7Du32
+    }
+    cp == 0xA1u32 || cp == 0xA7u32 || cp == 0xABu32 || cp == 0xB6u32 || cp == 0xB7u32
+        || cp == 0xBBu32 || cp == 0xBFu32 || cp == 0x37Eu32 || cp == 0x387u32
+        || (cp >= 0x55Au32 && cp <= 0x55Fu32) || cp == 0x589u32 || cp == 0x5C0u32 || cp == 0x5C3u32
+        || cp == 0x5C6u32 || cp == 0x5F3u32 || cp == 0x5F4u32 || cp == 0x60Cu32 || cp == 0x60Du32
+        || cp == 0x61Bu32 || cp == 0x61Eu32 || cp == 0x61Fu32 || (cp >= 0x66Au32 && cp <= 0x66Du32)
+        || cp == 0x6D4u32 || cp == 0x964u32 || cp == 0x965u32 || cp == 0x970u32
+        || cp == 0x2016u32 || cp == 0x2017u32 || (cp >= 0x2018u32 && cp <= 0x201Fu32)
+        || (cp >= 0x2020u32 && cp <= 0x2027u32) || (cp >= 0x2030u32 && cp <= 0x203Eu32)
+        || (cp >= 0x2041u32 && cp <= 0x2043u32) || (cp >= 0x2045u32 && cp <= 0x2051u32)
+        || cp == 0x2053u32 || (cp >= 0x2055u32 && cp <= 0x205Eu32)
+        || cp == 0x207Du32 || cp == 0x207Eu32 || cp == 0x208Du32 || cp == 0x208Eu32
+        || (cp >= 0x2308u32 && cp <= 0x230Bu32) || cp == 0x2329u32 || cp == 0x232Au32
+        || (cp >= 0x2768u32 && cp <= 0x2775u32) || (cp >= 0x27E6u32 && cp <= 0x27EFu32)
+        || (cp >= 0x2E00u32 && cp <= 0x2E16u32 && cp != 0x2E17u32)
+        || (cp >= 0x2E18u32 && cp <= 0x2E19u32) || (cp >= 0x2E1Bu32 && cp <= 0x2E2Eu32)
+        || (cp >= 0x3001u32 && cp <= 0x3003u32) || (cp >= 0x3008u32 && cp <= 0x3011u32)
+        || (cp >= 0x3014u32 && cp <= 0x301Bu32) || (cp >= 0x301Du32 && cp <= 0x301Fu32)
+        || cp == 0x303Du32 || cp == 0x30FBu32
+        || (cp >= 0xFE10u32 && cp <= 0xFE19u32) || cp == 0xFE30u32
+        || (cp >= 0xFE35u32 && cp <= 0xFE48u32) || (cp >= 0xFE50u32 && cp <= 0xFE57u32)
+        || (cp >= 0xFE59u32 && cp <= 0xFE61u32)
+        || (cp >= 0xFF01u32 && cp <= 0xFF03u32) || (cp >= 0xFF05u32 && cp <= 0xFF0Au32)
+        || cp == 0xFF0Cu32 || cp == 0xFF0Eu32 || cp == 0xFF0Fu32 || cp == 0xFF1Au32 || cp == 0xFF1Bu32
+        || cp == 0xFF1Fu32 || cp == 0xFF20u32 || (cp >= 0xFF3Bu32 && cp <= 0xFF3Du32)
+        || cp == 0xFF5Bu32 || (cp >= 0xFF5Du32 && cp <= 0xFF65u32)
+}
+
+priv fn first_letter_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+// End of the code point at `i` and of the marks that join it (one typographic letter unit).
+priv fn first_letter_cluster_end(text: str, i: u64) -> u64 {
+    let (_, step) = layout_utf8_next(text, i)
+    let j = i + step
+    while j < text.len() {
+        let (cp, st) = layout_utf8_next(text, j)
+        if !(text_is_combining_mark(cp) || cp == 0x200Cu32 || cp == 0x200Du32 || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)) {
+            break
+        }
+        j = j + st
+    }
+    j
+}
+
+// Byte range of the first letter in `text` (Blink FirstLetterPseudoElement::FirstLetterLength):
+// leading white space stays out; punctuation before the letter, the letter (with its marks) and
+// punctuation right after it make the first letter. None when white space or the end comes
+// before a letter.
+priv fn first_letter_range(text: str) -> Option<(u64, u64)> {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n && first_letter_is_space(text.byte(i)) {
+        i = i + 1u64
+    }
+    let start = i
+    while i < n {
+        let (cp, _) = layout_utf8_next(text, i)
+        if !first_letter_is_punct(cp) {
+            break
+        }
+        i = first_letter_cluster_end(text, i)
+    }
+    if i >= n || first_letter_is_space(text.byte(i)) {
+        return .None
+    }
+    i = first_letter_cluster_end(text, i)
+    while i < n {
+        let (cp, _) = layout_utf8_next(text, i)
+        if !first_letter_is_punct(cp) {
+            break
+        }
+        i = first_letter_cluster_end(text, i)
+    }
+    .Some((start, i))
+}
+
+// Box kinds that hold a first line, so a ::first-letter or ::first-line (CSS Pseudo 4 §2.1:
+// block containers).
+priv fn is_first_line_container(d: Display) -> bool {
+    d == Display.Block || d == Display.ListItem || d == Display.FlowRoot || d == Display.InlineBlock
+        || d == Display.TableCell || d == Display.TableCaption
+}
+
+// The first-letter search (Blink FirstLetterPseudoElement::FirstLetterTextLayoutObject):
+// FL_FOUND with the text node in `found`, FL_NONE when the subtree has no text (go on with the
+// next sibling), FL_STOP when something else comes first (an atomic inline, a line break, ...).
+priv const FL_NONE: u8 = 0u8
+priv const FL_FOUND: u8 = 1u8
+priv const FL_STOP: u8 = 2u8
+
+priv fn first_letter_find_text(
+    mut dom: DomTree,
+    mut styled: StyledTree,
+    mut undo: AnonFixupUndo,
+    anon_tag: u16,
+    node: u32,
+    depth: u32,
+    mut found: u32,
+) -> u8 {
+    if depth >= 64u32 {
+        return FL_STOP
+    }
+    // Generated content before the element's own content: its letter comes first
+    let bh = first_letter_host_before(mut dom, mut styled, mut undo, anon_tag, node)
+    if bh == FL_STOP {
+        return FL_STOP
+    }
+    let c = dom.nodes[node.to_u64()].first_child
+    while c != DOM_NONE {
+        let cn = dom.nodes[c.to_u64()]
+        if cn.kind == NodeKind.Text {
+            let t = dom.node_text(c)
+            let blank = for k in 0..t.len() {
+                if !first_letter_is_space(t.byte(k)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !blank {
+                found = c
+                return FL_FOUND
+            }
+        } else if cn.kind == NodeKind.Element {
+            if cn.is_svg {
+                return FL_STOP
+            }
+            let tag = dom.node_tag(c)
+            if !is_skipped_tag(tag) && c.to_u64() < styled.node_style.len() {
+                let cs = styled.pool.styles[styled.node_style_id(c).to_u64()]
+                if cs.display != Display.None && cs.position != Position.Absolute && cs.position != Position.Fixed
+                    && cs.float == FloatKind.None
+                {
+                    if tag == "br" || tag == "wbr" || is_replaced_elem(tag, false) || is_form_control_tag(tag) {
+                        return FL_STOP
+                    }
+                    let r = if cs.display == Display.Inline {
+                        first_letter_find_text(mut dom, mut styled, mut undo, anon_tag, c, depth + 1u32, mut found)
+                    } else if (cs.display == Display.Block || cs.display == Display.ListItem) && cs.first_letter_sid == 0u32 {
+                        // the first line of a block container can be in its first block child
+                        first_letter_find_text(mut dom, mut styled, mut undo, anon_tag, c, depth + 1u32, mut found)
+                    } else {
+                        FL_STOP
+                    }
+                    if r != FL_NONE {
+                        return r
+                    }
+                }
+            }
+        }
+        c = dom.nodes[c.to_u64()].next_sibling
+    }
+    FL_NONE
+}
+
+// A ::before with text before the first letter: it becomes an element of its own here (with
+// the text in the DOM text), so that its first letter can be split off like any other text.
+// FL_STOP when the ::before has content that is no text known before layout (counters).
+priv fn first_letter_host_before(mut dom: DomTree, mut styled: StyledTree, mut undo: AnonFixupUndo, anon_tag: u16, node: u32) -> u8 {
+    let .Some(ps_sid) = styled.before_style_id(node) else {
+        return FL_NONE
+    }
+    let ps = styled.pool.styles[ps_sid.to_u64()].clone()
+    if !ps.has_content || ps.display == Display.None || ps.position == Position.Absolute || ps.position == Position.Fixed
+        || ps.float != FloatKind.None
+    {
+        return FL_NONE
+    }
+    if ps.display != Display.Inline {
+        return FL_STOP
+    }
+    for ti in 0..ps.content.len() {
+        match ps.content[ti] {
+            ContentToken.Text { .. } | ContentToken.Attr { .. } => ()
+            _ => return FL_STOP
+        }
+    }
+    let txt = eval_pseudo_content(dom, ps.content.view_of(), node)
+    if txt.is_empty() {
+        return FL_NONE
+    }
+    let hs = ps.clone()
+    hs.has_content = false
+    hs.content = []
+    let hsid = styled.pool.intern(move hs)
+    let h = dom.nodes.len().to_u32()
+    let t = h + 1u32
+    let first = dom.nodes[node.to_u64()].first_child
+    let ds = dom.text_buf.len().to_u32()
+    dom.text_buf.push(txt)
+    dom.nodes.push(DomNode {
+        parent: node
+        first_child: t
+        next_sibling: first
+        data_start: 0u32
+        data_len: 0u32
+        tag_id: anon_tag
+        kind: NodeKind.Element
+        is_svg: false
+    })
+    dom.nodes.push(DomNode {
+        parent: h
+        first_child: DOM_NONE
+        next_sibling: DOM_NONE
+        data_start: ds
+        data_len: dom.text_buf.len().to_u32() - ds
+        tag_id: 0u16
+        kind: NodeKind.Text
+        is_svg: false
+    })
+    styled.node_style.push(hsid)
+    styled.node_style.push(hsid)
+    anon_save_node(mut undo, dom, node)
+    dom.nodes[node.to_u64()].first_child = h
+    let dead = ps.clone()
+    dead.display = Display.None
+    let dead_sid = styled.pool.intern(move dead)
+    styled.before_styles.insert(node, dead_sid)
+    if node.to_u64() < undo.nodes_len {
+        undo.saved_before.push((node, ps_sid))
+    }
+    FL_NONE
+}
+
+// Style of the first-letter box: the ::first-letter style (which inherits from the block, or its
+// ::first-line) with the inherited properties it does not set taken from the inline element the
+// letter is in, as Blink computes it with that element as parent. It is inline, or a block when
+// it floats (CSS Pseudo 4 §2.2.1).
+priv fn first_letter_box_style(styled: StyledTree, block_sid: u32, container_sid: u32) -> ComputedStyle {
+    let bs = styled.pool.styles[block_sid.to_u64()]
+    let fs = styled.pool.styles[bs.first_letter_sid.to_u64()].clone()
+    if container_sid != block_sid {
+        let ps = if bs.first_line_sid != 0u32 { styled.pool.styles[bs.first_line_sid.to_u64()] } else { bs }
+        let cs = styled.pool.styles[container_sid.to_u64()]
+        if fs.color == ps.color { fs.color = cs.color }
+        if str_list_eq(fs.font_family.view_of(), ps.font_family.view_of()) { fs.font_family = cs.font_family.clone() }
+        if fs.font_weight == ps.font_weight { fs.font_weight = cs.font_weight }
+        if fs.font_style == ps.font_style { fs.font_style = cs.font_style }
+        if fs.font_variant == ps.font_variant { fs.font_variant = cs.font_variant }
+        if fs.letter_spacing == ps.letter_spacing { fs.letter_spacing = cs.letter_spacing }
+        if fs.word_spacing == ps.word_spacing { fs.word_spacing = cs.word_spacing }
+        if fs.text_transform == ps.text_transform { fs.text_transform = cs.text_transform }
+    }
+    fs.display = if fs.float != FloatKind.None { Display.Block } else { Display.Inline }
+    fs.position = Position.Static
+    fs
+}
+
+// Splits the first letter of block `block` off its text into an element of its own (the
+// ::first-letter box, Blink's LayoutTextFragment + first-letter LayoutInline/float).
+priv fn first_letter_fixup(mut dom: DomTree, mut styled: StyledTree, mut undo: AnonFixupUndo, anon_tag: u16, block: u32) -> () {
+    let found = DOM_NONE
+    if first_letter_find_text(mut dom, mut styled, mut undo, anon_tag, block, 0u32, mut found) != FL_FOUND {
+        return
+    }
+    let tn = dom.nodes[found.to_u64()]
+    let text = dom.node_text(found)
+    let .Some((ls, le)) = first_letter_range(text) else {
+        return
+    }
+    let container = tn.parent
+    let fstyle = first_letter_box_style(styled, styled.node_style_id(block), styled.node_style_id(container))
+    let fsid = styled.pool.intern(move fstyle)
+    let e = dom.nodes.len().to_u32()
+    let lt = e + 1u32
+    let rest_len = text.len() - le
+    let rest = if rest_len > 0u64 { e + 2u32 } else { DOM_NONE }
+    dom.nodes.push(DomNode {
+        parent: container
+        first_child: lt
+        next_sibling: if rest != DOM_NONE { rest } else { tn.next_sibling }
+        data_start: 0u32
+        data_len: 0u32
+        tag_id: anon_tag
+        kind: NodeKind.Element
+        is_svg: false
+    })
+    dom.nodes.push(DomNode {
+        parent: e
+        first_child: DOM_NONE
+        next_sibling: DOM_NONE
+        data_start: tn.data_start + ls.to_u32()
+        data_len: (le - ls).to_u32()
+        tag_id: tn.tag_id
+        kind: NodeKind.Text
+        is_svg: false
+    })
+    styled.node_style.push(fsid)
+    styled.node_style.push(fsid)
+    if rest != DOM_NONE {
+        dom.nodes.push(DomNode {
+            parent: container
+            first_child: DOM_NONE
+            next_sibling: tn.next_sibling
+            data_start: tn.data_start + le.to_u32()
+            data_len: rest_len.to_u32()
+            tag_id: tn.tag_id
+            kind: NodeKind.Text
+            is_svg: false
+        })
+        styled.node_style.push(styled.node_style_id(found))
+    }
+    // The text node keeps the white space before the letter
+    anon_save_node(mut undo, dom, found)
+    dom.nodes[found.to_u64()].data_len = ls.to_u32()
+    dom.nodes[found.to_u64()].next_sibling = e
+}
+
 // Runs the fixup over the whole DOM. The new wrappers are appended to `dom.nodes`, so the
 // loop reaches them too (an anonymous row gets its anonymous cells). The returned record can
 // undo the change (needed when the DOM goes back to the streaming parser). Only parents from
@@ -14896,6 +15506,7 @@ priv fn anon_fixup_dom(mut dom: DomTree, mut styled: StyledTree, first_parent: u
         nodes_len: dom.nodes.len()
         node_style_len: styled.node_style.len()
         tag_pool_len: dom.tag_pool.len()
+        text_buf_len: dom.text_buf.len()
         saved_nodes: []
         saved_styles: []
         saved_before: []
@@ -14938,6 +15549,29 @@ priv fn anon_fixup_dom(mut dom: DomTree, mut styled: StyledTree, first_parent: u
             }
         }
         i = i + 1u64
+    }
+    // ::first-letter boxes (after the anonymous boxes: they go where the letter's text now is)
+    let end = dom.nodes.len()
+    let j: u64 = first_parent
+    while j < end {
+        let nj = dom.nodes[j]
+        if nj.kind == NodeKind.Element && !nj.is_svg && j < styled.node_style.len() {
+            let js = styled.pool.styles[styled.node_style[j].to_u64()]
+            if js.first_letter_sid != 0u32 && is_first_line_container(js.display) {
+                if !tag_ready {
+                    if dom.tag_pool.is_empty() || !dom.tag_pool[0].is_empty() {
+                        anon_tag = dom.tag_pool.len().to_u16()
+                        dom.tag_pool.push("")
+                    }
+                    while styled.node_style.len() < dom.nodes.len() {
+                        styled.node_style.push(0u32)
+                    }
+                    tag_ready = true
+                }
+                first_letter_fixup(mut dom, mut styled, mut undo, anon_tag, j.to_u32())
+            }
+        }
+        j = j + 1u64
     }
     undo
 }
@@ -14996,6 +15630,9 @@ priv fn anon_fixup_undo(
     }
     if dom.tag_pool.len() > undo.tag_pool_len {
         dom.tag_pool.truncate(undo.tag_pool_len)
+    }
+    if dom.text_buf.len() > undo.text_buf_len {
+        dom.text_buf = dom.text_buf[0..undo.text_buf_len].clone()
     }
 }
 

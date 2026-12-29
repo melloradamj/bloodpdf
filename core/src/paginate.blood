@@ -122,6 +122,19 @@ priv struct Paginator {
     abs_cb_page: u32
     abs_cb_y: f64
     abs_cb_orig_y: f64
+    // Absolutely positioned boxes whose containing block is a block being fragmented are held
+    // here until that block has been placed (abs_cb_token names it), then put on the page where
+    // their offset falls (CSS Fragmentation 3 §6: out-of-flow boxes fragment with their block).
+    abs_cb_token: u32
+    abs_next_token: u32
+    abs_pending: Vec<PendingAbsPiece>
+    // Space the box being placed must leave after its last fragment: the block-end border and
+    // padding of the ancestors it is the last child of (Blink keeps block-end decorations with
+    // the last piece of content instead of leaving them alone on the next page).
+    end_reserve: f64
+    // The current page was started by a forced break: the next box keeps its top margin
+    // (CSS Fragmentation 3 §5.2; margins after unforced breaks are truncated).
+    after_forced_break: bool
     depth: u32
     root_dir: Direction
     canvas_bg: Color
@@ -445,6 +458,11 @@ priv fn Paginator.new(
         abs_cb_page: 0u32
         abs_cb_y: orig_y
         abs_cb_orig_y: 0.0
+        abs_cb_token: 0u32
+        abs_next_token: 0u32
+        abs_pending: []
+        end_reserve: 0.0
+        after_forced_break: false
         depth: 0u32
         root_dir
         canvas_bg: Color.transparent()
@@ -1042,6 +1060,7 @@ priv fn Paginator.advance_page_with_name(mut p: Paginator, page_name: str) -> ()
     p.cur_page_committed = false
     p.cursor_y = 0.0
     p.page_is_empty = true
+    p.after_forced_break = false
 }
 
 priv fn Paginator.advance_page(mut p: Paginator) -> () {
@@ -1099,9 +1118,11 @@ priv fn Paginator.ensure_page_for_side(mut p: Paginator, brk: BreakValue) -> () 
         BreakValue.Always => {
             if !p.page_is_empty {
                 p.advance_page()
+                p.after_forced_break = true
             }
         }
         BreakValue.Left => {
+            let start = p.cur_page
             if !p.page_is_empty {
                 p.advance_page()
             }
@@ -1110,14 +1131,21 @@ priv fn Paginator.ensure_page_for_side(mut p: Paginator, brk: BreakValue) -> () 
                 p.mark_current_page_blank()
                 p.advance_page()
             }
+            if p.cur_page != start {
+                p.after_forced_break = true
+            }
         }
         BreakValue.Right => {
+            let start = p.cur_page
             if !p.page_is_empty {
                 p.advance_page()
             }
             if (p.cur_page % 2u32) == 1u32 {
                 p.mark_current_page_blank()
                 p.advance_page()
+            }
+            if p.cur_page != start {
+                p.after_forced_break = true
             }
         }
         BreakValue.Auto | BreakValue.Avoid => ()
@@ -1526,6 +1554,206 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
         || !style_pool.styles[sid].transforms.is_empty()
 }
 
+// True when a block's height comes from height / min-height / stretching rather than from its
+// content: its content box reaches below its last in-flow child (and that child's margin).
+// Such a box keeps its height when fragmented (the part below the content is breakable space);
+// a content-sized box just ends after its content.
+priv fn box_is_fill_driven(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, extras: [LayoutExtra]) -> bool {
+    let cr = box_content_rect(b, edge_pool, extras)
+    let content_end = cr.y
+    for i in 0..b.children.len() {
+        let c = b.children[i]
+        let cpos = style_pool.styles[c.style_id.to_u64()].position
+        if cpos == Position.Absolute || cpos == Position.Fixed {
+            continue
+        }
+        let mb = std.f64.max(0.0, edge_pool.edges[c.edges_id.to_u64()].margin.bottom)
+        content_end = std.f64.max(content_end, c.rect.y + c.rect.h + mb)
+    }
+    cr.y + cr.h > content_end + 1.0
+}
+
+// Block space used since (start_page, start_y): a page left at a break counts as filled to its
+// end, as a fragment that breaks takes the rest of its page (CSS Fragmentation 3 §4.3).
+priv fn Paginator.flow_used_since(p: Paginator, start_page: u32, start_y: f64) -> f64 {
+    if p.cur_page <= start_page {
+        return p.cursor_y - start_y
+    }
+    let d = p.pages[start_page.to_u64()].content_h - start_y
+    let pg = start_page + 1u32
+    while pg < p.cur_page {
+        d = d + p.pages[pg.to_u64()].content_h
+        pg = pg + 1u32
+    }
+    d + p.cursor_y
+}
+
+// Advances the cursor by h of breakable empty space (the part of a fixed-height box below its
+// content), starting new pages as needed: a 2000px spacer makes blank pages like Chrome.
+priv fn Paginator.consume_breakable_space(mut p: Paginator, h_in: f64) -> () {
+    let h = h_in
+    let guard = 0u32
+    while h > p.remaining_h() + 0.5 && guard < 100000u32 {
+        h = h - p.remaining_h()
+        p.advance_page()
+        guard = guard + 1u32
+    }
+    if h > 0.0 {
+        p.cursor_y = p.cursor_y + h
+        p.page_is_empty = false
+    }
+}
+
+// The space between two in-flow siblings (margins). At a break it is truncated (CSS
+// Fragmentation 3 §5.2), but a gap that runs past the page end still moves the next box to the
+// next page, as in Chrome.
+priv fn Paginator.apply_flow_gap(mut p: Paginator, gap: f64, next_h: f64, next_top_margin: f64) -> () {
+    if p.page_is_empty {
+        p.keep_margin_after_forced_break(next_top_margin)
+        return
+    }
+    if gap > 0.0 && gap <= p.remaining_h() {
+        p.cursor_y = p.cursor_y + gap
+    } else if gap > 0.0 && next_h > 0.0 {
+        p.advance_page()
+    } else if gap < 0.0 {
+        p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
+    }
+}
+
+// After a forced break the next box keeps its (collapsed) top margin, like Chrome.
+priv fn Paginator.keep_margin_after_forced_break(mut p: Paginator, top_margin: f64) -> () {
+    if p.after_forced_break && p.page_is_empty {
+        p.after_forced_break = false
+        if top_margin > 0.0 && top_margin < p.remaining_h() {
+            p.cursor_y = p.cursor_y + top_margin
+        }
+    }
+}
+
+// The top margin a box starts with: its own, collapsed with those of its first children that
+// share its top edge (no border or padding between them).
+priv fn collapsed_top_margin(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool) -> f64 {
+    collapsed_top_margin_depth(b, style_pool, edge_pool, 0u32)
+}
+
+priv fn collapsed_top_margin_depth(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> f64 {
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    let m = std.f64.max(0.0, e.margin.top)
+    if depth >= 32u32 || e.border.top + e.padding.top > 0.0 || b.children.is_empty() {
+        return m
+    }
+    let c = b.children[0]
+    let cpos = style_pool.styles[c.style_id.to_u64()].position
+    if cpos == Position.Absolute || cpos == Position.Fixed || std.f64.abs(c.rect.y - b.rect.y) > 0.01 || c.kind == BoxKind.TextLine {
+        return m
+    }
+    std.f64.max(m, collapsed_top_margin_depth(c, style_pool, edge_pool, depth + 1u32))
+}
+
+// The block-end of a block placed as a frame: the empty part of a fixed-height box, the last
+// child's bottom margin, and the bottom border/padding.
+priv fn Paginator.finish_frame_block_end(mut p: Paginator, frame: PlaceFrame) -> () {
+    let bot = frame.bot_inset
+    if frame.fill_driven {
+        let used = p.flow_used_since(frame.slice_start_page, frame.slice_start_y)
+        let fill = frame.box_h - used - bot
+        if fill > 0.0 {
+            p.consume_breakable_space(fill)
+        }
+        if bot > 0.0 {
+            // Blink does not split block-end border+padding: if it does not fit after the
+            // content box, it goes whole to the next page.
+            if bot > p.remaining_h() + 0.5 && p.cursor_y > 0.0 {
+                p.advance_page()
+            }
+            p.cursor_y = p.cursor_y + bot
+            p.page_is_empty = false
+        }
+        return
+    }
+    let trailing = (frame.box_rect_y + frame.box_h) - frame.prev_child_end_y
+    let margin_part = trailing - bot
+    if margin_part > 0.0 && frame.child_count > 0u64 {
+        p.cursor_y = p.cursor_y + std.f64.min(margin_part, p.remaining_h())
+    }
+    if bot > 0.0 {
+        p.cursor_y = p.cursor_y + bot
+        p.page_is_empty = false
+    }
+}
+
+// Places the absolutely positioned boxes held for a fragmented containing block (frame) now
+// that its extent is known: each goes where its offset falls in the block's fragments, and one
+// that crosses a page end is split there (its lines move whole), like Chrome.
+priv fn Paginator.place_pending_abs(mut p: Paginator, frame: PlaceFrame) -> () {
+    if p.abs_pending.is_empty() {
+        return
+    }
+    let pend = std.mem.take(mut p.abs_pending)
+    for e in mut pend {
+        if e.cb_token == frame.abs_token {
+            if std.mem.take(mut e.slot) is .Some(b) {
+                p.place_abs_in_fragments(move b, e.x_offset, frame)
+            }
+        }
+    }
+    let keep: Vec<PendingAbsPiece> = []
+    for e in move pend {
+        if e.slot.is_some() {
+            keep.push(move e)
+        }
+    }
+    p.abs_pending = move keep
+}
+
+priv fn Paginator.place_abs_piece(mut p: Paginator, move piece: LayoutBox, x_offset: f64, pg: u32, y: f64) -> () {
+    let pg_u = pg.to_u64()
+    let dx = p.pages[pg_u].content_x + x_offset
+    let dy = p.pages[pg_u].content_y + y - piece.rect.y
+    shift_box_tree_pools(mut piece, dx, dy, mut p.run_pool, mut p.extras)
+    record_subtree_metadata(mut p, piece, pg)
+    p.pages[pg_u].boxes.push(move piece)
+}
+
+priv fn Paginator.place_abs_in_fragments(mut p: Paginator, move b: LayoutBox, x_offset: f64, frame: PlaceFrame) -> () {
+    let st = p.style_pool.styles[b.style_id.to_u64()]
+    let o = b.rect.y - frame.box_rect_y
+    let fragmented = p.cur_page != frame.slice_start_page
+    // Chrome measures bottom-anchored boxes in a fragmented containing block from its
+    // border-box end (the block-end border is not subtracted), so they sit lower by that width.
+    if fragmented && st.top.is_auto() && !st.bottom.is_auto() {
+        o = o + frame.border_bottom
+    }
+    let pg = frame.slice_start_page
+    let y = frame.slice_start_y + o
+    while pg < p.cur_page && y >= p.pages[pg.to_u64()].content_h - 0.01 {
+        y = y - p.pages[pg.to_u64()].content_h
+        pg = pg + 1u32
+    }
+    let cur: Option<LayoutBox> = .Some(move b)
+    let guard = 0u32
+    while guard < 4096u32 {
+        guard = guard + 1u32
+        let .Some(piece) = std.mem.take(mut cur) else { break }
+        let avail = p.pages[pg.to_u64()].content_h - y
+        if piece.rect.h <= avail + 0.5 || pg >= p.cur_page || avail <= 0.5 {
+            p.place_abs_piece(move piece, x_offset, pg, y)
+            break
+        }
+        let (head, tail) = split_box_vertical(mut p, move piece, avail, 0.0, false, 0u32, true, true)
+        if head is .Some(hb) {
+            p.place_abs_piece(move hb, x_offset, pg, y)
+            cur = move tail
+            pg = pg + 1u32
+            y = 0.0
+        } else if tail is .Some(tb) {
+            p.place_abs_piece(move tb, x_offset, pg, y)
+            break
+        }
+    }
+}
+
 // ============================================================================
 // Core Recursive Pagination Placer
 // ============================================================================
@@ -1566,6 +1794,12 @@ priv fn Paginator.place_atomic_slot(mut p: Paginator, mut slot: Option<LayoutBox
 }
 
 priv fn Paginator.place_abs_slot(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
+    if p.abs_cb_token != 0u32 {
+        if slot.is_some() {
+            p.abs_pending.push(PendingAbsPiece { cb_token: p.abs_cb_token, x_offset, slot: std.mem.take(mut slot) })
+        }
+        return
+    }
     if std.mem.take(mut slot) is .Some(box) {
         let page_idx = p.abs_cb_page
         let dx = p.pages[page_idx.to_u64()].content_x + x_offset
@@ -1646,9 +1880,26 @@ priv fn Paginator.place_text_block_slot(
     }
 }
 
+priv struct PendingAbsPiece {
+    cb_token: u32
+    x_offset: f64
+    slot: Option<LayoutBox>
+}
+
 priv struct PlaceFrame {
     slot: Option<LayoutBox>
     x_offset: f64
+    // The block's own border-box (layout coordinates) and how its block-end is reached:
+    // fill_driven = its height is set by height/min-height/stretch, not by its content, so the
+    // part below the content is breakable space that continues on the next pages.
+    box_rect_y: f64
+    box_h: f64
+    fill_driven: bool
+    last_flow_idx: u64
+    end_reserve: f64
+    abs_token: u32
+    prev_abs_token: u32
+    border_bottom: f64
     brk_after: BreakValue
     top_inset: f64
     bot_inset: f64
@@ -1679,7 +1930,20 @@ priv fn Paginator.place_box(
     images: [DecodedImage],
 ) -> () {
     let slot: Option<LayoutBox> = .Some(move box)
+    p.end_reserve = 0.0
     p.place_box_iterative(mut slot, x_offset, fixed_boxes, fonts, images)
+    p.end_reserve = 0.0
+    // Safety net: positioned boxes whose containing block never finished go where they used to.
+    if !p.abs_pending.is_empty() {
+        let pend = std.mem.take(mut p.abs_pending)
+        let saved_token = p.abs_cb_token
+        p.abs_cb_token = 0u32
+        for e in mut pend {
+            let s2 = std.mem.take(mut e.slot)
+            p.place_abs_slot(mut s2, e.x_offset)
+        }
+        p.abs_cb_token = saved_token
+    }
 }
 
 // Explicit heap-stack iterative block pagination: O(1) Wasm call stack regardless of nesting depth!
@@ -1699,24 +1963,29 @@ priv fn step_place_frame(
         let c_rect_y = 0.0
         let c_rect_h = 0.0
         let c_brk_after = BreakValue.Auto
+        let c_top_margin = 0.0
         if frame.child_slots[i] is .Some(child) {
             let csid = child.style_id.to_u64()
             c_pos = p.style_pool.styles[csid].position
             c_rect_y = child.rect.y
             c_rect_h = child.rect.h
             c_brk_after = p.style_pool.styles[csid].break_after
+            if p.after_forced_break {
+                c_top_margin = collapsed_top_margin(child, p.style_pool, p.edge_pool)
+            }
         }
 
         if c_pos != Position.Absolute && c_pos != Position.Fixed {
             let gap = c_rect_y - frame.prev_child_end_y
-            if !p.page_is_empty {
-                if gap > 0.0 && gap <= p.remaining_h() {
-                    p.cursor_y = p.cursor_y + gap
-                } else if gap < 0.0 {
-                    p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
-                }
-            }
+            p.apply_flow_gap(gap, c_rect_h, c_top_margin)
             frame.prev_child_end_y = c_rect_y + c_rect_h
+        }
+        // The last in-flow child must leave room for this block's bottom border/padding (and
+        // that of the blocks this one ends); a fixed-height block has empty space there instead.
+        p.end_reserve = if i == frame.last_flow_idx && !frame.fill_driven {
+            frame.end_reserve + frame.bot_inset
+        } else {
+            0.0
         }
 
         if c_brk_after == BreakValue.Avoid
@@ -1776,10 +2045,12 @@ priv fn Paginator.place_box_iterative(
             p.abs_cb_page = frame.prev_abs_page
             p.abs_cb_y = frame.prev_abs_y
             p.abs_cb_orig_y = frame.prev_abs_orig_y
-            if frame.bot_inset > 0.0 {
-                p.cursor_y = p.cursor_y + frame.bot_inset
-                p.page_is_empty = false
+            p.end_reserve = 0.0
+            p.finish_frame_block_end(frame)
+            if frame.abs_token != 0u32 {
+                p.place_pending_abs(frame)
             }
+            p.abs_cb_token = frame.prev_abs_token
             if frame.draw_chrome {
                 if frame.slot is .Some(box) {
                     emit_block_container_chrome(
@@ -1828,6 +2099,9 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let has_col_rules = false
     let has_forced = false
     let all_text = false
+    let has_own_runs = false
+    let own_line_need = 0.0
+    let text_fill_driven = false
     let is_named_participant = false
     let page_name = ""
     match slot {
@@ -1853,6 +2127,23 @@ priv fn Paginator.try_dispatch_or_push_frame(
                 && box.extra_id.to_u64() < p.extras.len()
                 && !p.extras[box.extra_id.to_u64()].column_rule_xs.is_empty()
             all_text = all_children_are_text_lines(box)
+            has_own_runs = box.run_len > 0u16
+            if has_own_runs && box.children.is_empty() && kind == BoxKind.Block && box.run_len == 1u16 {
+                // A one-line block laid out as a single run at the top of its content box.
+                let r0 = p.run_pool.get(box.run_start.to_u64())
+                let fid = p.run_pool.get_run_style(r0.run_style_idx).font_id.to_u32()
+                let e0 = p.edge_pool.edges[box.edges_id.to_u64()]
+                let line_need = e0.border.top + e0.padding.top
+                    + resolve_line_height_for_font(fonts, fid, p.style_pool.styles[sid])
+                // Only a fixed-height one is breakable (below its line); a content-sized one
+                // stays whole, as Blink keeps its line with its block-end border/padding.
+                if box.rect.h - line_need - e0.border.bottom - e0.padding.bottom > 1.0 {
+                    own_line_need = line_need
+                }
+            }
+            if all_text {
+                text_fill_driven = box_is_fill_driven(box, p.style_pool, p.edge_pool, p.extras.view_of())
+            }
             is_named_participant = p.style_pool.styles[sid].float == FloatKind.None
                 && kind != BoxKind.TextLine
                 && kind != BoxKind.Inline
@@ -1869,12 +2160,18 @@ priv fn Paginator.try_dispatch_or_push_frame(
     }
 
     p.ensure_page_for_side(brk_before)
+    if p.after_forced_break {
+        let tm = if slot is .Some(box) { collapsed_top_margin(box, p.style_pool, p.edge_pool) } else { 0.0 }
+        p.keep_margin_after_forced_break(tm)
+    }
 
     let rem = p.remaining_h()
     let page_h = p.page_content_h()
+    let end_reserve = p.end_reserve
 
     // Fast path: box fits completely on current page with no internal forced breaks
-    if !has_forced && box_h <= rem + 0.5 {
+    // (leaving room for the block-end border/padding of the ancestors it ends)
+    if !has_forced && box_h + end_reserve <= rem + 0.5 {
         p.place_atomic_slot(mut slot, x_offset)
         if is_named_participant {
             p.cur_page_committed = true
@@ -1883,14 +2180,34 @@ priv fn Paginator.try_dispatch_or_push_frame(
         return false
     }
 
+    // CSS Fragmentation 3 §4.4 / Blink: a break-inside: avoid box that does not fit even on an
+    // empty page still starts on the next page (the break before it beats a break inside it),
+    // and then breaks inside as a last resort.
+    if brk_inside == BreakValue.Avoid
+        && box_h > page_h + 0.5
+        && box_h > rem + 0.5
+        && !p.page_is_empty
+        && !is_atomic_kind(kind)
+        && !is_table_box(kind)
+    {
+        p.advance_page()
+    }
+
+    // An empty block, flex or grid container is not monolithic: a fixed-height one taller than
+    // the space left is sliced across pages like Chrome (CSS Fragmentation 3 §4.1). Replaced
+    // content, lines and inline-blocks stay monolithic.
+    let frag_kind = kind == BoxKind.Block || kind == BoxKind.Anonymous || kind == BoxKind.Flex || kind == BoxKind.Grid
+    let monolithic_empty = is_empty_kids && (!frag_kind || (has_own_runs && own_line_need <= 0.0))
+
     // Atomic box (or leaf box with no children, or break-inside: avoid / single-page multicol / depth cap)
     if (p.depth + frames.len().to_u32()) >= MAX_PAGINATE_DEPTH
         || is_atomic_kind(kind)
-        || is_empty_kids
+        || monolithic_empty
         || (brk_inside == BreakValue.Avoid && box_h <= page_h + 0.5)
         || (has_col_rules && box_h <= page_h + 0.5)
     {
-        if !p.page_is_empty && box_h > rem + 0.5 {
+        let need_h = box_h + end_reserve
+        if !p.page_is_empty && (box_h > rem + 0.5 || (need_h > rem + 0.5 && need_h <= page_h + 0.5)) {
             p.advance_page()
         }
         p.place_atomic_slot(mut slot, x_offset)
@@ -1910,9 +2227,9 @@ priv fn Paginator.try_dispatch_or_push_frame(
     }
 
     // Grid or row-Flex pagination: group children into horizontal bands
-    if kind == BoxKind.Grid
+    if !is_empty_kids && (kind == BoxKind.Grid
         || (kind == BoxKind.Flex
-            && (flex_dir == FlexDirection.Row || flex_dir == FlexDirection.RowReverse))
+            && (flex_dir == FlexDirection.Row || flex_dir == FlexDirection.RowReverse)))
     {
         p.place_banded_slot(mut slot, x_offset)
         p.cur_page_committed = true
@@ -1920,8 +2237,9 @@ priv fn Paginator.try_dispatch_or_push_frame(
         return false
     }
 
-    // Paragraph / text-line block with orphans & widows support
-    if all_text {
+    // Paragraph / text-line block with orphans & widows support (a fixed-height one goes
+    // through the block path below, whose empty part below the lines is breakable)
+    if all_text && !text_fill_driven {
         p.place_text_block_slot(mut slot, x_offset, fixed_boxes, fonts, images)
         p.cur_page_committed = true
         p.ensure_page_for_side(brk_after)
@@ -1929,11 +2247,29 @@ priv fn Paginator.try_dispatch_or_push_frame(
     }
 
     // General fragmentable Block / Column-Flex / Anonymous container -> push iterative PlaceFrame!
+    let frame_box_h = box_h
+    let fill_driven = false
+    let border_bottom = 0.0
+    let first_piece_h = 0.0
+    if slot is .Some(box) {
+        fill_driven = box_is_fill_driven(box, p.style_pool, p.edge_pool, p.extras.view_of())
+        border_bottom = p.edge_pool.edges[box.edges_id.to_u64()].border.bottom
+        if !p.page_is_empty {
+            first_piece_h = frag_min_first_h(p, box, 0u32, true, false)
+        }
+    }
+    // Chrome breaks before a box whose first piece of content (top border/padding plus first
+    // lines) does not fit, rather than leave only its top part at the page end.
+    if !p.page_is_empty && first_piece_h > p.remaining_h() + 0.5 {
+        p.advance_page()
+    }
     let (info, children) = extract_block_container_info(mut p, mut slot)
     if !info.valid {
         return false
     }
-    if info.top_inset > 0.0 && info.top_inset > p.remaining_h() && !p.page_is_empty {
+    if ((info.top_inset > 0.0 && info.top_inset > p.remaining_h()) || own_line_need > p.remaining_h() + 0.5)
+        && !p.page_is_empty
+    {
         p.advance_page()
     }
     let deferred_flush = info.draw_chrome || info.is_positioned
@@ -1946,10 +2282,15 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let prev_abs_page = p.abs_cb_page
     let prev_abs_y = p.abs_cb_y
     let prev_abs_orig_y = p.abs_cb_orig_y
+    let prev_abs_token = p.abs_cb_token
+    let abs_token = 0u32
     if info.is_positioned {
         p.abs_cb_page = slice_start_page
         p.abs_cb_y = p.pages[slice_start_page.to_u64()].content_y + slice_start_y
         p.abs_cb_orig_y = info.box_rect_y
+        p.abs_next_token = p.abs_next_token + 1u32
+        abs_token = p.abs_next_token
+        p.abs_cb_token = abs_token
     }
     p.cursor_y = p.cursor_y + info.top_inset
     if info.top_inset > 0.0 {
@@ -1972,15 +2313,28 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let keep_cap = p.page_content_h() * 0.45
     let child_start_ys: Vec<f64> = Vec.with_capacity<f64>(child_count)
     let child_keep_hs: Vec<f64> = Vec.with_capacity<f64>(child_count)
+    let last_flow_idx = child_count
     for ci in 0..child_count {
         child_start_ys.push(children[ci].rect.y)
         child_keep_hs.push(min_keep_height_for_next(children[ci], p.style_pool, p.edge_pool, keep_cap))
+        let cpos = p.style_pool.styles[children[ci].style_id.to_u64()].position
+        if cpos != Position.Absolute && cpos != Position.Fixed {
+            last_flow_idx = ci
+        }
     }
     let child_slots = wrap_box_slots(move children)
 
     frames.push(PlaceFrame {
         slot: std.mem.take(mut slot)
         x_offset
+        box_rect_y: info.box_rect_y
+        box_h: frame_box_h
+        fill_driven
+        last_flow_idx
+        end_reserve
+        abs_token
+        prev_abs_token
+        border_bottom
         brk_after
         top_inset: info.top_inset
         bot_inset: info.bot_inset
@@ -2347,6 +2701,7 @@ priv fn banded_break_slice(
 }
 
 priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, x_offset: f64) -> () {
+    let fill_driven = box_is_fill_driven(box, p.style_pool, p.edge_pool, p.extras.view_of())
     let children = std.mem.take(mut box.children)
     if children.is_empty() {
         p.place_atomic(move box, x_offset)
@@ -2386,6 +2741,8 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
     let slice_start_page = p.cur_page
     let slice_start_y = p.cursor_y
     let slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
+    let box_start_page = slice_start_page
+    let box_start_y = slice_start_y
     let is_first_slice = true
     let bands_on_page: u64 = 0
     p.cursor_y = p.cursor_y + top_inset
@@ -2412,7 +2769,6 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
                 break
             }
         }
-        let band_h = std.f64.max(0.0, band_end_y - band_start_y)
         let band_gap = std.f64.max(0.0, band_start_y - prev_band_end_y)
 
         // CSS Flexbox §12 / Grid: forced break-before/break-after on any item in a row propagates to the row band
@@ -2443,7 +2799,7 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
                     mut is_first_slice, mut bands_on_page,
                 )
             }
-        } else if !p.page_is_empty && (band_gap + band_h) > p.remaining_h() + 0.5 {
+        } else if !p.page_is_empty && band_gap > p.remaining_h() {
             banded_break_slice(
                 mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
                 mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
@@ -2453,21 +2809,135 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
             p.cursor_y = p.cursor_y + band_gap
         }
 
-        let page_idx = p.cur_page
-        let dx = p.page_origin_x() + x_offset
-        let band_target_y = p.page_origin_y() + p.cursor_y
-
+        // The row's items with their offsets from the row top. A row that does not fit breaks
+        // inside its items in parallel when each item crossing the page end can break (Chrome
+        // fragments grid rows and flex lines that way); otherwise it moves to the next page.
+        let items: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(end_pos - pos)
+        let rels: Vec<f64> = Vec.with_capacity<f64>(end_pos - pos)
         for k in pos..end_pos {
             if std.mem.take(mut child_slots[order[k]]) is .Some(item) {
-                let dy = band_target_y - band_start_y
-                shift_box_tree_pools(mut item, dx, dy, mut p.run_pool, mut p.extras)
-                record_subtree_metadata(mut p, item, page_idx)
-                p.pages[page_idx.to_u64()].boxes.push(move item)
+                rels.push(item.rect.y - band_start_y)
+                items.push(.Some(move item))
             }
         }
-        p.cursor_y = p.cursor_y + band_h
-        p.page_is_empty = false
-        bands_on_page = bands_on_page + 1u64
+        let piece_guard = 0u32
+        while !items.is_empty() && piece_guard < 4096u32 {
+            piece_guard = piece_guard + 1u32
+            let cur_h = 0.0
+            for k in 0..items.len() {
+                if items[k] is .Some(it) {
+                    cur_h = std.f64.max(cur_h, rels[k] + it.rect.h)
+                }
+            }
+            let avail = p.remaining_h()
+            if cur_h <= avail + 0.5 {
+                let page_idx = p.cur_page
+                let dx = p.page_origin_x() + x_offset
+                let band_target_y = p.page_origin_y() + p.cursor_y
+                for k in 0..items.len() {
+                    if std.mem.take(mut items[k]) is .Some(item) {
+                        let dy = band_target_y + rels[k] - item.rect.y
+                        shift_box_tree_pools(mut item, dx, dy, mut p.run_pool, mut p.extras)
+                        record_subtree_metadata(mut p, item, page_idx)
+                        p.pages[page_idx.to_u64()].boxes.push(move item)
+                    }
+                }
+                p.cursor_y = p.cursor_y + cur_h
+                p.page_is_empty = false
+                bands_on_page = bands_on_page + 1u64
+                break
+            }
+            let can_split = avail > 0.5
+            if can_split {
+                for k in 0..items.len() {
+                    if items[k] is .Some(it) {
+                        let a_k = avail - rels[k]
+                        if a_k > 0.05 && rels[k] + it.rect.h > avail + 0.5 && frag_min_first_h(p, it, 0u32, false, true) > a_k + 0.05 {
+                            can_split = false
+                        }
+                    }
+                }
+            }
+            if !can_split && (!p.page_is_empty || bands_on_page > 0u64) {
+                banded_break_slice(
+                    mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
+                    mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
+                    mut is_first_slice, mut bands_on_page,
+                )
+                continue
+            }
+            // Break the row at the page end; an item that cannot break is forced on an empty page.
+            let force = !can_split
+            let page_idx = p.cur_page
+            let dx = p.page_origin_x() + x_offset
+            let band_target_y = p.page_origin_y() + p.cursor_y
+            let next_items: Vec<Option<LayoutBox>> = []
+            let next_rels: Vec<f64> = []
+            let next_stretch: Vec<bool> = []
+            for k in 0..items.len() {
+                if std.mem.take(mut items[k]) is .Some(item) {
+                    let rel = rels[k]
+                    // A stretched item (auto height, as tall as the row) is stretched again to
+                    // the height of the row's next fragment, like Chrome.
+                    let stretched = rel < 0.5
+                        && std.f64.abs(item.rect.h - cur_h) < 0.5
+                        && p.style_pool.styles[item.style_id.to_u64()].height.is_auto()
+                        && (item.run_len > 0u16 || box_is_fill_driven(item, p.style_pool, p.edge_pool, p.extras.view_of()))
+                    let head_opt: Option<LayoutBox> = .None
+                    if rel + item.rect.h <= avail + 0.5 {
+                        head_opt = .Some(move item)
+                    } else if rel >= avail - 0.05 {
+                        next_rels.push(rel - avail)
+                        next_items.push(.Some(move item))
+                        next_stretch.push(false)
+                    } else {
+                        let (h_opt, t_opt) = split_box_vertical(mut p, move item, avail - rel, 0.0, force, 0u32, true, false)
+                        head_opt = move h_opt
+                        if t_opt is .Some(tb) {
+                            next_rels.push(0.0)
+                            next_items.push(.Some(move tb))
+                            next_stretch.push(stretched)
+                        }
+                    }
+                    if std.mem.take(mut head_opt) is .Some(hb) {
+                        let dy = band_target_y + rel - hb.rect.y
+                        shift_box_tree_pools(mut hb, dx, dy, mut p.run_pool, mut p.extras)
+                        record_subtree_metadata(mut p, hb, page_idx)
+                        p.pages[page_idx.to_u64()].boxes.push(move hb)
+                    }
+                }
+            }
+            p.cursor_y = p.cursor_y + avail
+            p.page_is_empty = false
+            bands_on_page = bands_on_page + 1u64
+            let row_h = 0.0
+            for k in 0..next_items.len() {
+                if !next_stretch[k] {
+                    if next_items[k] is .Some(it) {
+                        row_h = std.f64.max(row_h, next_rels[k] + it.rect.h)
+                    }
+                }
+            }
+            for k in 0..next_items.len() {
+                if next_stretch[k] {
+                    if std.mem.take(mut next_items[k]) is .Some(it) {
+                        if row_h > it.rect.h {
+                            set_box_slice_edges(mut p, mut it, true, true, row_h)
+                        }
+                        next_items[k] = .Some(move it)
+                    }
+                }
+            }
+            items = move next_items
+            rels = move next_rels
+            if !items.is_empty() {
+                banded_break_slice(
+                    mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
+                    mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
+                    mut is_first_slice, mut bands_on_page,
+                )
+            }
+        }
         prev_band_end_y = band_end_y
         pos = end_pos
 
@@ -2484,6 +2954,37 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
         }
     }
 
+    // A fixed-height grid / flex container keeps its height across pages: its empty part below
+    // the last row is breakable space, then its block-end border/padding (moved whole).
+    if fill_driven {
+        let used = p.flow_used_since(box_start_page, box_start_y)
+        let fill = box.rect.h - used - bot_inset
+        let guard = 0u32
+        while fill > p.remaining_h() + 0.5 && guard < 100000u32 {
+            guard = guard + 1u32
+            fill = fill - p.remaining_h()
+            p.cursor_y = p.page_content_h()
+            p.page_is_empty = false
+            bands_on_page = bands_on_page + 1u64
+            banded_break_slice(
+                mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
+                mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
+                mut is_first_slice, mut bands_on_page,
+            )
+        }
+        if fill > 0.0 {
+            p.cursor_y = p.cursor_y + fill
+            p.page_is_empty = false
+        }
+        if bot_inset > p.remaining_h() + 0.5 && p.cursor_y > 0.0 {
+            bands_on_page = bands_on_page + 1u64
+            banded_break_slice(
+                mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
+                mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
+                mut is_first_slice, mut bands_on_page,
+            )
+        }
+    }
     p.cursor_y = p.cursor_y + bot_inset
     if draw_chrome {
         emit_table_chrome_slice(
@@ -2801,6 +3302,227 @@ priv fn un_align_and_tighten_cell(mut p: Paginator, mut c: LayoutBox, fonts: Fon
     }
 }
 
+// Height of the single line of a block laid out as runs on the box (no line children).
+priv fn own_run_line_h(p: Paginator, b: LayoutBox) -> f64 {
+    if b.kind != BoxKind.Block || b.run_len != 1u16 {
+        return b.rect.h
+    }
+    let st = p.style_pool.styles[b.style_id.to_u64()]
+    // normal line-height depends on the font (about 1.15 to 1.3 em): an estimate is enough for
+    // deciding whether the line fits.
+    if st.line_height_is_normal { st.font_size * 1.25 } else { st.resolved_line_height() }
+}
+
+// Smallest first fragment a box can leave at the bottom of a page when it breaks inside: its
+// top border/padding plus the first line(s) (orphans) of its first child, or all of it when it
+// is monolithic (replaced content, lines, inline-blocks, tables, break-inside: avoid). An empty
+// block is not monolithic: a sliver of it can stay.
+// in_flow: the box is in normal flow (a table there is left to the table placer, which breaks
+// between and inside rows). class_c_top: the box is an item of a row that breaks in parallel, which may
+// break before its first child when there is a gap above it (CSS Fragmentation 3 class C).
+priv fn frag_min_first_h(p: Paginator, b: LayoutBox, depth: u32, in_flow: bool, class_c_top: bool) -> f64 {
+    let sid = b.style_id.to_u64()
+    if in_flow && is_table_box(b.kind) && p.style_pool.styles[sid].break_inside != BreakValue.Avoid {
+        // The table placer decides itself whether its rows start here, split or move.
+        return std.f64.min(b.rect.h, 1.0)
+    }
+    if depth >= 16u32
+        || is_atomic_kind(b.kind)
+        || is_table_box(b.kind)
+        || p.style_pool.styles[sid].break_inside == BreakValue.Avoid
+    {
+        return b.rect.h
+    }
+    let e = p.edge_pool.edges[b.edges_id.to_u64()]
+    let top_inset = e.border.top + e.padding.top
+    if b.children.is_empty() {
+        if b.run_len > 0u16 {
+            // A one-line block: only a fixed-height (or stretched) one can break, below its line.
+            let line_end = top_inset + own_run_line_h(p, b)
+            if b.rect.h - line_end - (e.border.bottom + e.padding.bottom) > 1.0 {
+                return line_end
+            }
+            return b.rect.h
+        }
+        return std.f64.min(b.rect.h, top_inset + 1.0)
+    }
+    if all_children_are_text_lines(b) && in_flow {
+        // In normal flow Chrome breaks a paragraph after its first line when it must (it breaks
+        // a 2-line block 1 + 1 to keep its bottom padding with the last line), so only the
+        // first line counts here.
+        let l0 = b.children[0]
+        return std.f64.min(b.rect.h, (l0.rect.y + l0.rect.h) - b.rect.y)
+    }
+    if all_children_are_text_lines(b) {
+        // A paragraph with no more lines than orphans cannot break (its first piece would be
+        // all of it); Chrome then breaks before the row instead. (Widows are not enforced
+        // here: Chrome breaks a 3-line grid item 2 + 1 when its row must break.)
+        let orphans = std.num.max(1u64, p.style_pool.styles[sid].orphans.to_u64())
+        if b.children.len() <= orphans {
+            if box_is_fill_driven(b, p.style_pool, p.edge_pool, p.extras.view_of()) {
+                // A fixed-height one can still break in its empty part, after all its lines.
+                let last_l = b.children[b.children.len() - 1u64]
+                return std.f64.min(b.rect.h, (last_l.rect.y + last_l.rect.h) - b.rect.y)
+            }
+            return b.rect.h
+        }
+        let n = std.num.min(orphans, b.children.len())
+        let last = b.children[n - 1u64]
+        return std.f64.min(b.rect.h, (last.rect.y + last.rect.h) - b.rect.y)
+    }
+    let is_parallel = b.kind == BoxKind.Grid
+        || (b.kind == BoxKind.Flex
+            && (p.style_pool.styles[sid].flex_direction == FlexDirection.Row
+                || p.style_pool.styles[sid].flex_direction == FlexDirection.RowReverse))
+    let min_y = b.rect.y + b.rect.h
+    for i in 0..b.children.len() {
+        let c = b.children[i]
+        let cpos = p.style_pool.styles[c.style_id.to_u64()].position
+        if cpos != Position.Absolute && cpos != Position.Fixed {
+            min_y = std.f64.min(min_y, c.rect.y)
+        }
+    }
+    if class_c_top && depth == 0u32 && !is_parallel && min_y > b.rect.y + top_inset + 0.5 {
+        return std.f64.min(b.rect.h, top_inset + 1.0)
+    }
+    let m = 0.0
+    let flow_kids = 0u64
+    for i in 0..b.children.len() {
+        let cpos = p.style_pool.styles[b.children[i].style_id.to_u64()].position
+        if cpos != Position.Absolute && cpos != Position.Fixed {
+            flow_kids = flow_kids + 1u64
+        }
+    }
+    for i in 0..b.children.len() {
+        let c = b.children[i]
+        let cpos = p.style_pool.styles[c.style_id.to_u64()].position
+        if cpos == Position.Absolute || cpos == Position.Fixed || c.rect.y > min_y + 1.0 {
+            continue
+        }
+        let cm = frag_min_first_h(p, c, depth + 1u32, in_flow, false)
+        // An unbreakable only child of a content-sized box keeps the box's block-end
+        // border/padding with it: then the box cannot break at all.
+        if !is_parallel && flow_kids == 1u64 && cm >= c.rect.h - 0.01
+            && !box_is_fill_driven(b, p.style_pool, p.edge_pool, p.extras.view_of())
+        {
+            return b.rect.h
+        }
+        m = std.f64.max(m, (c.rect.y - b.rect.y) + cm)
+        if !is_parallel {
+            break
+        }
+    }
+    std.f64.min(b.rect.h, std.f64.max(m, top_inset))
+}
+
+// Splits a grid or row flex container whose items sit side by side: every item crossing the cut
+// breaks there in parallel (its lines move whole), items below it move to the second part. If
+// a crossing item cannot break (monolithic or too short a first piece), the whole row of items
+// moves, like Chrome.
+priv fn split_parallel_box(
+    mut p: Paginator,
+    move box: LayoutBox,
+    avail_h: f64,
+    force_progress: bool,
+    depth: u32,
+    allow_empty_head: bool,
+) -> (Option<LayoutBox>, Option<LayoutBox>) {
+    let ce = p.edge_pool.edges[box.edges_id.to_u64()]
+    let top_inset = ce.border.top + ce.padding.top
+    let bot_inset = ce.border.bottom + ce.padding.bottom
+    let box_cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
+    let cut = avail_h
+    let push_from = box.rect.h
+    // A box that cannot move (allow_empty_head) breaks every crossing item where it is.
+    for i in 0..(if allow_empty_head { 0u64 } else { box.children.len() }) {
+        let c = box.children[i]
+        let rel = c.rect.y - box.rect.y
+        if rel < cut - 0.05 && rel + c.rect.h > cut + 0.05 {
+            if frag_min_first_h(p, c, 0u32, false, true) > (cut - rel) + 0.05 {
+                push_from = std.f64.min(push_from, rel)
+            }
+        }
+    }
+    let pushing = push_from < box.rect.h
+    if pushing && !force_progress && (push_from <= top_inset + 0.05) {
+        return (.None, .Some(move box))
+    }
+    let kids = std.mem.take(mut box.children)
+    let head_kids: Vec<LayoutBox> = []
+    let tail_kids: Vec<LayoutBox> = []
+    let tail_offs: Vec<f64> = []
+    for c in move kids {
+        let rel = c.rect.y - box.rect.y
+        if pushing && !force_progress {
+            if rel + 0.05 >= push_from || rel + c.rect.h > cut + 0.05 {
+                tail_offs.push(std.f64.max(0.0, rel - push_from))
+                tail_kids.push(move c)
+            } else {
+                head_kids.push(move c)
+            }
+            continue
+        }
+        if rel + c.rect.h <= cut + 0.05 {
+            head_kids.push(move c)
+        } else if rel >= cut - 0.05 {
+            tail_offs.push(rel - cut)
+            tail_kids.push(move c)
+        } else {
+            let (h_opt, t_opt) = split_box_vertical(mut p, move c, cut - rel, 0.0, force_progress, depth + 1u32, true, allow_empty_head)
+            if h_opt is .Some(hb) {
+                head_kids.push(move hb)
+            }
+            if t_opt is .Some(tb) {
+                tail_offs.push(0.0)
+                tail_kids.push(move tb)
+            }
+        }
+    }
+    if tail_kids.is_empty() {
+        box.children = move head_kids
+        return (.Some(move box), .None)
+    }
+    if head_kids.is_empty() && !allow_empty_head && !force_progress {
+        // Nothing of the row fits: move it whole (no kid was split or moved, so the kids are
+        // still in place and in order).
+        box.children = move tail_kids
+        return (.None, .Some(move box))
+    }
+    let tail_end = 0.0
+    let ti: u64 = 0
+    for t in mut tail_kids {
+        let dy = (box.rect.y + tail_offs[ti]) - t.rect.y
+        if std.f64.abs(dy) > 0.001 {
+            shift_box_tree_pools(mut t, 0.0, dy, mut p.run_pool, mut p.extras)
+        }
+        let mb = std.f64.max(0.0, p.edge_pool.edges[t.edges_id.to_u64()].margin.bottom)
+        tail_end = std.f64.max(tail_end, tail_offs[ti] + t.rect.h + mb)
+        ti = ti + 1u64
+    }
+    let head_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: cut }
+    let head_cr = Rect { x: box_cr.x, y: box.rect.y + top_inset, w: box_cr.w, h: std.f64.max(0.0, cut - top_inset) }
+    let head = clone_shell_box(
+        box, head_rect, head_cr, true, false, move head_kids,
+        mut p.style_pool, mut p.edge_pool, mut p.extras,
+    )
+    head.run_start = box.run_start
+    head.run_len = box.run_len
+    let consumed = if pushing && !force_progress { push_from } else { cut }
+    let tail_h = std.f64.max(tail_end + bot_inset, box.rect.h - consumed)
+    let tail_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: tail_h }
+    let tail_cr = Rect { x: box_cr.x, y: box.rect.y, w: box_cr.w, h: std.f64.max(0.0, tail_h - bot_inset) }
+    let tail = clone_shell_box(
+        box, tail_rect, tail_cr, false, true, move tail_kids,
+        mut p.style_pool, mut p.edge_pool, mut p.extras,
+    )
+    (.Some(move head), .Some(move tail))
+}
+
+// Splits box at avail_h (relative to its top) into the part that stays on this page and the
+// rest. fill: fragment the way Chrome does in normal flow (the empty part of a fixed-height box
+// is breakable, an empty block can be sliced, grid / row flex items break in parallel, and a
+// broken first part fills the space to the page end). allow_empty_head: a box that cannot move
+// (absolutely positioned) may leave just its top border/padding before the break.
 priv fn split_box_vertical(
     mut p: Paginator,
     move box: LayoutBox,
@@ -2808,12 +3530,84 @@ priv fn split_box_vertical(
     extra_bot_reserve: f64,
     force_progress: bool,
     depth: u32,
+    fill: bool,
+    allow_empty_head: bool,
 ) -> (Option<LayoutBox>, Option<LayoutBox>) {
     if box.rect.h + extra_bot_reserve <= avail_h + 0.05 {
         return (.Some(move box), .None)
     }
     let sid = box.style_id.to_u64()
     let brk_inside = p.style_pool.styles[sid].break_inside
+    let ce = p.edge_pool.edges[box.edges_id.to_u64()]
+    let top_inset = ce.border.top + ce.padding.top
+    let bot_inset = ce.border.bottom + ce.padding.bottom
+    let box_cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
+    let frag_kind = box.kind == BoxKind.Block || box.kind == BoxKind.Anonymous || box.kind == BoxKind.Flex || box.kind == BoxKind.Grid
+    if fill
+        && depth < 24u32
+        && box.children.is_empty()
+        && box.run_len == 0u16
+        && frag_kind
+        && brk_inside != BreakValue.Avoid
+        && avail_h > top_inset + 0.05
+    {
+        // An empty fixed-height block: slice it at the cut.
+        let head_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: avail_h }
+        let head_cr = Rect { x: box_cr.x, y: box.rect.y + top_inset, w: box_cr.w, h: std.f64.max(0.0, avail_h - top_inset) }
+        let head = clone_shell_box(box, head_rect, head_cr, true, false, [], mut p.style_pool, mut p.edge_pool, mut p.extras)
+        let tail_h = std.f64.max(box.rect.h - avail_h, bot_inset)
+        let tail_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: tail_h }
+        let tail_cr = Rect { x: box_cr.x, y: box.rect.y, w: box_cr.w, h: std.f64.max(0.0, tail_h - bot_inset) }
+        let tail = clone_shell_box(box, tail_rect, tail_cr, false, true, [], mut p.style_pool, mut p.edge_pool, mut p.extras)
+        return (.Some(move head), .Some(move tail))
+    }
+    if fill
+        && !allow_empty_head
+        && box.children.is_empty()
+        && box.run_len == 1u16
+        && box.kind == BoxKind.Block
+        && brk_inside != BreakValue.Avoid
+    {
+        // A fixed-height (or stretched) one-line block: the line stays with the first part,
+        // the empty rest of the box goes on.
+        let line_end = top_inset + own_run_line_h(p, box)
+        if line_end <= avail_h + 0.05 && box.rect.h - line_end - bot_inset > 1.0 {
+            let head_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: avail_h }
+            let head_cr = Rect { x: box_cr.x, y: box.rect.y + top_inset, w: box_cr.w, h: std.f64.max(0.0, avail_h - top_inset) }
+            let head = clone_shell_box(box, head_rect, head_cr, true, false, [], mut p.style_pool, mut p.edge_pool, mut p.extras)
+            head.run_start = box.run_start
+            head.run_len = box.run_len
+            let tail_h = std.f64.max(box.rect.h - avail_h, bot_inset)
+            let tail_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: tail_h }
+            let tail_cr = Rect { x: box_cr.x, y: box.rect.y, w: box_cr.w, h: std.f64.max(0.0, tail_h - bot_inset) }
+            let tail = clone_shell_box(box, tail_rect, tail_cr, false, true, [], mut p.style_pool, mut p.edge_pool, mut p.extras)
+            return (.Some(move head), .Some(move tail))
+        }
+    }
+    if allow_empty_head
+        && box.children.is_empty()
+        && box.run_len > 0u16
+        && frag_kind
+        && top_inset > 0.0
+        && avail_h >= top_inset - 0.05
+    {
+        // A one-line block (its line laid out as runs on the box) that cannot move: its top
+        // border/padding stays, the line goes on with the rest of the box.
+        let head_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: avail_h }
+        let head_cr = Rect { x: box_cr.x, y: box.rect.y + top_inset, w: box_cr.w, h: std.f64.max(0.0, avail_h - top_inset) }
+        let head = clone_shell_box(box, head_rect, head_cr, true, false, [], mut p.style_pool, mut p.edge_pool, mut p.extras)
+        let tail_h = std.f64.max(bot_inset, box.rect.h - top_inset)
+        let tail_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: tail_h }
+        let tail_cr = Rect { x: box_cr.x, y: box.rect.y, w: box_cr.w, h: std.f64.max(0.0, tail_h - bot_inset) }
+        let tail = clone_shell_box(box, tail_rect, tail_cr, false, true, [], mut p.style_pool, mut p.edge_pool, mut p.extras)
+        tail.run_start = box.run_start
+        tail.run_len = box.run_len
+        let rs = box.run_start.to_u64()
+        for ri in 0..box.run_len.to_u64() {
+            p.run_pool.shift_run(rs + ri, 0.0, -top_inset)
+        }
+        return (.Some(move head), .Some(move tail))
+    }
     if depth >= 24u32
         || box.children.is_empty()
         || is_atomic_kind(box.kind)
@@ -2825,11 +3619,18 @@ priv fn split_box_vertical(
         }
         return (.None, .Some(move box))
     }
+    if fill
+        && (box.kind == BoxKind.Grid
+            || (box.kind == BoxKind.Flex
+                && (p.style_pool.styles[sid].flex_direction == FlexDirection.Row
+                    || p.style_pool.styles[sid].flex_direction == FlexDirection.RowReverse)))
+    {
+        return split_parallel_box(mut p, move box, avail_h, force_progress, depth, allow_empty_head)
+    }
 
-    let ce = p.edge_pool.edges[box.edges_id.to_u64()]
-    let top_inset = ce.border.top + ce.padding.top
-    let bot_inset = ce.border.bottom + ce.padding.bottom
-    let box_cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
+    // In fill mode the empty part below the content of a fixed-height box is breakable, so the
+    // last child need not fit together with it.
+    let fill_driven = fill && box_is_fill_driven(box, p.style_pool, p.edge_pool, p.extras.view_of())
     let is_text_only = all_children_are_text_lines(box)
     let all_kids = std.mem.take(mut box.children)
     let n = all_kids.len()
@@ -2846,7 +3647,7 @@ priv fn split_box_vertical(
         let fit: u64 = 0
         while fit < n {
             let lh = all_kids[fit].rect.h
-            let extra_b = if fit + 1u64 == n { bot_inset + extra_bot_reserve } else { 0.0 }
+            let extra_b = if fit + 1u64 == n && !fill_driven { bot_inset + extra_bot_reserve } else { 0.0 }
             if used + lh + extra_b <= avail_h + 0.05 {
                 used = used + lh
                 fit = fit + 1u64
@@ -2854,19 +3655,24 @@ priv fn split_box_vertical(
                 break
             }
         }
-        if (fit == 0u64 || (fit < orphans && fit < n)) && !force_progress {
+        let too_few = fit == 0u64 || (fit < orphans && fit < n)
+        if too_few && !force_progress && !allow_empty_head {
             box.children = move all_kids
             return (.None, .Some(move box))
         }
-        if fit == 0u64 { fit = 1u64 }
-        let rem_after = n - fit
-        if rem_after > 0u64 && rem_after < widows {
-            let needed = widows - rem_after
-            if fit > needed && (fit - needed) >= orphans {
-                fit = fit - needed
+        if too_few && !force_progress && allow_empty_head {
+            fit = 0u64
+        } else {
+            if fit == 0u64 { fit = 1u64 }
+            let rem_after = n - fit
+            if rem_after > 0u64 && rem_after < widows {
+                let needed = widows - rem_after
+                if fit > needed && (fit - needed) >= orphans {
+                    fit = fit - needed
+                }
             }
         }
-        if fit >= n {
+        if fit >= n && !fill_driven {
             box.children = move all_kids
             return (.Some(move box), .None)
         }
@@ -2875,7 +3681,15 @@ priv fn split_box_vertical(
             if li < fit { head_kids.push(move ln) } else { tail_kids.push(move ln) }
             li = li + 1u64
         }
-        used = top_inset + std.f64.max(0.0, (head_kids[fit - 1u64].rect.y + head_kids[fit - 1u64].rect.h) - (box.rect.y + top_inset))
+        if fit > 0u64 {
+            used = top_inset + std.f64.max(0.0, (head_kids[fit - 1u64].rect.y + head_kids[fit - 1u64].rect.h) - (box.rect.y + top_inset))
+        }
+        if !tail_kids.is_empty() && fill {
+            let last_l = tail_kids[tail_kids.len() - 1u64]
+            bottom_margin_gap = std.f64.max(0.0, (box.rect.y + box.rect.h - bot_inset) - (last_l.rect.y + last_l.rect.h))
+        } else {
+            bottom_margin_gap = 0.0
+        }
     } else {
         let orig_content_top = box.rect.y + top_inset
         let orig_content_bot = box.rect.y + box.rect.h - bot_inset
@@ -2892,7 +3706,7 @@ priv fn split_box_vertical(
             let c_y = child.rect.y
             let c_h = child.rect.h
             let gap = std.f64.max(0.0, c_y - prev_end_y)
-            let tail_res = if (k + 1u64) == n { bottom_margin_gap + bot_inset + extra_bot_reserve } else { 0.0 }
+            let tail_res = if (k + 1u64) == n && !fill_driven { bottom_margin_gap + bot_inset + extra_bot_reserve } else { 0.0 }
             if used + gap + c_h + tail_res <= avail_h + 0.05 {
                 let dy_k = (box.rect.y + used + gap) - c_y
                 if std.f64.abs(dy_k) > 0.001 {
@@ -2905,7 +3719,7 @@ priv fn split_box_vertical(
                 let child_avail = avail_h - (used + gap)
                 let child_force = head_kids.is_empty() && force_progress
                 if child_avail > 0.5 || child_force {
-                    let (ch_h, ch_t) = split_box_vertical(mut p, move child, child_avail, tail_res, child_force, depth + 1u32)
+                    let (ch_h, ch_t) = split_box_vertical(mut p, move child, child_avail, tail_res, child_force, depth + 1u32, fill, allow_empty_head)
                     if ch_h is .Some(hb) {
                         let dy_h = (box.rect.y + used + gap) - hb.rect.y
                         if std.f64.abs(dy_h) > 0.001 {
@@ -2932,19 +3746,33 @@ priv fn split_box_vertical(
             }
             k = k + 1u64
         }
+        if tail_kids.is_empty() {
+            // Only the empty part of a fixed-height box is left: the second part's height
+            // comes from what the box has not used yet (box height minus the first part).
+            bottom_margin_gap = 0.0
+        }
     }
 
-    if tail_kids.is_empty() {
+    if tail_kids.is_empty() && !(fill_driven && box.rect.h + extra_bot_reserve > avail_h + 0.05) {
         box.children = move head_kids
         return (.Some(move box), .None)
     }
-    if head_kids.is_empty() {
+    // An item of a row breaking in parallel may break before its first child when there is a
+    // gap above it (class C), leaving only its top part here.
+    let class_c_ok = fill && depth == 0u32 && !tail_kids.is_empty()
+        && tail_kids[0].rect.y > box.rect.y + top_inset + 0.5
+    if head_kids.is_empty() && !allow_empty_head && !class_c_ok {
+        box.children = move tail_kids
+        return (.None, .Some(move box))
+    }
+    if head_kids.is_empty() && avail_h < top_inset - 0.05 {
         box.children = move tail_kids
         return (.None, .Some(move box))
     }
 
-    let head_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: used }
-    let head_cr = Rect { x: box_cr.x, y: box.rect.y + top_inset, w: box_cr.w, h: std.f64.max(0.0, used - top_inset) }
+    let head_h = if fill { std.f64.max(used, avail_h) } else { used }
+    let head_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: head_h }
+    let head_cr = Rect { x: box_cr.x, y: box.rect.y + top_inset, w: box_cr.w, h: std.f64.max(0.0, head_h - top_inset) }
     let head = clone_shell_box(
         box, head_rect, head_cr, true, false, move head_kids,
         mut p.style_pool, mut p.edge_pool, mut p.extras,
@@ -2952,18 +3780,26 @@ priv fn split_box_vertical(
     head.run_start = box.run_start
     head.run_len = box.run_len
 
-    let dy_0 = box.rect.y - tail_kids[0].rect.y
-    let dy_rest = if had_split_child { (box.rect.y + tail_kids[0].rect.h) - split_orig_k_end } else { dy_0 }
-    for ti in 0..tail_kids.len() {
-        let dyt = if ti == 0u64 { dy_0 } else { dy_rest }
-        if std.f64.abs(dyt) > 0.001 {
-            shift_box_tree_pools(mut tail_kids[ti], 0.0, dyt, mut p.run_pool, mut p.extras)
+    let tail_content_h = bottom_margin_gap
+    if !tail_kids.is_empty() {
+        let dy_0 = box.rect.y - tail_kids[0].rect.y
+        let dy_rest = if had_split_child { (box.rect.y + tail_kids[0].rect.h) - split_orig_k_end } else { dy_0 }
+        for ti in 0..tail_kids.len() {
+            let dyt = if ti == 0u64 { dy_0 } else { dy_rest }
+            if std.f64.abs(dyt) > 0.001 {
+                shift_box_tree_pools(mut tail_kids[ti], 0.0, dyt, mut p.run_pool, mut p.extras)
+            }
         }
+        let last_t = tail_kids[tail_kids.len() - 1u64]
+        tail_content_h = std.f64.max(0.0, (last_t.rect.y + last_t.rect.h) - box.rect.y) + bottom_margin_gap
     }
-    let last_t = tail_kids[tail_kids.len() - 1u64]
-    let tail_content_h = std.f64.max(0.0, (last_t.rect.y + last_t.rect.h) - box.rect.y) + bottom_margin_gap
-    let tail_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: tail_content_h + bot_inset }
-    let tail_cr = Rect { x: box_cr.x, y: box.rect.y, w: box_cr.w, h: tail_content_h }
+    let tail_h = if fill {
+        std.f64.max(tail_content_h + bot_inset, box.rect.h - head_h)
+    } else {
+        tail_content_h + bot_inset
+    }
+    let tail_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: tail_h }
+    let tail_cr = Rect { x: box_cr.x, y: box.rect.y, w: box_cr.w, h: std.f64.max(0.0, tail_h - bot_inset) }
     let tail = clone_shell_box(
         box, tail_rect, tail_cr, false, true, move tail_kids,
         mut p.style_pool, mut p.edge_pool, mut p.extras,
@@ -3021,7 +3857,7 @@ priv fn place_fragmented_table_row(
             any_tail = false
             for ci in 0..nc {
                 if std.mem.take(mut cell_rem[ci]) is .Some(rem_c) {
-                    let (h_opt, t_opt) = split_box_vertical(mut p, move rem_c, avail_slice_h, 0.0, force_p, 0u32)
+                    let (h_opt, t_opt) = split_box_vertical(mut p, move rem_c, avail_slice_h, 0.0, force_p, 0u32, false, false)
                     if h_opt.is_some() { any_head = true }
                     if t_opt.is_some() { any_tail = true }
                     heads[ci] = move h_opt
@@ -5146,12 +5982,9 @@ priv fn paginate_into_builders_impl(
                     if first_top > 0.0 && first_top <= p.remaining_h() {
                         p.cursor_y = p.cursor_y + first_top
                     }
-                } else if !p.page_is_empty {
-                    if gap > 0.0 && gap <= p.remaining_h() {
-                        p.cursor_y = p.cursor_y + gap
-                    } else if gap < 0.0 {
-                        p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
-                    }
+                } else {
+                    let tm = if p.after_forced_break { collapsed_top_margin(child, p.style_pool, p.edge_pool) } else { 0.0 }
+                    p.apply_flow_gap(gap, child.rect.h, tm)
                 }
                 prev_end_y = child.rect.y + child.rect.h
             }
@@ -5590,12 +6423,9 @@ pub fn StreamingPaginatorSession.begin(
                 if first_top > 0.0 && first_top <= p.remaining_h() {
                     p.cursor_y = p.cursor_y + first_top
                 }
-            } else if !p.page_is_empty {
-                if gap > 0.0 && gap <= p.remaining_h() {
-                    p.cursor_y = p.cursor_y + gap
-                } else if gap < 0.0 {
-                    p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
-                }
+            } else {
+                let tm = if p.after_forced_break { collapsed_top_margin(child, p.style_pool, p.edge_pool) } else { 0.0 }
+                p.apply_flow_gap(gap, child.rect.h, tm)
             }
             prev_end_y = child.rect.y + child.rect.h
         }

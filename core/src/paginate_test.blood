@@ -94,6 +94,38 @@ priv fn pt_page_find_text_run(page: PageDisplayList, needle: str) -> Option<Text
     .None
 }
 
+// Background fills of one colour on a page (rects of FillRect commands).
+priv fn pt_page_fills(page: PageDisplayList, r: u8, g: u8, b: u8) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { rect, radii: _, color } => {
+                if color.r == r && color.g == g && color.b == b && color.a > 0u8 {
+                    out.push(rect)
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn pt_fills_bottom(rects: [Rect]) -> f64 {
+    let m = 0.0
+    for r in rects {
+        m = std.f64.max(m, r.y + r.h)
+    }
+    m
+}
+
+priv fn pt_fills_top(rects: [Rect]) -> f64 {
+    let m = 1.0e9
+    for r in rects {
+        m = std.f64.min(m, r.y)
+    }
+    m
+}
+
 priv fn pt_page_count_text_runs(page: PageDisplayList) -> u32 {
     let count: u32 = 0u32
     for cmd in page.commands {
@@ -1454,3 +1486,97 @@ test "gh12 break-inside avoid pushes tall row to fresh page before splitting and
 
 
 
+
+// ============================================================================
+// Fragmentation of fixed-height boxes (CSS Fragmentation 3, matched to Chrome)
+// ============================================================================
+
+priv fn pt_frag_html(body: str) -> str {
+    "<html><head><style>body { margin: 0; font-family: Helvetica; } p { margin: 0; font-size: 10pt; line-height: 12pt; }</style></head><body>$body</body></html>"
+}
+
+test "paginate fixed-height block taller than the space left is sliced across pages" {
+    let html = pt_frag_html("<p>TALL-INTRO</p><div style=\"height: 1000pt; background: #ff0000\"><p>TALL-TOP</p></div><p>TALL-AFTER</p>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let red0 = pt_page_fills(out.pages[0], 255u8, 0u8, 0u8)
+    let red1 = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    assert !red0.is_empty() && !red1.is_empty()
+    // The first piece runs to the page area bottom, the second holds the rest of the 1000pt.
+    let page_bottom = out.pages[0].height - 42.52
+    assert pt_approx(pt_fills_bottom(red0.view_of()), page_bottom, 1.5)
+    let h0 = pt_fills_bottom(red0.view_of()) - pt_fills_top(red0.view_of())
+    let h1 = pt_fills_bottom(red1.view_of()) - pt_fills_top(red1.view_of())
+    assert pt_approx(h0 + h1, 1000.0, 1.5)
+    let .Some(after) = pt_page_find_text_run(out.pages[1], "TALL-AFTER") else { assert false; return }
+    assert after.y > pt_fills_bottom(red1.view_of())
+}
+
+test "paginate empty fixed-height spacer makes blank pages before the next content" {
+    let html = pt_frag_html("<p>SP-A</p><div style=\"height: 1700pt\"></div><p>SP-B</p>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    let .Some(b) = pt_page_find_text_run(out.pages[2], "SP-B") else { assert false; return }
+    // 12 + 1700pt of flow, two page areas of about 757pt: SP-B sits about 198pt down page 3.
+    assert b.y > 42.52 + 180.0 && b.y < 42.52 + 220.0
+}
+
+test "paginate break-inside avoid box taller than a page starts on the next page" {
+    let html = pt_frag_html("<div style=\"height: 300pt\"></div><div style=\"break-inside: avoid; height: 900pt\"><p>AV-TOP</p></div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert !pt_page_contains_text(out.pages[0], "AV-TOP")
+    let .Some(t) = pt_page_find_text_run(out.pages[1], "AV-TOP") else { assert false; return }
+    assert t.y < 42.52 + 20.0
+}
+
+test "paginate margin running past the page end moves the next box to the next page" {
+    let html = pt_frag_html("<div style=\"height: 700pt; margin-bottom: 80pt\"></div><p>MG-AFTER</p>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let .Some(t) = pt_page_find_text_run(out.pages[1], "MG-AFTER") else { assert false; return }
+    assert t.y < 42.52 + 20.0
+}
+
+test "paginate bordered box keeps its block-end border with its last child" {
+    let html = pt_frag_html("<div style=\"height: 700pt\"></div><div style=\"border-bottom: 30pt solid #0000ff\"><p>DEC-L1</p><p>DEC-L2</p><p>DEC-L3</p><p>DEC-L4</p></div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "DEC-L3")
+    assert pt_page_contains_text(out.pages[1], "DEC-L4")
+}
+
+test "paginate grid row of breakable items breaks inside the items in parallel" {
+    let html = pt_frag_html("<div style=\"height: 700pt\"></div><div style=\"display: grid; grid-template-columns: 1fr 1fr\"><div style=\"height: 150pt; background: #ff0000\"><p>G-LEFT</p></div><div style=\"height: 100pt; background: #00ff00\"><p>G-RIGHT</p></div></div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let red0 = pt_page_fills(out.pages[0], 255u8, 0u8, 0u8)
+    let red1 = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    let green1 = pt_page_fills(out.pages[1], 0u8, 255u8, 0u8)
+    assert !red0.is_empty() && !red1.is_empty() && !green1.is_empty()
+    assert pt_page_contains_text(out.pages[0], "G-LEFT")
+    assert pt_page_contains_text(out.pages[0], "G-RIGHT")
+    let h0 = pt_fills_bottom(red0.view_of()) - pt_fills_top(red0.view_of())
+    let h1 = pt_fills_bottom(red1.view_of()) - pt_fills_top(red1.view_of())
+    assert pt_approx(h0 + h1, 150.0, 1.5)
+}
+
+test "paginate bottom-anchored absolute child of a fragmented block lands on its last page" {
+    let html = pt_frag_html("<div style=\"position: relative; height: 900pt; border-bottom: 10pt solid #0000ff\"><p>ABS-TOP</p><div style=\"position: absolute; bottom: 20pt; left: 0\"><p>ABS-BOTTOM</p></div></div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "ABS-TOP")
+    assert !pt_page_contains_text(out.pages[0], "ABS-BOTTOM")
+    let .Some(t) = pt_page_find_text_run(out.pages[1], "ABS-BOTTOM") else { assert false; return }
+    // 910pt box, about 757pt on page 1: the label ends 20pt above the box's border-box end
+    // (Chrome measures from there in a fragmented block), about 133pt down page 2.
+    assert t.y > 42.52 + 100.0 && t.y < 42.52 + 145.0
+}
+
+test "paginate box after a forced break keeps its top margin" {
+    let html = pt_frag_html("<p>FB-FIRST</p><section style=\"break-before: page\"><h2 style=\"margin-top: 30pt; font-size: 12pt\">FB-HEAD</h2></section>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let .Some(t) = pt_page_find_text_run(out.pages[1], "FB-HEAD") else { assert false; return }
+    // Chrome keeps the 30pt margin after a forced break (it truncates it only at unforced ones).
+    assert t.y > 42.52 + 30.0
+}

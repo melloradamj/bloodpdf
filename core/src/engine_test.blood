@@ -1673,3 +1673,506 @@ test "engine repeats table header and footer groups up to a quarter of the page 
         assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTMARK") == res.page_count
     }
 }
+
+// ----------------------------------------------------------------------------
+// Resource check for uncompressed PDFs: every name a page's content stream (and the form
+// XObjects it draws) uses with Do, gs, sh, Tf or scn must be defined in its /Resources.
+// ----------------------------------------------------------------------------
+
+priv fn rc_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0x0Cu8 || c == 0u8
+}
+
+priv fn rc_is_delim(c: u8) -> bool {
+    c == '/' || c == '[' || c == ']' || c == '<' || c == '>' || c == '(' || c == ')' || c == '{' || c == '}' || c == '%'
+}
+
+priv fn rc_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn rc_eq(pdf: [u8], a: u64, b: u64, s: str) -> bool {
+    if b - a != s.len() {
+        return false
+    }
+    for k in 0..s.len() {
+        if pdf[a + k] != s.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rc_same(pdf: [u8], a: u64, b: u64, c: u64, d: u64) -> bool {
+    if b - a != d - c {
+        return false
+    }
+    for k in 0..(b - a) {
+        if pdf[a + k] != pdf[c + k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rc_skip_ws(pdf: [u8], i: u64, end: u64) -> u64 {
+    let j = i
+    while j < end && rc_is_ws(pdf[j]) {
+        j += 1u64
+    }
+    j
+}
+
+// Body offset of each object ("<id> 0 obj" at a line start), 0 when there is none.
+priv fn rc_index_objects(pdf: [u8]) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    let n = pdf.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j = i
+        let id: u64 = 0u64
+        while j < n && rc_is_digit(pdf[j]) {
+            id = id * 10u64 + (pdf[j] - '0').to_u64()
+            j += 1u64
+        }
+        if j > i && j + 6u64 <= n && rc_eq(pdf, j, j + 6u64, " 0 obj") {
+            while idx.len() <= id {
+                idx.push(0u64)
+            }
+            if idx[id] == 0u64 {
+                idx[id] = j + 6u64
+            }
+        }
+        while i < n && pdf[i] != '\n' {
+            i += 1u64
+        }
+        i += 1u64
+    }
+    idx
+}
+
+// End of the value that starts at `i` (a dict, array, string, name, number or `n 0 R`).
+priv fn rc_value_end(pdf: [u8], i: u64, end: u64) -> u64 {
+    if i >= end {
+        return end
+    }
+    let c = pdf[i]
+    if c == '<' && i + 1u64 < end && pdf[i + 1u64] == '<' {
+        let depth: u64 = 0u64
+        let j = i
+        while j + 1u64 < end {
+            if pdf[j] == '<' && pdf[j + 1u64] == '<' {
+                depth += 1u64
+                j += 2u64
+            } else if pdf[j] == '>' && pdf[j + 1u64] == '>' {
+                depth -= 1u64
+                j += 2u64
+                if depth == 0u64 {
+                    return j
+                }
+            } else if pdf[j] == '(' {
+                j = rc_string_end(pdf, j, end)
+            } else {
+                j += 1u64
+            }
+        }
+        return end
+    }
+    if c == '[' {
+        let depth: u64 = 0u64
+        let j = i
+        while j < end {
+            if pdf[j] == '[' {
+                depth += 1u64
+            } else if pdf[j] == ']' {
+                depth -= 1u64
+                if depth == 0u64 {
+                    return j + 1u64
+                }
+            }
+            j += 1u64
+        }
+        return end
+    }
+    if c == '(' {
+        return rc_string_end(pdf, i, end)
+    }
+    if c == '<' {
+        let j = i
+        while j < end && pdf[j] != '>' {
+            j += 1u64
+        }
+        return if j < end { j + 1u64 } else { end }
+    }
+    let j = i + 1u64
+    while j < end && !rc_is_ws(pdf[j]) && !rc_is_delim(pdf[j]) {
+        j += 1u64
+    }
+    // `n 0 R`
+    if rc_is_digit(c) {
+        let k = rc_skip_ws(pdf, j, end)
+        let k2 = k
+        while k2 < end && rc_is_digit(pdf[k2]) {
+            k2 += 1u64
+        }
+        if k2 > k {
+            let k3 = rc_skip_ws(pdf, k2, end)
+            if k3 < end && pdf[k3] == 'R' && (k3 + 1u64 >= end || rc_is_ws(pdf[k3 + 1u64]) || rc_is_delim(pdf[k3 + 1u64])) {
+                return k3 + 1u64
+            }
+        }
+    }
+    j
+}
+
+priv fn rc_string_end(pdf: [u8], i: u64, end: u64) -> u64 {
+    let depth: u64 = 0u64
+    let j = i
+    while j < end {
+        let c = pdf[j]
+        if c == '\\' {
+            j += 2u64
+            continue
+        }
+        if c == '(' {
+            depth += 1u64
+        } else if c == ')' {
+            depth -= 1u64
+            if depth == 0u64 {
+                return j + 1u64
+            }
+        }
+        j += 1u64
+    }
+    end
+}
+
+// The value of `/key` in the dict at `start` (which must begin with `<<`).
+priv fn rc_dict_get(pdf: [u8], start: u64, end: u64, key: [u8]) -> Option<(u64, u64)> {
+    let dend = rc_value_end(pdf, start, end)
+    let i = start + 2u64
+    while i < dend {
+        i = rc_skip_ws(pdf, i, dend)
+        if i + 1u64 >= dend || pdf[i] != '/' {
+            return .None
+        }
+        let ks = i
+        let ke = rc_value_end(pdf, i, dend)
+        let vs = rc_skip_ws(pdf, ke, dend)
+        let ve = rc_value_end(pdf, vs, dend)
+        if ke - ks == key.len() {
+            let same = for k in 0..key.len() {
+                if pdf[ks + k] != key[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if same {
+                return .Some((vs, ve))
+            }
+        }
+        i = ve
+    }
+    .None
+}
+
+priv fn rc_dict_get_str(pdf: [u8], start: u64, end: u64, key: str) -> Option<(u64, u64)> {
+    let kb = std.bytes.of_str(key)
+    rc_dict_get(pdf, start, end, kb.view_of())
+}
+
+// The object number of a `n 0 R` value, if it is one.
+priv fn rc_ref_id(pdf: [u8], vs: u64, ve: u64) -> Option<u64> {
+    if ve == 0u64 || vs >= ve || pdf[ve - 1u64] != 'R' || !rc_is_digit(pdf[vs]) {
+        return .None
+    }
+    let id: u64 = 0u64
+    let j = vs
+    while j < ve && rc_is_digit(pdf[j]) {
+        id = id * 10u64 + (pdf[j] - '0').to_u64()
+        j += 1u64
+    }
+    .Some(id)
+}
+
+// A value with references followed: the object's own value (a stream's dict).
+priv fn rc_resolve(pdf: [u8], idx: [u64], vs: u64, ve: u64) -> (u64, u64) {
+    if rc_ref_id(pdf, vs, ve) is .Some(id) {
+        if id < idx.len() && idx[id] != 0u64 {
+            let s = rc_skip_ws(pdf, idx[id], pdf.len())
+            return (s, rc_value_end(pdf, s, pdf.len()))
+        }
+        return (0u64, 0u64)
+    }
+    (vs, ve)
+}
+
+// The data of stream object `id`, from its /Length.
+priv fn rc_stream_data(pdf: [u8], idx: [u64], id: u64) -> (u64, u64) {
+    if id >= idx.len() || idx[id] == 0u64 {
+        return (0u64, 0u64)
+    }
+    let ds = rc_skip_ws(pdf, idx[id], pdf.len())
+    let de = rc_value_end(pdf, ds, pdf.len())
+    let .Some((ls, le)) = rc_dict_get_str(pdf, ds, pdf.len(), "/Length") else {
+        return (0u64, 0u64)
+    }
+    let len: u64 = 0u64
+    for k in ls..le {
+        if rc_is_digit(pdf[k]) {
+            len = len * 10u64 + (pdf[k] - '0').to_u64()
+        }
+    }
+    let s = rc_skip_ws(pdf, de, pdf.len())
+    if !rc_eq(pdf, s, s + 6u64, "stream") {
+        return (0u64, 0u64)
+    }
+    let s2 = s + 6u64
+    let s3 = if pdf[s2] == '\r' { s2 + 2u64 } else { s2 + 1u64 }
+    (s3, std.num.min(s3 + len, pdf.len()))
+}
+
+priv struct RcState {
+    missing: Vec<str>
+    forms_seen: Vec<bool>
+    forms_checked: u32
+}
+
+// Whether resource dict `res` (a value range, maybe a reference) defines `name` under `cat`.
+priv fn rc_res_lookup(pdf: [u8], idx: [u64], res: (u64, u64), cat: str, ns: u64, ne: u64) -> Option<(u64, u64)> {
+    let (rs, re) = rc_resolve(pdf, idx, res.0, res.1)
+    if re <= rs || !rc_eq(pdf, rs, rs + 2u64, "<<") {
+        return .None
+    }
+    let .Some((cs, ce)) = rc_dict_get_str(pdf, rs, re, cat) else {
+        return .None
+    }
+    let (ds, de) = rc_resolve(pdf, idx, cs, ce)
+    if de <= ds || !rc_eq(pdf, ds, ds + 2u64, "<<") {
+        return .None
+    }
+    rc_dict_get(pdf, ds, de, pdf[ns..ne])
+}
+
+priv fn rc_check_content(pdf: [u8], idx: [u64], cs: u64, ce: u64, res: (u64, u64), where_: str, depth: u32, mut st: RcState) -> () {
+    let i = cs
+    let name_s: u64 = 0u64
+    let name_e: u64 = 0u64
+    while i < ce {
+        i = rc_skip_ws(pdf, i, ce)
+        if i >= ce {
+            break
+        }
+        let c = pdf[i]
+        if c == '/' {
+            name_s = i
+            name_e = rc_value_end(pdf, i, ce)
+            i = name_e
+            continue
+        }
+        if c == '(' || c == '<' || c == '[' || c == ']' || rc_is_digit(c) || c == '-' || c == '.' || c == '+' {
+            let e = if c == '[' || c == ']' { i + 1u64 } else { rc_value_end(pdf, i, ce) }
+            i = if e > i { e } else { i + 1u64 }
+            continue
+        }
+        let os = i
+        while i < ce && !rc_is_ws(pdf[i]) && !rc_is_delim(pdf[i]) {
+            i += 1u64
+        }
+        if i == os {
+            i += 1u64
+            continue
+        }
+        let cat = if rc_eq(pdf, os, i, "Do") {
+            "/XObject"
+        } else if rc_eq(pdf, os, i, "gs") {
+            "/ExtGState"
+        } else if rc_eq(pdf, os, i, "sh") {
+            "/Shading"
+        } else if rc_eq(pdf, os, i, "Tf") {
+            "/Font"
+        } else if rc_eq(pdf, os, i, "scn") || rc_eq(pdf, os, i, "SCN") {
+            "/Pattern"
+        } else {
+            ""
+        }
+        if !cat.is_empty() && name_e > name_s {
+            if rc_res_lookup(pdf, idx, res, cat, name_s, name_e) is .Some((vs, ve)) {
+                if cat == "/XObject" && depth < 8u32 {
+                    if rc_ref_id(pdf, vs, ve) is .Some(fid) {
+                        while st.forms_seen.len() <= fid {
+                            st.forms_seen.push(false)
+                        }
+                        if !st.forms_seen[fid] {
+                            st.forms_seen[fid] = true
+                            let (fs, fe) = rc_resolve(pdf, idx, vs, ve)
+                            let is_form = if rc_dict_get_str(pdf, fs, fe, "/Subtype") is .Some((ss, se)) { rc_eq(pdf, ss, se, "/Form") } else { false }
+                            if is_form {
+                                st.forms_checked += 1u32
+                                let fres = if rc_dict_get_str(pdf, fs, fe, "/Resources") is .Some(r) { r } else { res }
+                                let (ds, de) = rc_stream_data(pdf, idx, fid)
+                                rc_check_content(pdf, idx, ds, de, fres, "$where_ form $fid", depth + 1u32, mut st)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let nm = std.text.from_utf8_lossy(pdf[name_s..name_e])
+                st.missing.push("$where_: $cat $nm")
+            }
+        }
+        if !cat.is_empty() || (pdf[os] >= 'A' && pdf[os] <= 'z') {
+            name_s = 0u64
+            name_e = 0u64
+        }
+    }
+}
+
+// Missing resources of every page of an uncompressed PDF ("page n: /Cat /Name"), the number
+// of pages and of form XObjects checked.
+priv fn rc_check_pdf(pdf: [u8]) -> (Vec<str>, u32, u32) {
+    let idx = rc_index_objects(pdf)
+    let st = RcState { missing: [], forms_seen: [], forms_checked: 0u32 }
+    let pages: u32 = 0u32
+    for id in 0..idx.len() {
+        if idx[id] == 0u64 {
+            continue
+        }
+        let ds = rc_skip_ws(pdf, idx[id], pdf.len())
+        if !rc_eq(pdf, ds, ds + 2u64, "<<") {
+            continue
+        }
+        let de = rc_value_end(pdf, ds, pdf.len())
+        let .Some((ts, te)) = rc_dict_get_str(pdf, ds, de, "/Type") else {
+            continue
+        }
+        if !rc_eq(pdf, ts, te, "/Page") {
+            continue
+        }
+        pages += 1u32
+        let res = if rc_dict_get_str(pdf, ds, de, "/Resources") is .Some(r) { r } else { (0u64, 0u64) }
+        let .Some((cs, ce)) = rc_dict_get_str(pdf, ds, de, "/Contents") else {
+            continue
+        }
+        // One stream or an array of them (body + overlay): names resolve against the page.
+        let refs: Vec<u64> = []
+        if pdf[cs] == '[' {
+            let j = cs + 1u64
+            while j < ce - 1u64 {
+                j = rc_skip_ws(pdf, j, ce - 1u64)
+                if j >= ce - 1u64 {
+                    break
+                }
+                let e = rc_value_end(pdf, j, ce - 1u64)
+                if rc_ref_id(pdf, j, e) is .Some(rid) {
+                    refs.push(rid)
+                }
+                j = if e > j { e } else { j + 1u64 }
+            }
+        } else if rc_ref_id(pdf, cs, ce) is .Some(rid) {
+            refs.push(rid)
+        }
+        for rid in refs {
+            let (ss, se) = rc_stream_data(pdf, idx, rid)
+            rc_check_content(pdf, idx, ss, se, res, "page object $id", 0u32, mut st)
+        }
+    }
+    (move st.missing, pages, st.forms_checked)
+}
+
+priv fn engine_test_streamed_effects_table(n_rows: u64, css: str, cell: str) -> str {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<!DOCTYPE html><html><head><style>table{width:100%;border-collapse:collapse}td,th{border:1px solid #333}")
+    sb.push_str(css)
+    sb.push_str("</style></head><body><table><thead><tr><th>HEAD</th><th>V</th></tr></thead><tbody>")
+    for i in 1..(n_rows + 1u64) {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("</td><td>")
+        if i % 37u64 == 5u64 {
+            sb.push_str(cell)
+        } else {
+            sb.push_str("V")
+        }
+        sb.push_str("</td></tr>")
+    }
+    sb.push_str("</tbody><tfoot><tr><td>FOOTMARK</td><td>F</td></tr></tfoot></table></body></html>")
+    sb.into_str_lossy()
+}
+
+priv fn engine_test_check_streamed_effects(css: str, cell: str) -> () {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for n in [100u64, 300u64] {
+        let res = render_html_to_pdf(engine_test_streamed_effects_table(n, css, cell), opts)
+        assert res.page_count >= 3u32
+        let (missing, pages, _) = rc_check_pdf(res.pdf_bytes.view_of())
+        assert pages == res.page_count
+        assert missing.is_empty()
+        // The header and the footer repeat on every page, effects and all.
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "HEAD") == res.page_count
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTMARK") == res.page_count
+    }
+}
+
+test "a streamed table defines every resource its rows and footer use on each page" {
+    // A <tbody> of 128+ rows streams: pages are written as they fill. Opacity (a form
+    // XObject) and gradients (shadings, soft masks) in its rows or footer group were drawn
+    // into a scratch writer that was thrown away: the page referenced /Fm0 or /SH0 that no
+    // /Resources defined (an invalid PDF; poppler: "XObject 'Fm0' is unknown"), and a margin
+    // box's /GS0 too. Now each page writes those objects with itself. 100 rows: the whole-
+    // document path, which must stay valid.
+    let img = engine_test_make_png_uri()
+    let cells = ["V", "<img src=\"$img\" style=\"width:8px;opacity:.5\"> I"]
+    let cases = [
+        "tfoot{opacity:.6;background:#cfc}",
+        "td{opacity:.7}",
+        "tfoot{background:linear-gradient(rgba(255,0,0,.2),blue)}",
+        "tfoot td{background:radial-gradient(#fff,#888)}",
+        "@page{@top-center{content:\"TOPMARK\";color:rgba(0,0,0,.5)}}tfoot{opacity:.6}",
+    ]
+    for css in cases {
+        for cell in cells {
+            engine_test_check_streamed_effects(css, cell)
+        }
+    }
+}
+
+test "a streamed table whose header group or rows have opacity or a gradient renders" {
+    // The streamed table refused to start when its first rows or header needed such objects,
+    // and the parser had already handed its DOM over: the next tag trapped (out of bounds).
+    let cases = [
+        "thead{opacity:.5}",
+        "tr:nth-child(odd){opacity:.8}",
+        "thead{background:linear-gradient(to right,#f88,#88f)}",
+        "tr:nth-child(3n){background:radial-gradient(#fff,#888)}",
+        "thead{opacity:.5;background:linear-gradient(red,blue)}tfoot{opacity:.6}tr:nth-child(odd){opacity:.8}",
+    ]
+    for css in cases {
+        engine_test_check_streamed_effects(css, "V")
+    }
+}
+
+test "a streamed table draws opacity groups on every page it repeats them" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(engine_test_streamed_effects_table(300u64, "thead{opacity:.5}tfoot{opacity:.6}tr:nth-child(odd){opacity:.8}", "V"), opts)
+    assert res.page_count >= 3u32
+    let (missing, _, forms) = rc_check_pdf(res.pdf_bytes.view_of())
+    assert missing.is_empty()
+    // A header and a footer form on each page, and one per odd row (150) plus the footer row's.
+    assert forms >= res.page_count * 2u32 + 150u32
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ca 0.5")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ca 0.6")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ca 0.8")
+}
+
+test "resource check finds a name the page does not define" {
+    // The checker itself: a page drawing /Fm9 with no /XObject entry for it.
+    let pdf = std.bytes.of_str("%PDF-1.7\n1 0 obj\n<< /Type /Page /Contents 2 0 R /Resources << /Font << /F1 3 0 R >> >> >>\nendobj\n2 0 obj\n<< /Length 30 >>\nstream\nBT /F1 12 Tf ET q /Fm9 Do Q\n\nendstream\nendobj\n3 0 obj\n<< /Type /Font >>\nendobj\n")
+    let (missing, pages, _) = rc_check_pdf(pdf.view_of())
+    assert pages == 1u32
+    assert missing.len() == 1u64
+    assert missing[0].ends_with("/XObject /Fm9")
+}

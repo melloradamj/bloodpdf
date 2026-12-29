@@ -14099,8 +14099,7 @@ pub fn lazy_table_later_bodies(lazy: LazyTableContext, tbody_id: u32, style_pool
 }
 
 // The first footer group after the streamed <tbody> (parsed after the last batch, node ids from
-// `min_node_id`), as HTML for the real pass (TableColHint.footer_html), or "". Not one that would
-// stop the streamed table from starting (StreamingPaginatorSession.begin): opacity or gradients.
+// `min_node_id`), as HTML for the real pass (TableColHint.footer_html), or "".
 pub fn lazy_table_trailing_footer_html(lazy: LazyTableContext, tbody_id: u32, min_node_id: u32, style_pool: StylePool) -> str {
     let dom = lazy.dom
     if tbody_id.to_u64() >= dom.nodes.len() {
@@ -14113,31 +14112,6 @@ pub fn lazy_table_trailing_footer_html(lazy: LazyTableContext, tbody_id: u32, mi
             let sid = if su < lazy.node_style.len() { lazy.node_style[su].to_u64() } else { 0u64 }
             let disp = if sid < style_pool.styles.len() { style_pool.styles[sid].display } else { Display.Block }
             if disp != Display.None && (dom.node_tag_is(sib, "tfoot") || disp == Display.TableFooterGroup) {
-                let stack: Vec<u32> = [sib]
-                while !stack.is_empty() {
-                    let top = stack.len() - 1u64
-                    let cur = stack[top]
-                    stack.truncate(top)
-                    let cu = cur.to_u64()
-                    if dom.nodes[cu].kind == NodeKind.Element {
-                        let csid = if cu < lazy.node_style.len() { lazy.node_style[cu].to_u64() } else { 0u64 }
-                        if csid < style_pool.styles.len() {
-                            let st = style_pool.styles[csid]
-                            if st.opacity < 0.999
-                                || st.background_gradient.is_some()
-                                || st.background_radial_gradient.is_some()
-                                || st.background_conic_gradient.is_some()
-                            {
-                                return ""
-                            }
-                        }
-                    }
-                    let c = dom.first_child(cur)
-                    while c != DOM_NONE {
-                        stack.push(c)
-                        c = dom.next_sibling(c)
-                    }
-                }
                 return dom_outer_html(dom, sib, 1048576u64)
             }
         }

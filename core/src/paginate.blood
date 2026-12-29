@@ -1124,6 +1124,13 @@ priv fn flush_ready_pages(
             })
         } else {
             p.stream_enc.begin_page(fonts)
+            if direct_sw {
+                // Objects the page needs (opacity groups, gradients) are written with it.
+                if std.mem.take(mut p.sw) is .Some(sw) {
+                    p.stream_enc.attach_writer(sw)
+                    p.sw = .Some(move sw)
+                }
+            }
             paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
             begin_page_content_scale(mut p.stream_cmds, p.pages[pg_u])
             let n_top = boxes.len()
@@ -7708,11 +7715,6 @@ pub fn StreamingPaginatorSession.begin(
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> Option<StreamingPaginatorSession> {
-    if box_tree_needs_writer_objects(fixed_boxes.view_of(), style_pool, extras.view_of(), 0u32)
-        || box_tree_needs_writer_objects(root_box.children.view_of(), style_pool, extras.view_of(), 0u32)
-    {
-        return .None
-    }
     if has_visible_chrome(root_box, style_pool, edge_pool, extras.view_of()) || root_box.run_len > 0u16 {
         return .None
     }
@@ -8323,14 +8325,15 @@ pub fn StreamingPaginatorSession.step_overlays(
                 ov.string_last.view_of(),
                 mut fonts,
             )
-            let ov_bytes = sess.p.stream_enc.encode_overlay_stream(
+            sess.p.stream_enc.encode_overlay_into_sw(
+                mut sw,
+                ov.overlay_id,
                 ov.width,
                 ov.height,
                 mut sess.p.stream_cmds,
                 fonts,
                 sess.p.stream_compress,
             )
-            sw.write_overlay_stream(ov.overlay_id, ov_bytes.view_of(), sess.p.stream_compress)
             for i in 0..ov.string_last.len() {
                 str_pairs_set(mut sess.running_strings, ov.string_last[i].0, ov.string_last[i].1.clone())
             }

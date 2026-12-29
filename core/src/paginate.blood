@@ -638,6 +638,81 @@ priv fn is_solid_vis_border(b: BorderSide) -> bool {
     b.width > 0.0 && b.style == BorderStyle.Solid && !b.color.is_transparent()
 }
 
+// text-shadow (CSS Text Decoration 3): each shadow is the run's glyphs in the shadow colour,
+// offset, painted before the text, the list's last shadow first (the first ends on top).
+// The copies are filled glyph outlines, not text, so copy-and-paste and search see the text
+// once. PDF has no blur: a blurred shadow is a filled copy with a thin stroke plus a wider,
+// fainter stroke (Gaussian sigma = blur / 2), with alphas set so a stroke's centre reaches the
+// peak a blurred stroke would (erf(w / (2*sqrt(2)*sigma)), w = 9% of the font size).
+// Runs not drawn from an embedded TrueType font keep run.shadows: the PDF writer draws those
+// copies as text marked /Artifact with an empty /ActualText.
+priv fn push_text_shadow_paths(mut cmds: Vec<DrawCommand>, mut run: TextRun, fonts: FontRegistry) -> () {
+    let go_opt = fonts.text_run_outline(run)
+    let go = if go_opt is .Some(g) { g } else { return }
+    let sc = go.scale
+    if sc <= 0.0 {
+        return
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(go.xs.len())
+    for si in 0..go.shapes.len() {
+        for gi in 0..go.xs.len() {
+            if go.shape_of[gi].to_u64() == si { order.push(gi) }
+        }
+    }
+    let n = run.shadows.len()
+    for ri in 0..n {
+        let sh = run.shadows[n - 1 - ri]
+        if sh.color.is_transparent() {
+            continue
+        }
+        let opaque = Color.rgb(sh.color.r, sh.color.g, sh.color.b)
+        let a = sh.color.alpha_f64()
+        let sigma = sh.blur * 0.5
+        let blurred = sigma >= 0.3
+        let peak = if blurred {
+            std.f64.clamp(a * shadow_erf(run.font_size * 0.09 / (2.8284271247 * sigma)), 0.0, 0.999)
+        } else {
+            a
+        }
+        let halo_a = peak * 0.4
+        let core_a = if blurred { 1.0 - (1.0 - peak) / (1.0 - halo_a) } else { a }
+        // Same colour and alpha for every copy of one shadow, so the painting order of the
+        // copies does not change the result: draw them grouped by glyph, which puts identical
+        // path bytes next to each other for the stream compressor.
+        for gi in move order.clone() {
+            let shape = go.shapes[go.shape_of[gi].to_u64()].view_of()
+            cmds.push(DrawCommand.SaveState)
+            cmds.push(DrawCommand.Transform {
+                matrix: Matrix2D { a: sc, b: 0.0, c: 0.0, d: -sc, e: go.xs[gi] + sh.offset_x, f: go.ys[gi] + sh.offset_y }
+            })
+            if blurred {
+                let halo = VectorPath.empty()
+                halo.ops = shape.to_vec()
+                halo.stroke_color = .Some(opaque)
+                halo.stroke_width = sigma * 2.5 / sc
+                halo.stroke_opacity = halo_a
+                halo.line_join = LineJoin.Round
+                halo.line_cap = LineCap.Round
+                cmds.push(DrawCommand.DrawPath { path: move halo })
+            }
+            let core = VectorPath.empty()
+            core.ops = shape.to_vec()
+            core.fill_color = .Some(opaque)
+            core.fill_opacity = core_a
+            if blurred {
+                core.stroke_color = .Some(opaque)
+                core.stroke_width = sigma / sc
+                core.stroke_opacity = core_a
+                core.line_join = LineJoin.Round
+                core.line_cap = LineCap.Round
+            }
+            cmds.push(DrawCommand.DrawPath { path: move core })
+            cmds.push(DrawCommand.RestoreState)
+        }
+    }
+    run.shadows = []
+}
+
 priv fn emit_box_runs_fast(
     mut p: Paginator,
     b: LayoutBox,
@@ -663,6 +738,9 @@ priv fn emit_box_runs_fast(
         if !p.stream_enc.emit_pool_run_fast(p.run_pool, r_idx, ph, y_eff) {
             let run = p.run_pool.materialize(r_idx)
             run.y = y_eff
+            if !run.shadows.is_empty() {
+                push_text_shadow_paths(mut p.stream_cmds, mut run, fonts)
+            }
             p.stream_cmds.push(DrawCommand.DrawText { run: move run })
             p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
         }
@@ -4585,6 +4663,33 @@ priv fn run_paint_stack(
                                 } else if run.snap_y {
                                     run.y = blink_snap_px_pt(run.y)
                                 }
+                            }
+                            if !run.shadows.is_empty() {
+                                // text-shadow also shadows the decoration lines (Blink paints them with the text)
+                                if has_deco {
+                                    let deco_st = style_pool.styles[sid].clone()
+                                    let nsh = run.shadows.len()
+                                    for ri in 0..nsh {
+                                        let sh = run.shadows[nsh - 1 - ri]
+                                        if sh.color.is_transparent() { continue }
+                                        let dcol = if sh.blur * 0.5 >= 0.3 {
+                                            let a = sh.color.alpha_f64() * shadow_erf(run.font_size * 0.06 / (1.4142135624 * sh.blur))
+                                            Color.rgba(sh.color.r, sh.color.g, sh.color.b, std.f64.clamp(a * 255.0 + 0.5, 1.0, 255.0).to_u8())
+                                        } else {
+                                            sh.color
+                                        }
+                                        deco_st.text_decoration_color = .Some(dcol)
+                                        let sh_cmds = build_text_decoration_commands_geom(
+                                            run.x + sh.offset_x, run.y + sh.offset_y, run.width, run.font_size, dcol,
+                                            deco_st,
+                                            fonts.metrics(run.font_id),
+                                        )
+                                        for dc in move sh_cmds {
+                                            cmds.push(move dc)
+                                        }
+                                    }
+                                }
+                                push_text_shadow_paths(mut cmds, mut run, fonts)
                             }
                             if has_deco {
                                 let rx = run.x

@@ -1917,3 +1917,33 @@ test "goldmine css hyphens keep-all unicode-bidi border color ch logical sizing 
     assert css_test_approx(ps.margin_top, 22.5) && css_test_approx(ps.margin_right, 15.0)
     assert ps.border_top.style == BorderStyle.Solid && css_test_approx(ps.border_top.width, 3.0)
 }
+
+test "css word-spacing percentage follows each element's font-size like Blink" {
+    let html = "<html><body><div id=\"p\" style=\"font-size: 10pt; word-spacing: 50%\"><span id=\"c\" style=\"font-size: 20pt\">x</span></div><div id=\"n\" style=\"word-spacing: normal\">y</div></body></html>"
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_approx(st.style_of(css_find_id(tree, "p")).word_spacing, 5.0)
+    assert css_test_approx(st.style_of(css_find_id(tree, "c")).word_spacing, 10.0)
+    assert css_test_approx(st.style_of(css_find_id(tree, "n")).word_spacing, 0.0)
+}
+
+test "css text-shadow list parsing inheritance and font-variant caps keywords" {
+    let html = "<html><body><div id=\"p\" style=\"color: #00f; text-shadow: 1pt 2pt 3pt red, -1pt 0 #0f0, 2pt 2pt\"><span id=\"c\">x</span><span id=\"n\" style=\"text-shadow: none\">y</span><span id=\"bad\" style=\"text-shadow: 1pt\">z</span></div><p id=\"asc\" style=\"font-variant-caps: all-small-caps\">a</p><p id=\"pc\" style=\"font-variant-caps: petite-caps\">a</p><p id=\"fsc\" style=\"font: small-caps 12pt serif\">a</p><p id=\"freset\" style=\"font-variant: small-caps; font: 12pt serif\">a</p></body></html>"
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let p = st.style_of(css_find_id(tree, "p"))
+    assert p.text_shadows.len() == 3u64
+    assert css_test_approx(p.text_shadows[0].offset_x, 1.0) && css_test_approx(p.text_shadows[0].offset_y, 2.0)
+    assert css_test_approx(p.text_shadows[0].blur, 3.0) && p.text_shadows[0].color == Color.rgb(255, 0, 0)
+    assert css_test_approx(p.text_shadows[1].offset_x, -1.0) && p.text_shadows[1].color == Color.rgb(0, 255, 0)
+    // no colour: currentColor
+    assert p.text_shadows[2].color == Color.rgb(0, 0, 255)
+    // inherited; `none` clears; an invalid value is ignored (keeps the inherited list)
+    assert st.style_of(css_find_id(tree, "c")).text_shadows.len() == 3u64
+    assert st.style_of(css_find_id(tree, "n")).text_shadows.is_empty()
+    assert st.style_of(css_find_id(tree, "bad")).text_shadows.len() == 3u64
+    assert st.style_of(css_find_id(tree, "asc")).font_variant == FontVariant.AllSmallCaps
+    assert st.style_of(css_find_id(tree, "pc")).font_variant == FontVariant.SmallCaps
+    assert st.style_of(css_find_id(tree, "fsc")).font_variant == FontVariant.SmallCaps
+    assert st.style_of(css_find_id(tree, "freset")).font_variant == FontVariant.Normal
+}

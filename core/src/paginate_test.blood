@@ -2074,3 +2074,34 @@ test "paginate repeated table footer keeps its collapsed bottom border on the pa
         assert pt_fills_bottom(fills.view_of()) <= 180.0 + 0.5
     }
 }
+
+test "paginate keeps widows in a paragraph with a floated first letter and moves the float with its line" {
+    // 160pt of page content: the 115pt block leaves room for three 14pt lines (and the 30pt float)
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-size: 10pt; line-height: 14pt; } p { margin: 0; } p::first-letter { float: left; font-size: 30pt; line-height: 30pt; }</style></head><body><div style=\"height: 115pt\"></div><p>Xone<br>two<br>three<br>four</p></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    // widows: two lines on each page, the float with the first line
+    assert pt_page_contains_text(out.pages[0], "X")
+    assert pt_page_contains_text(out.pages[0], "one")
+    assert pt_page_contains_text(out.pages[0], "two")
+    assert !pt_page_contains_text(out.pages[0], "three")
+    assert pt_page_contains_text(out.pages[1], "three")
+    assert pt_page_contains_text(out.pages[1], "four")
+}
+
+test "paginate moves a line to the next page when the float beside it does not fit" {
+    // room for one 14pt line, not for the 30pt drop cap: both go to the next page (as in Chrome)
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-size: 10pt; line-height: 14pt; } p { margin: 0; } p::first-letter { float: left; font-size: 30pt; line-height: 30pt; }</style></head><body><div style=\"height: 140pt\"></div><p>Xone<br>two<br>three<br>four</p></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "one")
+    assert pt_page_contains_text(out.pages[1], "X")
+    assert pt_page_contains_text(out.pages[1], "one")
+    if pt_page_find_text_run(out.pages[1], "X") is .Some(cap) {
+        if pt_page_find_text_run(out.pages[1], "one") is .Some(one) {
+            // the float and its line moved by the same amount: the letter's baseline is below the line's
+            assert cap.y > one.y
+            assert cap.y < one.y + 25.0
+        }
+    }
+}

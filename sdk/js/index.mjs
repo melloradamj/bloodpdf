@@ -688,21 +688,22 @@ export class BloodPdfEngine {
    * @param {string} str
    * @returns {{ ptr: number, len: number, allocLen: number }}
    */
-  _writeString(str) {
+  _writeString(str, extra = 0) {
     const strLen = str.length;
     if (strLen === 0) {
       return { ptr: 0, len: 0, allocLen: 0 };
     }
-    const ptr = this._e.blood_alloc(strLen, 16) >>> 0;
+    const allocLen = strLen + extra;
+    const ptr = this._e.blood_alloc(allocLen, 16) >>> 0;
     if (ptr === 0) {
-      throw new BloodPdfError(`Wasm blood_alloc(${strLen}) failed`);
+      throw new BloodPdfError(`Wasm blood_alloc(${allocLen}) failed`);
     }
     const { read, written } = textEncoder.encodeInto(
       str,
       new Uint8Array(this._e.memory.buffer, ptr, strLen)
     );
     if (read === strLen) {
-      return { ptr, len: written, allocLen: strLen };
+      return { ptr, len: written, allocLen };
     }
     const tail = textEncoder.encode(str.slice(read));
     const totalLen = (written + tail.byteLength) >>> 0;
@@ -716,7 +717,7 @@ export class BloodPdfEngine {
       mem.copyWithin(fullPtr, ptr, ptr + written);
     }
     mem.set(tail, fullPtr + written);
-    this._e.blood_free(ptr, strLen);
+    this._e.blood_free(ptr, allocLen);
     return { ptr: fullPtr, len: totalLen, allocLen: totalLen };
   }
 
@@ -1067,14 +1068,18 @@ export class BloodPdfEngine {
         }
       }
 
-      htmlSlice = this._writeString(preparedHtml);
+      const stagedInput =
+        typeof this._e.bloodpdf_set_input === 'function' &&
+        typeof this._e.bloodpdf_render_input === 'function';
+      // With staged input this copy is freed before the render. A little room past the end
+      // makes the free space it leaves large enough for the parser's copy of a large data: URI
+      // even after the engine's first small allocations, instead of one more block on top.
+      const pad = stagedInput && preparedHtml.length > 1 << 20 ? (1 << 20) + (preparedHtml.length >> 5) : 0;
+      htmlSlice = this._writeString(preparedHtml, pad);
       cssSlice = this._writeString(extraCss);
 
       let rc;
-      if (
-        typeof this._e.bloodpdf_set_input === 'function' &&
-        typeof this._e.bloodpdf_render_input === 'function'
-      ) {
+      if (stagedInput) {
         // Hand the document to the engine and free this copy before rendering, so a document
         // with large data: URIs is not held twice in linear memory during the render.
         const setRc = Number(

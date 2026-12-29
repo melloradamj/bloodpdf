@@ -3431,6 +3431,10 @@ pub struct TableColHint {
     // after the rows), as HTML: the real pass parses it before the rows so that it repeats at
     // the bottom of every page (StreamingHtmlParser.set_footer_inject). "" if none.
     pub footer_html: str = ""
+    // The document's <style> sheets that the measuring pass met after the streamed table's first
+    // rows (the real pass styles those rows before it reads them): the real pass adds them after
+    // the document's other sheets.
+    pub late_styles: Vec<str> = []
 }
 
 pub struct RenderOptions {

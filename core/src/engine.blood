@@ -18,7 +18,16 @@ namespace bloodpdf
 priv fn parse_and_resolve_sheets(
     mut dom: DomTree,
     mut options: RenderOptions,
-) -> (Stylesheet, f64, f64, f64, f64) {
+) -> (Stylesheet, f64, f64, f64, f64, u64) {
+    // Sheets met after the first rows of a streamed table (by the measuring pass) come after the
+    // document's other sheets, as in the document.
+    for hi in 0..options.table_col_hints.len() {
+        let late = std.mem.take(mut options.table_col_hints[hi].late_styles)
+        for st in move late {
+            dom.styles.push(move st)
+        }
+    }
+    let doc_rules: u64 = 0u64
     let no_rules = Stylesheet { rules: [], page_rules: [], font_faces: [] }
     let (init_vw, init_vh) = resolve_page_content_area(no_rules, options, 0u32, "", false)
     let sheet = {
@@ -27,6 +36,7 @@ priv fn parse_and_resolve_sheets(
 
         for i in 0..dom.styles.len() {
             let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, init_vw, init_vh)
+            doc_rules += sh.rules.len()
             sheets.push(move sh)
             next_order = ord
         }
@@ -49,8 +59,10 @@ priv fn parse_and_resolve_sheets(
     {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
+        doc_rules = 0u64
         for i in 0..dom.styles.len() {
             let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], vp_ord, viewport_w, viewport_h)
+            doc_rules += sh.rules.len()
             vp_sheets.push(move sh)
             vp_ord = ord
         }
@@ -69,7 +81,60 @@ priv fn parse_and_resolve_sheets(
             face.src_data_uri = if n < dom.data_urls.len() { dom.data_urls[n].clone() } else { "" }
         }
     }
-    (move sheet, viewport_w, viewport_h, content_w, content_h)
+    (move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules)
+}
+
+// The most <style> text kept for sheets met after a streamed table's first rows.
+const LATE_STYLES_MAX_BYTES: u64 = 1048576u64
+
+// Adds <style> sheets met after the sheet was made (after a streamed table's first rows) to a
+// document's sheet: their rules go after the document's own (`setup.doc_rules` of them) and
+// before the options' extra CSS, as if they had been read with them, and their @font-face fonts
+// are registered. Their @page rules are left out: the page area is set already.
+priv fn sheet_add_late_styles(
+    mut setup: WholeDocSheet,
+    dom: DomTree,
+    late: [str],
+    mut fonts: FontRegistry,
+    mut warnings: Vec<str>,
+) -> () {
+    let parsed: Vec<Stylesheet> = []
+    let ord: u32 = 1000u32
+    for i in 0..late.len() {
+        let (sh, o) = parse_stylesheet_with_order_vp(late[i], ord, setup.viewport_w, setup.viewport_h)
+        parsed.push(move sh)
+        ord = o
+    }
+    let late_sheet = merge_stylesheets(parsed)
+    let old = std.mem.take(mut setup.sheet.rules)
+    let at = std.num.min(setup.doc_rules, old.len())
+    let rules: Vec<CssRule> = Vec.with_capacity<CssRule>(old.len() + late_sheet.rules.len())
+    let i: u64 = 0u64
+    for r in move old {
+        if i == at {
+            for lr in move std.mem.take(mut late_sheet.rules) {
+                rules.push(move lr)
+            }
+        }
+        rules.push(move r)
+        i += 1u64
+    }
+    for lr in move std.mem.take(mut late_sheet.rules) {
+        rules.push(move lr)
+    }
+    for ri in 0..rules.len() {
+        rules[ri].order = ri.to_u32()
+    }
+    setup.sheet.rules = move rules
+    setup.doc_rules = setup.doc_rules + late.len()
+    for face in mut late_sheet.font_faces {
+        if dom_data_url_index(face.src_data_uri) is .Some(n) {
+            face.src_data_uri = if n < dom.data_urls.len() { dom.data_urls[n].clone() } else { "" }
+        }
+    }
+    for w in move fonts.register_font_faces(late_sheet.font_faces) {
+        warnings.push(move w)
+    }
 }
 
 priv fn sheets_depend_on_viewport(styles: [str], extra_css: str) -> bool {
@@ -137,9 +202,9 @@ priv fn render_dom_impl(
     register_option_fonts: bool,
 ) -> RenderResult {
     let warnings: Vec<str> = []
-    let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(mut dom, mut options)
+    let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules) = parse_and_resolve_sheets(mut dom, mut options)
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
-    let setup = WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h }
+    let setup = WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules }
     render_dom_with_sheet(move dom, move options, move setup, mut fonts, mut ext_images, register_option_fonts, move warnings)
 }
 
@@ -151,6 +216,9 @@ priv struct WholeDocSheet {
     viewport_h: f64
     content_w: f64
     content_h: f64
+    // How many of the sheet's rules come from the document's <style> sheets (the options' extra
+    // CSS comes after them).
+    doc_rules: u64 = 0u64
 }
 
 priv fn render_dom_with_sheet(
@@ -271,6 +339,13 @@ pub struct StreamingRenderer {
     // Set when the streamed table could not start (see sr_process_batch): the document is
     // rendered whole at the end with this sheet (its fonts are registered already).
     priv whole_doc: Option<WholeDocSheet> = .None
+    // <style> sheets met after the sheet was made at the first batch of rows (see
+    // sr_keep_late_styles), and whether the sheet has them already (a real pass after a
+    // measuring pass gets them in its TableColHint).
+    priv late_styles: Vec<str> = []
+    priv late_bytes: u64 = 0u64
+    priv late_dropped: bool = false
+    priv late_given: bool = false
 }
 
 priv fn streaming_renderer_new_impl(move options: RenderOptions, register_option_fonts: bool) -> StreamingRenderer {
@@ -281,7 +356,9 @@ priv fn streaming_renderer_new_impl(move options: RenderOptions, register_option
             parser.set_footer_inject(options.table_col_hints[hi].tbody_node, options.table_col_hints[hi].footer_html)
         }
     }
+    let late_given = !options.table_col_hints.is_empty()
     StreamingRenderer {
+        late_given
         options: move options
         fonts: FontRegistry.new()
         register_option_fonts
@@ -322,7 +399,7 @@ priv fn sr_process_batch(
 ) -> () {
     if !r.active {
         let dom = r.parser.take_dom_for_batch()
-        let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(mut dom, mut r.options)
+        let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules) = parse_and_resolve_sheets(mut dom, mut r.options)
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
         r.meta = build_doc_meta(dom, r.options)
 
@@ -373,7 +450,7 @@ priv fn sr_process_batch(
             }
             sheet.rules = move kept_rules
             r.options.content_scale = scale0
-            r.whole_doc = .Some(WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h })
+            r.whole_doc = .Some(WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules })
             return
         }
         kept_rules = []
@@ -432,6 +509,7 @@ priv fn sr_process_batch(
 
     // Batch 1..K: style only newly parsed 128 rows, lay out & paginate straight to StreamingPdfWriter, rewind!
     let dom = r.parser.take_dom_for_batch()
+    sr_keep_late_styles(mut r, mut dom)
     if std.mem.take(mut r.css) is .Some(css) {
         if std.mem.take(mut r.sess) is .Some(sess) {
             sess.style_batch(mut css, dom, container_id, batch_node_start, base_elem_index)
@@ -467,6 +545,19 @@ priv fn sr_process_batch(
         r.css = .Some(move css)
     }
     r.last_mark = mark
+}
+
+// Keeps the <style> sheets of a DOM taken from the parser after the sheet was made: the parser
+// hands each sheet out once (with the batch it was read in), and a rewound batch drops it.
+priv fn sr_keep_late_styles(mut r: StreamingRenderer, mut dom: DomTree) -> () {
+    for st in move std.mem.take(mut dom.styles) {
+        if r.late_bytes + st.len() <= LATE_STYLES_MAX_BYTES {
+            r.late_bytes = r.late_bytes + st.len()
+            r.late_styles.push(move st)
+        } else {
+            r.late_dropped = true
+        }
+    }
 }
 
 // Loads the rows of a later <tbody> of the streamed table (its DOM is complete at EOF).
@@ -577,6 +668,12 @@ pub fn StreamingRenderer.finish_step_with_registries(
             let opts = std.mem.replace(mut r.options, RenderOptions.default())
             let no_warnings: Vec<str> = []
             let res = if std.mem.take(mut r.whole_doc) is .Some(setup) {
+                // The sheet was made at the first batch of rows: add the sheets read after it.
+                sr_keep_late_styles(mut r, mut dom)
+                if !r.late_given && !r.late_styles.is_empty() {
+                    sheet_add_late_styles(mut setup, dom, r.late_styles.view_of(), mut fonts, mut no_warnings)
+                }
+                r.late_styles = []
                 render_dom_with_sheet(move dom, move opts, move setup, mut fonts, mut ext_images, r.register_option_fonts, move no_warnings)
             } else {
                 render_dom_impl(move dom, move opts, mut fonts, mut ext_images, r.register_option_fonts)
@@ -591,6 +688,11 @@ pub fn StreamingRenderer.finish_step_with_registries(
         }
 
         let dom = r.parser.finish_dom()
+        sr_keep_late_styles(mut r, mut dom)
+        if r.late_dropped || (!r.measure_only && !r.late_given && !r.late_styles.is_empty()) {
+            // A single streaming pass has written the rows before it read these sheets.
+            r.warnings.push("a <style> after the first rows of a streamed table was not applied to the whole document")
+        }
         let min_nid = r.last_mark.nodes_len.to_u32()
         let row_off = r.parser.streamed_row_offset()
         if r.measure_only {
@@ -609,6 +711,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     let footer_html = sess.trailing_footer_html(r.tbody_id, min_nid)
                     if std.mem.take(mut r.col_hint) is .Some(h) {
                         h.footer_html = move footer_html
+                        h.late_styles = std.mem.take(mut r.late_styles)
                         r.col_hint = .Some(move h)
                     }
                     for bi in 0..later.len() {
@@ -819,9 +922,50 @@ priv fn render_html_impl(
                 r.clear_output()
             }
         }
+        let input_opt: Option<str> = .None
+        let hints: Vec<TableColHint> = []
         if r.active {
-            let input = r.parser.take_kept_input()
-            let hints = r.take_table_col_hints()
+            input_opt = .Some(r.parser.take_kept_input())
+            hints = r.take_table_col_hints()
+        }
+        // <style> sheets after the first rows: the rows were measured without them. Measure
+        // again with them (rare: costs one more parse); this pass renders the document if the
+        // table no longer streams.
+        let late: Vec<str> = if hints.len() == 1u64 { std.mem.take(mut hints[0].late_styles) } else { [] }
+        if !late.is_empty() && pass2_options.is_some() {
+            if pass2_options is .Some(o2) {
+                let o1b = o2.clone()
+                o1b.table_col_hints = [TableColHint {
+                    tbody_node: DOM_NONE
+                    col_min: []
+                    col_max: []
+                    col_fixed: []
+                    col_pct: []
+                    spans: []
+                    late_styles: move late
+                }]
+                r = streaming_renderer_new_impl(move o1b, register_option_fonts)
+            }
+            if register_option_fonts {
+                fonts = FontRegistry.new()
+            } else {
+                fonts.reset_render_state()
+            }
+            r.set_measure_only()
+            if std.mem.take(mut input_opt) is .Some(input) {
+                sr_push_html_owned_kept(mut r, move input, mut fonts, mut ext_images)
+            }
+            while r.finish_step_with_registries(mut fonts, mut ext_images) {
+                if r.active {
+                    r.clear_output()
+                }
+            }
+            if r.active {
+                input_opt = .Some(r.parser.take_kept_input())
+                hints = r.take_table_col_hints()
+            }
+        }
+        if r.active {
             if std.mem.take(mut pass2_options) is .Some(o2) {
                 o2.table_col_hints = move hints
                 r = streaming_renderer_new_impl(move o2, register_option_fonts)
@@ -831,7 +975,9 @@ priv fn render_html_impl(
             } else {
                 fonts.reset_render_state()
             }
-            r.push_html_owned_with_registries(move input, mut fonts, mut ext_images)
+            if std.mem.take(mut input_opt) is .Some(input) {
+                r.push_html_owned_with_registries(move input, mut fonts, mut ext_images)
+            }
             while r.finish_step_with_registries(mut fonts, mut ext_images) {}
         }
     } else {

@@ -2376,3 +2376,36 @@ test "inline content after a streamed table is drawn in an anonymous block" {
     assert std.f64.abs(gaps[0] - gaps[2]) < 0.01
     assert std.f64.abs(gaps[1] - gaps[3]) < 0.01
 }
+
+test "a style sheet after a streamed table's first rows applies to the whole document" {
+    // A <style> parsed after the first batch of rows was ignored (the sheet is made at the
+    // first batch), also when the table could not stream. The measuring pass hands those
+    // sheets to the real pass; the whole-document fallback adds them before it styles.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let late = "<style>td{color:#e0e0e0}</style>"
+    let cases = [
+        ("", late.clone()),
+        ("body{border:1px solid #000}", late.clone()),
+        ("td{color:#000}", "<p>P</p><style>p{margin:0}</style>$late"),
+    ]
+    for case in cases {
+        let res = render_html_to_pdf(engine_test_body_table_tail(300u64, case.0, case.1), opts)
+        assert res.page_count >= 3u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0.878 0.878 0.878 rg") >= res.page_count
+        assert res.warnings.is_empty()
+    }
+    // A sheet inside a later row (row 200) too.
+    let html = engine_test_body_table_tail(300u64, "", "").replace("<tr><td>R200X", "<tr><td><style>td{color:#e0e0e0}</style>R200X")
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0.878 0.878 0.878 rg") >= res.page_count
+    // The single-pass streaming renderer has written the rows already: it says so.
+    let (_, _, streamed) = engine_test_stream_whole(engine_test_body_table_tail(300u64, "", late), 65536u64)
+    assert streamed
+    let sr = StreamingRenderer.new(opts)
+    sr.push_html_chunk(std.bytes.of_str(engine_test_body_table_tail(300u64, "", late)).view_of())
+    while sr.finish_step() {
+        let _ = sr.take_output_chunk()
+    }
+    assert sr.warnings().len() == 1u64
+}

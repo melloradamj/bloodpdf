@@ -312,6 +312,44 @@ test "engine keeps tfoot and trailing content after a long streamed table" {
     }
 }
 
+test "engine draws text in anonymous table boxes around a long streamed table" {
+    // A long table streams in batches, and the DOM goes back to the parser after the
+    // first one: the anonymous wrappers made for the earlier content must not leak into
+    // it. Text directly in display:table / stray cells must show before and after it.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for n in [20u64, 300u64] {
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("<html><head><style>.p::before{content:\"PSEUDO\" attr(data-k)}</style></head><body>")
+        sb.push_str("<div style=\"display:table\">ANONBEFORE</div><div class=\"p\" data-k=\"FLEXBEFORE\" style=\"display:flex\">x</div>")
+        sb.push_str("<div><span style=\"display:table-cell\">STRAYCELL</span></div>")
+        sb.push_str("<table><tbody>")
+        for i in 1..(n + 1u64) {
+            sb.push_str("<tr><td>R")
+            sb.push_u64(i)
+            sb.push_str("</td><td>V</td></tr>")
+        }
+        sb.push_str("</tbody></table><div style=\"display:table\">ANONAFTER</div>")
+        sb.push_str("<div style=\"display:grid\">GRIDAFTER</div><div class=\"p\" data-k=\"GRIDAFTER2\" style=\"display:grid\">y</div><p>TAILMARKER</p></body></html>")
+        let html = sb.to_str()?
+        let res = render_html_to_pdf(html, opts)
+        let bytes = res.pdf_bytes.view_of()
+        assert engine_test_bytes_contains_ascii(bytes, "ANONBEFORE")
+        assert engine_test_bytes_contains_ascii(bytes, "STRAYCELL")
+        assert engine_test_bytes_contains_ascii(bytes, "ANONAFTER")
+        assert engine_test_bytes_contains_ascii(bytes, "GRIDAFTER")
+        assert engine_test_bytes_contains_ascii(bytes, "PSEUDOFLEXBEFORE")
+        assert engine_test_bytes_contains_ascii(bytes, "PSEUDOGRIDAFTER2")
+        assert engine_test_bytes_contains_ascii(bytes, "TAILMARKER")
+        let last = std.bytes.Bytes.new()
+        last.push_str("(R")
+        last.push_u64(n)
+        last.push_str(")")
+        let last_s = last.to_str()?
+        assert engine_test_bytes_contains_ascii(bytes, last_s)
+    }
+}
+
 // ============================================================================
 // Adversarial, Boundary, Multimedia, I18N & Options Tests
 // ============================================================================

@@ -5095,7 +5095,7 @@ priv fn layout_block_apply_multicol(
     let target_h = if s.height.resolve_opt(avail_h) is .Some(hh) {
         to_content_h(s, hh, pad, border)
     } else {
-        std.f64.max(max_item_h, raw_h / mc_cols.to_f64() + 0.5)
+        mc_balanced_height(children_boxes.view_of(), state.edges, mc_cols, std.f64.max(max_item_h, raw_h / mc_cols.to_f64() + 0.5))
     }
     let all_lines = !children_boxes.is_empty()
     if all_lines {
@@ -5188,6 +5188,54 @@ priv fn layout_block_apply_multicol(
         let rx = content_x + c.to_f64() * (mc_col_w + mc_gap) + mc_col_w + mc_gap * 0.5
         col_rule_xs.push(rx)
     }
+}
+
+// Column balancing for boxes that cannot split: the smallest column height at
+// which the greedy fill (the same rule as the placement loop) needs no more
+// than mc_cols columns. Start from the even share and raise it by the least
+// overflow each round, so no column takes everything that is left over.
+priv fn mc_greedy_fill(boxes: [LayoutBox], edges: EdgePool, mc_cols: u64, target_h: f64) -> (u64, f64) {
+    let cols: u64 = 1u64
+    let col_h = 0.0
+    let has_item = false
+    let prev_mb = 0.0
+    let min_over: f64 = -1.0
+    for i in 0..boxes.len() {
+        let ih = boxes[i].rect.h
+        let im = box_margin(boxes[i], edges)
+        let gap_y = if has_item {
+            collapse_margins(prev_mb, im.top)
+        } else if cols == 1u64 {
+            std.f64.max(0.0, im.top)
+        } else {
+            0.0
+        }
+        if has_item && col_h + gap_y + ih > target_h + 0.5 {
+            let over = col_h + gap_y + ih - target_h
+            if min_over < 0.0 || over < min_over {
+                min_over = over
+            }
+            cols = cols + 1u64
+            col_h = ih
+        } else {
+            col_h = col_h + gap_y + ih
+        }
+        has_item = true
+        prev_mb = im.bottom
+    }
+    (cols, min_over)
+}
+
+priv fn mc_balanced_height(boxes: [LayoutBox], edges: EdgePool, mc_cols: u64, start_h: f64) -> f64 {
+    let h = start_h
+    for _iter in 0..(boxes.len() + 1u64) {
+        let (cols, min_over) = mc_greedy_fill(boxes, edges, mc_cols, h)
+        if cols <= mc_cols || min_over <= 0.0 {
+            return h
+        }
+        h = h + min_over
+    }
+    h
 }
 
 priv fn push_summary_disclosure_atom(

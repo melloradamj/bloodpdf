@@ -1621,6 +1621,25 @@ test "layout wave2 multi-column layout balances columns and paints column-rule l
     assert rules == 2u32
 }
 
+test "layout multi-column balances blocks that cannot split" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; }
+      #mc div { margin: 0; }
+    </style></head><body>
+      <div id="mc"><div id="b1" style="height:40pt">1</div><div id="b2" style="height:30pt">2</div><div id="b3" style="height:20pt">3</div><div id="b4" style="height:30pt">4</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let x1 = lt_must_id(lo, "b1").rect.x
+    // 40+30 | 20+30, not 40 | 30+20+30 (the last column took all the rest)
+    assert lt_approx(lt_must_id(lo, "b2").rect.x, x1, 0.1)
+    assert lt_approx(lt_must_id(lo, "b3").rect.x, x1 + 110.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b4").rect.x, x1 + 110.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "mc").rect.h, 70.0, 0.1)
+}
+
 test "layout wave2 aspect-ratio object-fit contain cover and background-image url" {
     let png_uri = lt_make_rgb_png_data_uri(4u32, 2u32) // 2:1 natural aspect ratio
     let html = """

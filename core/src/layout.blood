@@ -639,12 +639,45 @@ priv fn is_table_cell_node(dom: DomTree, node_id: u32, s: ComputedStyle) -> bool
         || dom.node_tag_is(node_id, "th")
 }
 
+// Where a table cell's extra height goes: below the content of top cells, above that of bottom
+// cells, around that of middle ones. Chrome prints cells with vertical-align: baseline (and the
+// values that act like it on cells: sub, super, lengths) like top ones: in its fragmented (print)
+// layout it does not move them down to the row baseline (but sizes the row for it, see
+// table_row_baseline_height).
 priv fn cell_valign_shift(va: VerticalAlign, extra_h: f64) -> f64 {
     match va {
-        VerticalAlign.Top => 0.0
+        VerticalAlign.Middle => extra_h * 0.5
         VerticalAlign.Bottom => extra_h
-        _ => extra_h * 0.5
+        _ => 0.0
     }
+}
+
+priv fn cell_valign_is_baseline(va: VerticalAlign) -> bool {
+    va != VerticalAlign.Top && va != VerticalAlign.Middle && va != VerticalAlign.Bottom
+}
+
+// CSS 2.1 §17.5.3: the baseline-aligned cells of a row put their first line (a cell without lines:
+// its content box bottom) on the row baseline, the lowest of them. Chrome's printed row is as tall
+// as that alignment needs even though it leaves the content at the cell tops. Returns that
+// height (0 when the row has no baseline cells).
+priv fn table_row_baseline_height(state: LayoutState, cells: [LayoutBox], infos: [TableCellInfo]) -> f64 {
+    let n = std.num.min(cells.len(), infos.len())
+    let row_bl = 0.0
+    let below = 0.0
+    for ci in 0..n {
+        if !cell_valign_is_baseline(infos[ci].vertical_align) || infos[ci].rowspan > 1u16 {
+            continue
+        }
+        let c = cells[ci]
+        let bl = if inline_atomic_first_baseline(c, state.edges, state.runs, 0u32) is .Some(y) {
+            y - c.rect.y
+        } else {
+            c.rect.h - box_padding(c, state.edges).bottom - box_border(c, state.edges).bottom
+        }
+        row_bl = std.f64.max(row_bl, bl)
+        below = std.f64.max(below, c.rect.h - bl)
+    }
+    row_bl + below
 }
 
 priv fn expand_cell_box_height(mut state: LayoutState, mut cell_box: LayoutBox, va: VerticalAlign, extra_h: f64) -> () {
@@ -12591,6 +12624,7 @@ priv fn layout_table_single_row_placed(
         tbl_bt, tbl_bb, tbl_bl, tbl_br, avail_h, inherited_href, mut cell_style_cache,
     )
     let tr_sid = state.styled.node_style_id(tr.node_id)
+    let cur_rh = std.f64.max(cur_rh, table_row_baseline_height(state, cells_out.view_of(), tr.cells.view_of()))
     for ci in 0..cells_out.len() {
         place_aligned_table_cell(mut state, mut cells_out[ci], tr.cells[ci], num_cols, col_x, is_rtl, cur_rh, row_y)
     }
@@ -13337,7 +13371,7 @@ priv fn layout_table_section(
             has_prev_sec, has_next_sec, prev_sec_bot, next_sec_top,
             tbl_bt, tbl_bb, tbl_bl, tbl_br, avail_h, inherited_href, mut cell_style_cache,
         )
-        row_h[ri] = cur_rh
+        row_h[ri] = std.f64.max(cur_rh, table_row_baseline_height(state, cells_out.view_of(), sec.rows[ri].cells.view_of()))
         row_cell_boxes.push(move cells_out)
     }
 

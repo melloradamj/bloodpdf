@@ -5580,7 +5580,11 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                     _ => style.vertical_align
                 }
             } else if css_len(val, ctx) is .Some(l) {
-                if l.kind == LengthKind.Pt || l.kind == LengthKind.Percent { style.vertical_align_offset = l }
+                // a length raises the box from the baseline (it replaces an inherited keyword)
+                if l.kind == LengthKind.Pt || l.kind == LengthKind.Percent {
+                    style.vertical_align = VerticalAlign.Baseline
+                    style.vertical_align_offset = l
+                }
             }
         }
         58 | 59 => {

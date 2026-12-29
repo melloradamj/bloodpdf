@@ -1455,6 +1455,36 @@ test "layout vertical-align middle centers an inline-block on baseline plus half
     assert lt_approx(m.rect.y, va.rect.y, 0.05)
 }
 
+test "layout baseline table cell prints at the top of its row like Chrome" {
+    // Chrome's print layout does not align baseline cells on the row baseline: their content
+    // stays at the cell top (it was centred like vertical-align: middle)
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      td { padding: 2pt; }
+    </style></head><body><table><tr>
+      <td id="b" style="vertical-align: baseline">base</td>
+      <td id="s" style="vertical-align: -3pt">len</td>
+      <td id="m">one<br>two<br>three</td>
+    </tr></table>
+    <table id="t2" style="border-spacing: 0"><tr>
+      <td style="vertical-align: baseline; padding: 0"><div style="height: 30pt"></div></td>
+      <td style="vertical-align: baseline; padding: 0">text</td>
+    </tr></table></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let b_y = lt_run_with(lo, "base").y
+    let s_y = lt_run_with(lo, "len").y
+    let m_y = lt_run_with(lo, "one").y
+    assert lt_approx(b_y, m_y, 0.05)
+    assert lt_approx(s_y, m_y, 0.05)
+    // but the row is as tall as the alignment needs: the text's baseline on the 30pt block's
+    // bottom (its baseline) plus the text's part below its baseline
+    let t2 = lt_must_id(lo, "t2")
+    assert t2.rect.h > 31.0 && t2.rect.h < 35.0
+    assert lt_run_with(lo, "text").y < t2.rect.y + 12.0
+}
+
 test "layout flexbox column cross-axis align-items and justify-content space-between" {
     let html = """
     <html><head><style>

@@ -1490,6 +1490,50 @@ priv fn measure_node_intrinsic(
         }
     }
 
+    // Grid container: the sum of its column tracks sized under a min-content
+    // constraint (no free space) and under a max-content one (CSS Grid §11.6).
+    if s.display == Display.Grid || s.display == Display.InlineGrid {
+        let ids: Vec<u32> = []
+        let gcid = state.dom.first_child(node_id)
+        while gcid != DOM_NONE {
+            if state.dom.nodes[gcid.to_u64()].kind == NodeKind.Element && !is_skipped_tag(state.dom.node_tag(gcid)) {
+                let gs = state.styled.pool.styles[state.styled.node_style_id(gcid).to_u64()]
+                if gs.display != Display.None && gs.position != Position.Absolute && gs.position != Position.Fixed {
+                    ids.push(gcid)
+                }
+            }
+            gcid = state.dom.next_sibling(gcid)
+        }
+        let plan = grid_place_items(state, sid, ids.view_of(), .None)
+        let fns: Vec<GridTrackFn> = Vec.with_capacity<GridTrackFn>(plan.num_cols)
+        for c in 0..plan.num_cols {
+            fns.push(grid_track_fn(plan.col_tracks[c], .None))
+        }
+        let items: Vec<GridSizingItem> = Vec.with_capacity<GridSizingItem>(plan.placed.len())
+        for i in 0..plan.placed.len() {
+            let p = plan.placed[i]
+            let iw = measure_node_intrinsic(state, fonts, p.node_id, depth + 1u32)
+            let ps = state.styled.pool.styles[p.style_id.to_u64()]
+            let minimum = grid_item_minimum(fns.view_of(), p.col, p.col_span, ps.width.is_auto(), ps.overflow, iw.min_w)
+            items.push(GridSizingItem { start: p.col, span: p.col_span, min_c: iw.min_w, max_c: iw.max_w, minimum })
+        }
+        let min_sizes = grid_size_tracks(fns.view_of(), items.view_of(), s.column_gap, .Some(0.0), 0.0, false)
+        let max_sizes = grid_size_tracks(fns.view_of(), items.view_of(), s.column_gap, .None, 0.0, false)
+        let g_min = grid_tracks_total(min_sizes.view_of(), s.column_gap)
+        let g_max = std.f64.max(g_min, grid_tracks_total(max_sizes.view_of(), s.column_gap))
+        if s.min_width.kind == LengthKind.Pt {
+            let mn = to_content_w(s, s.min_width.value, pad, border)
+            g_min = std.f64.max(g_min, mn)
+            g_max = std.f64.max(g_max, mn)
+        }
+        if s.max_width.kind == LengthKind.Pt {
+            let mx = to_content_w(s, s.max_width.value, pad, border)
+            g_min = std.f64.min(g_min, mx)
+            g_max = std.f64.min(g_max, mx)
+        }
+        return IntrinsicWidths { min_w: g_min + h_chrome + h_margin, max_w: g_max + h_chrome + h_margin }
+    }
+
     // General container: group consecutive inline children and max over block children
     // Collapse leading/trailing ASCII whitespace around inline runs (CSS Text 3)
     let best_min = 0.0
@@ -6880,7 +6924,7 @@ priv fn realign_stretched_flex(mut state: LayoutState, mut b: LayoutBox, dh: f64
         for child in mut b.children {
             let fi = i.to_f64()
             let dy = match st.justify_content {
-                JustifyContent.FlexStart => if is_rev { dh } else { 0.0 }
+                JustifyContent.Normal | JustifyContent.FlexStart => if is_rev { dh } else { 0.0 }
                 JustifyContent.FlexEnd => if is_rev { 0.0 } else { dh }
                 JustifyContent.Center => dh * 0.5
                 JustifyContent.SpaceBetween => if n > 1u64 { dh * fi / (nf - 1.0) } else { 0.0 }
@@ -7524,7 +7568,7 @@ priv fn layout_flex_box_impl(
         let main_start: f64 = 0.0
         let extra_gap: f64 = 0.0
         match s_justify_content {
-            JustifyContent.FlexStart => { main_start = if is_reverse { jc_leftover } else { 0.0 } }
+            JustifyContent.Normal | JustifyContent.FlexStart => { main_start = if is_reverse { jc_leftover } else { 0.0 } }
             JustifyContent.FlexEnd => { main_start = if is_reverse { 0.0 } else { jc_leftover } }
             JustifyContent.Center => { main_start = jc_leftover * 0.5 }
             JustifyContent.SpaceBetween => {
@@ -7677,57 +7721,584 @@ priv fn grid_mark_occ(mut occ: Vec<bool>, num_cols: u64, r: u64, c: u64, rs: u64
     }
 }
 
-priv fn layout_grid_box(
-    mut state: LayoutState,
-    mut fonts: FontRegistry,
-    node_id: u32,
-    avail_w: f64,
-    avail_h: f64,
-    inherited_href: str,
-    forced_outer_w: Option<f64>,
-) -> LayoutBox {
-    if state.layout_depth >= MAX_LAYOUT_DEPTH {
-        return empty_box_sid(BoxKind.Grid, 0u32)
-    }
-    state.layout_depth = state.layout_depth + 1u32
-    let b = layout_grid_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w)
-    state.layout_depth = state.layout_depth - 1u32
-    b
+// ----------------------------------------------------------------------------
+// Grid track sizing algorithm (CSS Grid 1 §11.4-§11.8)
+// ----------------------------------------------------------------------------
+
+// Kinds of a track's min / max sizing function (GridTrackFn).
+priv const GT_FIXED: u8 = 0u8
+priv const GT_AUTO: u8 = 1u8
+priv const GT_MIN_CONTENT: u8 = 2u8
+priv const GT_MAX_CONTENT: u8 = 3u8
+priv const GT_FR: u8 = 4u8
+priv const GT_FIT: u8 = 5u8
+// An infinite growth limit.
+priv const GT_INF: f64 = 1.0e30
+
+// Phases of "resolve intrinsic track sizes" (§11.5 step 3).
+priv const GT_PH_INTRINSIC_MIN: u8 = 0u8
+priv const GT_PH_CONTENT_MIN: u8 = 1u8
+priv const GT_PH_MAX_CONTENT_MIN: u8 = 2u8
+priv const GT_PH_INTRINSIC_MAX: u8 = 3u8
+priv const GT_PH_MAX_CONTENT_MAX: u8 = 4u8
+
+// A track's min and max track sizing functions, percentages resolved.
+// max_v is the fixed size, the flex factor (GT_FR) or the fit-content() limit.
+@derive(Copy)
+priv struct GridTrackFn {
+    min_kind: u8
+    min_v: f64
+    max_kind: u8
+    max_v: f64
 }
 
-priv fn layout_grid_box_impl(
-    mut state: LayoutState,
-    mut fonts: FontRegistry,
-    node_id: u32,
-    avail_w: f64,
-    avail_h: f64,
-    inherited_href: str,
-    forced_outer_w: Option<f64>,
-) -> LayoutBox {
-    let sid = state.styled.node_style_id(node_id)
-    let s = state.styled.pool.styles[sid.to_u64()]
-    let pad = resolve_padding(s, avail_w)
-    let border = resolve_border(s)
-    let margin = resolve_margin(s, avail_w)
-    let v_chrome = pad.top + pad.bottom + border.top + border.bottom
-    let href = effective_href(state.dom, node_id, inherited_href)
-    let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, false, mut margin)
+// A grid item as the track sizing algorithm sees it in one axis: the tracks
+// it spans and its outer size contributions.
+@derive(Copy)
+priv struct GridSizingItem {
+    start: u64
+    span: u64
+    min_c: f64
+    max_c: f64
+    minimum: f64
+}
 
-    // An aspect-ratio with an auto height gives the container a definite height.
-    let definite_ch: Option<f64> = if s.height.resolve_opt(avail_h) is .Some(hh) {
-        .Some(hh)
+priv fn grid_kw_kind(kw: u8) -> u8 {
+    if kw == GRID_KW_AUTO {
+        GT_AUTO
+    } else if kw == GRID_KW_MIN_CONTENT {
+        GT_MIN_CONTENT
+    } else if kw == GRID_KW_MAX_CONTENT {
+        GT_MAX_CONTENT
     } else {
-        aspect_ratio_raw_h(s, cw, pad, border)
+        GT_FIXED
     }
-    let child_avail_h = if definite_ch is .Some(hh) { to_content_h(s, hh, pad, border) } else { avail_h }
-    let s_col_gap = s.column_gap
-    let s_row_gap = s.row_gap
-    let s_justify_items = s.justify_items
-    let s_align_items = s.align_items
-    let s_auto_flow = s.grid_auto_flow
-    let s_is_rtl = s.direction == Direction.Rtl
-    let is_abs_cb = s.position != Position.Static || state.dom.node_tag_is(node_id, "body")
+}
 
+// The sizing functions of a track. Percentages resolve against `basis` (the
+// grid container's content box size) and behave as auto when it is indefinite.
+priv fn grid_track_fn(tr: GridTrackSize, basis: Option<f64>) -> GridTrackFn {
+    let auto_fn = GridTrackFn { min_kind: GT_AUTO, min_v: 0.0, max_kind: GT_AUTO, max_v: 0.0 }
+    match tr.kind {
+        TrackSizeKind.Pt => GridTrackFn { min_kind: GT_FIXED, min_v: tr.value, max_kind: GT_FIXED, max_v: tr.value }
+        TrackSizeKind.Percent => {
+            if basis is .Some(b) {
+                let v = (tr.value / 100.0) * b
+                GridTrackFn { min_kind: GT_FIXED, min_v: v, max_kind: GT_FIXED, max_v: v }
+            } else {
+                auto_fn
+            }
+        }
+        TrackSizeKind.Auto => auto_fn
+        TrackSizeKind.MinContent => GridTrackFn { min_kind: GT_MIN_CONTENT, min_v: 0.0, max_kind: GT_MIN_CONTENT, max_v: 0.0 }
+        TrackSizeKind.MaxContent => GridTrackFn { min_kind: GT_MAX_CONTENT, min_v: 0.0, max_kind: GT_MAX_CONTENT, max_v: 0.0 }
+        TrackSizeKind.FitContent => {
+            if !tr.max_is_pct {
+                GridTrackFn { min_kind: GT_AUTO, min_v: 0.0, max_kind: GT_FIT, max_v: tr.value }
+            } else if basis is .Some(b) {
+                GridTrackFn { min_kind: GT_AUTO, min_v: 0.0, max_kind: GT_FIT, max_v: (tr.value / 100.0) * b }
+            } else {
+                GridTrackFn { min_kind: GT_AUTO, min_v: 0.0, max_kind: GT_MAX_CONTENT, max_v: 0.0 }
+            }
+        }
+        TrackSizeKind.Fr => GridTrackFn { min_kind: GT_AUTO, min_v: 0.0, max_kind: GT_FR, max_v: std.f64.max(0.0, tr.value) }
+        TrackSizeKind.MinMax => {
+            let min_kind = grid_kw_kind(tr.min_kw)
+            let min_v = 0.0
+            if min_kind == GT_FIXED {
+                if !tr.min_is_pct {
+                    min_v = tr.min_pt
+                } else if basis is .Some(b) {
+                    min_v = (tr.min_pt / 100.0) * b
+                } else {
+                    min_kind = GT_AUTO
+                }
+            }
+            let max_kind = grid_kw_kind(tr.max_kw)
+            let max_v = 0.0
+            if max_kind == GT_FIXED {
+                if tr.max_is_fr {
+                    max_kind = GT_FR
+                    max_v = std.f64.max(0.0, tr.max_val)
+                } else if !tr.max_is_pct {
+                    max_v = tr.max_val
+                } else if basis is .Some(b) {
+                    max_v = (tr.max_val / 100.0) * b
+                } else {
+                    max_kind = GT_AUTO
+                }
+            }
+            // A fixed max below a fixed min is floored by the min.
+            if max_kind == GT_FIXED && min_kind == GT_FIXED && max_v < min_v {
+                max_v = min_v
+            }
+            GridTrackFn { min_kind, min_v, max_kind, max_v }
+        }
+    }
+}
+
+priv fn gt_min_is_intrinsic(f: GridTrackFn) -> bool {
+    f.min_kind == GT_AUTO || f.min_kind == GT_MIN_CONTENT || f.min_kind == GT_MAX_CONTENT
+}
+
+priv fn gt_max_is_intrinsic(f: GridTrackFn) -> bool {
+    f.max_kind == GT_AUTO || f.max_kind == GT_MIN_CONTENT || f.max_kind == GT_MAX_CONTENT || f.max_kind == GT_FIT
+}
+
+priv fn gt_max_is_max_content(f: GridTrackFn) -> bool {
+    f.max_kind == GT_AUTO || f.max_kind == GT_MAX_CONTENT || f.max_kind == GT_FIT
+}
+
+priv fn gt_phase_affects(f: GridTrackFn, phase: u8) -> bool {
+    if phase == GT_PH_INTRINSIC_MIN {
+        gt_min_is_intrinsic(f)
+    } else if phase == GT_PH_CONTENT_MIN {
+        f.min_kind == GT_MIN_CONTENT || f.min_kind == GT_MAX_CONTENT
+    } else if phase == GT_PH_MAX_CONTENT_MIN {
+        f.min_kind == GT_MAX_CONTENT
+    } else if phase == GT_PH_INTRINSIC_MAX {
+        gt_max_is_intrinsic(f)
+    } else {
+        gt_max_is_max_content(f)
+    }
+}
+
+// Shares `space` equally among the eligible tracks, freezing each one as
+// size + increase reaches its cap. Returns the space left over.
+priv fn grid_share_equally(sizes: [f64], caps: [f64], elig: [bool], mut inc: Vec<f64>, space: f64) -> f64 {
+    let rem = space
+    let eps: f64 = 0.0001
+    while rem > eps {
+        let count: u64 = 0
+        let min_room = GT_INF
+        for i in 0..sizes.len() {
+            if elig[i] {
+                let room = caps[i] - sizes[i] - inc[i]
+                if room > eps {
+                    count = count + 1u64
+                    min_room = std.f64.min(min_room, room)
+                }
+            }
+        }
+        if count == 0u64 {
+            break
+        }
+        let step = std.f64.min(rem / count.to_f64(), min_room)
+        for i in 0..sizes.len() {
+            if elig[i] && caps[i] - sizes[i] - inc[i] > eps {
+                inc[i] = inc[i] + step
+                rem = rem - step
+            }
+        }
+    }
+    std.f64.max(0.0, rem)
+}
+
+// §11.5.1 "Distribute extra space across spanned tracks" for one group of
+// items (`sel`) and one phase. With `flex_only` only flexible tracks grow.
+priv fn grid_distribute_group(
+    fns: [GridTrackFn],
+    mut base: Vec<f64>,
+    mut limit: Vec<f64>,
+    mut inf_grow: Vec<bool>,
+    items: [GridSizingItem],
+    sel: [u64],
+    phase: u8,
+    gap: f64,
+    flex_only: bool,
+) -> () {
+    let n = fns.len()
+    let to_limit = phase >= GT_PH_INTRINSIC_MAX
+    let planned: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let touched: Vec<bool> = Vec.filled<bool>(n, false)
+    for k in 0..sel.len() {
+        let it = items[sel[k]]
+        let contrib = if phase == GT_PH_INTRINSIC_MIN {
+            it.minimum
+        } else if phase == GT_PH_CONTENT_MIN || phase == GT_PH_INTRINSIC_MAX {
+            it.min_c
+        } else {
+            it.max_c
+        }
+        let used = gap * (it.span - 1u64).to_f64()
+        let aff: Vec<u64> = []
+        for t in it.start..it.start + it.span {
+            used = used + (if to_limit && limit[t] < GT_INF { limit[t] } else { base[t] })
+            if gt_phase_affects(fns[t], phase) && (!flex_only || fns[t].max_kind == GT_FR) {
+                aff.push(t)
+            }
+        }
+        if aff.is_empty() {
+            continue
+        }
+        for a in 0..aff.len() {
+            touched[aff[a]] = true
+        }
+        let extra = contrib - used
+        if extra <= 0.0 {
+            continue
+        }
+        let sizes: Vec<f64> = []
+        let caps: Vec<f64> = []
+        let all: Vec<bool> = []
+        let beyond: Vec<bool> = []
+        let fit_caps: Vec<f64> = []
+        let any_beyond = false
+        for a in 0..aff.len() {
+            let t = aff[a]
+            let f = fns[t]
+            let sz = if to_limit && limit[t] < GT_INF { limit[t] } else { base[t] }
+            let cap = if !to_limit {
+                if f.max_kind == GT_FIT { std.f64.min(limit[t], std.f64.max(f.max_v, base[t])) } else { limit[t] }
+            } else if limit[t] < GT_INF && !inf_grow[t] {
+                limit[t]
+            } else if f.max_kind == GT_FIT {
+                std.f64.max(f.max_v, sz)
+            } else {
+                GT_INF
+            }
+            sizes.push(sz)
+            caps.push(cap)
+            all.push(true)
+            let b = if phase == GT_PH_MAX_CONTENT_MIN || phase == GT_PH_MAX_CONTENT_MAX {
+                gt_max_is_max_content(f)
+            } else {
+                gt_max_is_intrinsic(f)
+            }
+            beyond.push(b)
+            if b { any_beyond = true }
+            fit_caps.push(if f.max_kind == GT_FIT { std.f64.max(f.max_v, sz) } else { GT_INF })
+        }
+        let inc: Vec<f64> = Vec.filled<f64>(aff.len(), 0.0)
+        let rem = grid_share_equally(sizes.view_of(), caps.view_of(), all.view_of(), mut inc, extra)
+        if rem > 0.0 {
+            // Distribute space beyond limits.
+            let recips = if any_beyond { beyond.view_of() } else { all.view_of() }
+            rem = grid_share_equally(sizes.view_of(), fit_caps.view_of(), recips, mut inc, rem)
+            // Past its fit-content() limit a track's max is fixed, so only a
+            // base size may still grow beyond it.
+            if rem > 0.0 && !to_limit {
+                let open: Vec<f64> = Vec.filled<f64>(aff.len(), GT_INF)
+                let _ = grid_share_equally(sizes.view_of(), open.view_of(), recips, mut inc, rem)
+            }
+        }
+        for a in 0..aff.len() {
+            planned[aff[a]] = std.f64.max(planned[aff[a]], inc[a])
+        }
+    }
+    for t in 0..n {
+        if !touched[t] {
+            continue
+        }
+        if !to_limit {
+            base[t] = base[t] + planned[t]
+        } else if limit[t] >= GT_INF {
+            limit[t] = base[t] + planned[t]
+            if phase == GT_PH_INTRINSIC_MAX {
+                inf_grow[t] = true
+            }
+        } else {
+            limit[t] = limit[t] + planned[t]
+        }
+    }
+}
+
+priv fn grid_clamp_limits(base: [f64], mut limit: Vec<f64>) -> () {
+    for t in 0..base.len() {
+        if limit[t] < base[t] {
+            limit[t] = base[t]
+        }
+    }
+}
+
+// §11.7.1 "Find the size of an fr" over the tracks start..start+span.
+priv fn grid_find_fr_size(fns: [GridTrackFn], base: [f64], start: u64, span: u64, space: f64, gap: f64) -> f64 {
+    let inflexible: Vec<bool> = Vec.filled<bool>(span, false)
+    loop {
+        let leftover = space - gap * (std.num.max(1u64, span) - 1u64).to_f64()
+        let flex_sum = 0.0
+        for k in 0..span {
+            let t = start + k
+            if fns[t].max_kind == GT_FR && !inflexible[k] {
+                flex_sum = flex_sum + fns[t].max_v
+            } else {
+                leftover = leftover - base[t]
+            }
+        }
+        let hyp = leftover / std.f64.max(1.0, flex_sum)
+        let changed = false
+        for k in 0..span {
+            let t = start + k
+            if fns[t].max_kind == GT_FR && !inflexible[k] && hyp * fns[t].max_v < base[t] {
+                inflexible[k] = true
+                changed = true
+            }
+        }
+        if !changed {
+            return std.f64.max(0.0, hyp)
+        }
+    }
+}
+
+priv fn grid_tracks_total(sizes: [f64], gap: f64) -> f64 {
+    let total = if sizes.len() > 1u64 { gap * (sizes.len() - 1u64).to_f64() } else { 0.0 }
+    for t in 0..sizes.len() {
+        total = total + sizes[t]
+    }
+    total
+}
+
+// The CSS Grid track sizing algorithm in one axis. `avail` is the definite
+// available grid space (None when indefinite); `min_avail` is the container's
+// min size used for flexible and auto tracks when `avail` is None.
+// `stretch_auto` is set when justify-content / align-content is normal or
+// stretch. Returns the used track sizes.
+priv fn grid_size_tracks(
+    fns: [GridTrackFn],
+    items: [GridSizingItem],
+    gap: f64,
+    avail: Option<f64>,
+    min_avail: f64,
+    stretch_auto: bool,
+) -> Vec<f64> {
+    let n = fns.len()
+    // §11.4 Initialize track sizes.
+    let base: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let limit: Vec<f64> = Vec.filled<f64>(n, GT_INF)
+    let inf_grow: Vec<bool> = Vec.filled<bool>(n, false)
+    for t in 0..n {
+        if fns[t].min_kind == GT_FIXED {
+            base[t] = fns[t].min_v
+        }
+        if fns[t].max_kind == GT_FIXED {
+            limit[t] = std.f64.max(fns[t].max_v, base[t])
+        }
+    }
+
+    // §11.5 Resolve intrinsic track sizes: items not crossing a flexible
+    // track, grouped by span (smallest first), then the ones that do.
+    let max_span: u64 = 0
+    let crosses_flex: Vec<bool> = Vec.filled<bool>(items.len(), false)
+    for i in 0..items.len() {
+        max_span = std.num.max(max_span, items[i].span)
+        for t in items[i].start..items[i].start + items[i].span {
+            if fns[t].max_kind == GT_FR {
+                crosses_flex[i] = true
+            }
+        }
+    }
+    for span in 1u64..max_span + 1u64 {
+        let sel: Vec<u64> = []
+        for i in 0..items.len() {
+            if items[i].span == span && !crosses_flex[i] {
+                sel.push(i)
+            }
+        }
+        if sel.is_empty() {
+            continue
+        }
+        grid_distribute_group(fns, mut base, mut limit, mut inf_grow, items, sel.view_of(), GT_PH_INTRINSIC_MIN, gap, false)
+        grid_distribute_group(fns, mut base, mut limit, mut inf_grow, items, sel.view_of(), GT_PH_CONTENT_MIN, gap, false)
+        grid_distribute_group(fns, mut base, mut limit, mut inf_grow, items, sel.view_of(), GT_PH_MAX_CONTENT_MIN, gap, false)
+        grid_clamp_limits(base.view_of(), mut limit)
+        grid_distribute_group(fns, mut base, mut limit, mut inf_grow, items, sel.view_of(), GT_PH_INTRINSIC_MAX, gap, false)
+        grid_distribute_group(fns, mut base, mut limit, mut inf_grow, items, sel.view_of(), GT_PH_MAX_CONTENT_MAX, gap, false)
+        grid_clamp_limits(base.view_of(), mut limit)
+        for t in 0..n {
+            inf_grow[t] = false
+        }
+    }
+    let flex_sel: Vec<u64> = []
+    for i in 0..items.len() {
+        if crosses_flex[i] {
+            flex_sel.push(i)
+        }
+    }
+    if !flex_sel.is_empty() {
+        grid_distribute_group(fns, mut base, mut limit, mut inf_grow, items, flex_sel.view_of(), GT_PH_INTRINSIC_MIN, gap, true)
+        grid_distribute_group(fns, mut base, mut limit, mut inf_grow, items, flex_sel.view_of(), GT_PH_CONTENT_MIN, gap, true)
+        grid_distribute_group(fns, mut base, mut limit, mut inf_grow, items, flex_sel.view_of(), GT_PH_MAX_CONTENT_MIN, gap, true)
+    }
+    for t in 0..n {
+        if limit[t] >= GT_INF || limit[t] < base[t] {
+            limit[t] = base[t]
+        }
+    }
+
+    // §11.6 Maximize tracks (an indefinite free space counts as infinite).
+    if avail is .Some(a) {
+        let free = a - grid_tracks_total(base.view_of(), gap)
+        if free > 0.0 {
+            let elig: Vec<bool> = Vec.filled<bool>(n, true)
+            let inc: Vec<f64> = Vec.filled<f64>(n, 0.0)
+            let _ = grid_share_equally(base.view_of(), limit.view_of(), elig.view_of(), mut inc, free)
+            for t in 0..n {
+                base[t] = base[t] + inc[t]
+            }
+        }
+    } else {
+        for t in 0..n {
+            base[t] = limit[t]
+        }
+    }
+
+    // §11.7 Expand flexible tracks.
+    let has_flex = false
+    for t in 0..n {
+        if fns[t].max_kind == GT_FR {
+            has_flex = true
+        }
+    }
+    if has_flex {
+        let frac = 0.0
+        if avail is .Some(a) {
+            if a - grid_tracks_total(base.view_of(), gap) > 0.0 {
+                frac = grid_find_fr_size(fns, base.view_of(), 0u64, n, a, gap)
+            }
+        } else {
+            for t in 0..n {
+                if fns[t].max_kind == GT_FR {
+                    frac = std.f64.max(frac, base[t] / std.f64.max(1.0, fns[t].max_v))
+                }
+            }
+            for i in 0..items.len() {
+                if crosses_flex[i] {
+                    frac = std.f64.max(frac, grid_find_fr_size(fns, base.view_of(), items[i].start, items[i].span, items[i].max_c, gap))
+                }
+            }
+            // A grid smaller than its min size: size the fr against that instead.
+            let grown = 0.0
+            for t in 0..n {
+                grown = grown + (if fns[t].max_kind == GT_FR { std.f64.max(base[t], frac * fns[t].max_v) } else { base[t] })
+            }
+            grown = grown + (if n > 1u64 { gap * (n - 1u64).to_f64() } else { 0.0 })
+            if grown < min_avail {
+                frac = grid_find_fr_size(fns, base.view_of(), 0u64, n, min_avail, gap)
+            }
+        }
+        for t in 0..n {
+            if fns[t].max_kind == GT_FR {
+                base[t] = std.f64.max(base[t], frac * fns[t].max_v)
+            }
+        }
+    }
+
+    // §11.8 Stretch auto tracks.
+    if stretch_auto {
+        let space = if avail is .Some(a) { a } else { min_avail }
+        let free = space - grid_tracks_total(base.view_of(), gap)
+        if free > 0.0 {
+            let count: u64 = 0
+            for t in 0..n {
+                if fns[t].max_kind == GT_AUTO {
+                    count = count + 1u64
+                }
+            }
+            if count > 0u64 {
+                let share = free / count.to_f64()
+                for t in 0..n {
+                    if fns[t].max_kind == GT_AUTO {
+                        base[t] = base[t] + share
+                    }
+                }
+            }
+        }
+    }
+    base
+}
+
+// Content distribution (justify-content / align-content) of tracks over a
+// free space: (offset of the first track, extra space after each track).
+priv fn grid_content_distribution(jc: JustifyContent, free: f64, n: u64) -> (f64, f64) {
+    let nf = std.num.max(1u64, n).to_f64()
+    if free <= 0.0 {
+        // Overflow: center and end still shift; the space-* values fall back
+        // to start (space-between) or safe center (space-around / evenly).
+        return match jc {
+            JustifyContent.FlexEnd => (free, 0.0)
+            JustifyContent.Center => (free * 0.5, 0.0)
+            _ => (0.0, 0.0)
+        }
+    }
+    match jc {
+        JustifyContent.FlexEnd => (free, 0.0)
+        JustifyContent.Center => (free * 0.5, 0.0)
+        JustifyContent.SpaceBetween => if n > 1u64 { (0.0, free / (nf - 1.0)) } else { (0.0, 0.0) }
+        JustifyContent.SpaceAround => (free / nf * 0.5, free / nf)
+        JustifyContent.SpaceEvenly => (free / (nf + 1.0), free / (nf + 1.0))
+        _ => (0.0, 0.0)
+    }
+}
+
+// The start offsets of tracks laid out from 0 with `gap` and a content
+// distribution (offset, extra space after each track).
+priv fn grid_track_offsets(sizes: [f64], gap: f64, dist: (f64, f64)) -> Vec<f64> {
+    let (start, extra) = dist
+    let out: Vec<f64> = Vec.with_capacity<f64>(sizes.len())
+    let p = start
+    for t in 0..sizes.len() {
+        out.push(p)
+        p = p + sizes[t] + gap + extra
+    }
+    out
+}
+
+priv fn grid_align_to_justify(ac: AlignContent) -> JustifyContent {
+    match ac {
+        AlignContent.Stretch => JustifyContent.Normal
+        AlignContent.FlexStart => JustifyContent.FlexStart
+        AlignContent.FlexEnd => JustifyContent.FlexEnd
+        AlignContent.Center => JustifyContent.Center
+        AlignContent.SpaceBetween => JustifyContent.SpaceBetween
+        AlignContent.SpaceAround => JustifyContent.SpaceAround
+        AlignContent.SpaceEvenly => JustifyContent.SpaceEvenly
+    }
+}
+
+// An item's minimum contribution (§11.5): its outer min-content size when its
+// automatic minimum size is content-based (§6.6: width/height auto, not a
+// scroll container, spans an `auto`-min track and no flexible track when it
+// spans more than one), else 0.
+priv fn grid_item_minimum(fns: [GridTrackFn], start: u64, span: u64, size_auto: bool, ov: Overflow, min_c: f64) -> f64 {
+    if !size_auto {
+        return min_c
+    }
+    if ov != Overflow.Visible {
+        return 0.0
+    }
+    let any_auto_min = false
+    let any_flex = false
+    for t in start..start + span {
+        if fns[t].min_kind == GT_AUTO { any_auto_min = true }
+        if fns[t].max_kind == GT_FR { any_flex = true }
+    }
+    if any_auto_min && (span == 1u64 || !any_flex) { min_c } else { 0.0 }
+}
+
+// The size of the `idx`-th track past the explicit ones: grid-auto-columns /
+// grid-auto-rows repeat, and an empty list means auto.
+priv fn grid_auto_track(auto_tracks: [GridTrackSize], idx: u64) -> GridTrackSize {
+    if auto_tracks.is_empty() {
+        GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false }
+    } else {
+        auto_tracks[idx % auto_tracks.len()]
+    }
+}
+
+// Grid item placement (CSS Grid §7.2 explicit columns, §8.5 placement):
+// the column tracks (explicit, then implicit ones sized by grid-auto-columns)
+// and where each item goes. `cw` is the content width, None when the grid is
+// measured for its intrinsic size (auto-fill then repeats once).
+priv struct GridPlan {
+    col_tracks: Vec<GridTrackSize>
+    num_cols: u64
+    placed: Vec<PlacedGridItem>
+    num_rows: u64
+}
+
+priv fn grid_place_items(state: LayoutState, sid: u32, item_ids: [u32], cw: Option<f64>) -> GridPlan {
+    let s = state.styled.pool.styles[sid.to_u64()]
+    let s_col_gap = s.column_gap
     let raw_col_tracks = s.grid_template_columns.clone()
     let col_tracks: Vec<GridTrackSize> = []
     let has_auto_fit = false
@@ -7735,14 +8306,22 @@ priv fn layout_grid_box_impl(
         let tr = raw_col_tracks[ti]
         if tr.repeat_auto_fill || tr.repeat_auto_fit {
             if tr.repeat_auto_fit { has_auto_fit = true }
-            let min_w = match tr.kind {
-                TrackSizeKind.Pt => tr.value
-                TrackSizeKind.Percent => (tr.value / 100.0) * cw
-                TrackSizeKind.MinMax => if tr.min_is_pct { (tr.min_pt / 100.0) * cw } else { tr.min_pt }
-                _ => 60.0
+            // §7.2.3.2: each repeated track counts as its max sizing function
+            // if that is definite, else as its min sizing function.
+            let tf = grid_track_fn(tr, cw)
+            let min_w = if tf.max_kind == GT_FIXED {
+                tf.max_v
+            } else if tf.min_kind == GT_FIXED {
+                tf.min_v
+            } else {
+                60.0
             }
             let eff_min = std.f64.max(10.0, min_w)
-            let rep_cnt = std.num.max(1u64, std.num.min(64u64, ((cw + s_col_gap) / (eff_min + s_col_gap)).to_u64()))
+            let rep_cnt = if cw is .Some(w) {
+                std.num.max(1u64, std.num.min(64u64, ((w + s_col_gap) / (eff_min + s_col_gap)).to_u64()))
+            } else {
+                1u64
+            }
             let concrete = tr
             concrete.repeat_auto_fill = false
             concrete.repeat_auto_fit = false
@@ -7753,13 +8332,14 @@ priv fn layout_grid_box_impl(
             col_tracks.push(tr)
         }
     }
-    if col_tracks.is_empty() && !s.grid_template_areas.is_empty() && !s.grid_template_areas[0].is_empty() {
-        for _ in 0..s.grid_template_areas[0].len() {
-            col_tracks.push(GridTrackSize { kind: TrackSizeKind.Fr, value: 1.0, min_pt: 0.0, max_val: 1.0, max_is_fr: true })
-        }
-    }
-    if col_tracks.is_empty() {
-        col_tracks.push(GridTrackSize { kind: TrackSizeKind.Fr, value: 1.0, min_pt: 0.0, max_val: 1.0, max_is_fr: true })
+    // Columns named by grid-template-areas but not sized by
+    // grid-template-columns, and the implicit columns, take grid-auto-columns
+    // (initially auto).
+    let grid_auto_cols = s.grid_auto_columns.clone()
+    let explicit_cols = col_tracks.len()
+    let area_cols = if s.grid_template_areas.is_empty() { 0u64 } else { s.grid_template_areas[0].len() }
+    while col_tracks.len() < std.num.max(1u64, area_cols) {
+        col_tracks.push(grid_auto_track(grid_auto_cols.view_of(), col_tracks.len() - explicit_cols))
     }
     let num_cols = col_tracks.len()
 
@@ -7788,46 +8368,22 @@ priv fn layout_grid_box_impl(
         }
     }
     let explicit_rows = std.num.max(s.grid_template_rows.len(), s.grid_template_areas.len())
-    let grid_auto_cols = s.grid_auto_columns.clone()
-    let grid_tpl_rows = s.grid_template_rows.clone()
-    let grid_auto_rows = s.grid_auto_rows.clone()
+    let s_auto_flow = s.grid_auto_flow
 
-    let item_ids: Vec<u32> = []
-    let abs_mark = state.pending_abs.len()
-    let cid = state.dom.first_child(node_id)
-    while cid != DOM_NONE {
-        let cn = state.dom.nodes[cid.to_u64()]
-        let ctag = state.dom.node_tag(cid)
-        if cn.kind != NodeKind.Element || is_skipped_tag(ctag) {
-            cid = state.dom.next_sibling(cid)
-            continue
+    // §8.5 step 0: the implicit grid gets the columns that definite column
+    // positions and column spans need, sized by grid-auto-columns.
+    for i in 0..item_ids.len() {
+        let gcol = state.styled.pool.styles[state.styled.node_style_id(item_ids[i]).to_u64()].grid_column
+        let need = if gcol.start != 0 || gcol.end != 0 {
+            let (c, c_span) = grid_resolve_axis(gcol, num_cols, false)
+            c + c_span
+        } else {
+            std.num.max(1u64, gcol.span.to_u64())
         }
-        let csid = state.styled.node_style_id(cid)
-        let cs_disp = state.styled.pool.styles[csid.to_u64()].display
-        let cs_pos = state.styled.pool.styles[csid.to_u64()].position
-        if cs_disp == Display.None {
-            cid = state.dom.next_sibling(cid)
-            continue
+        while num_cols < std.num.min(need, 64u64) {
+            col_tracks.push(grid_auto_track(grid_auto_cols.view_of(), num_cols - std.num.min(num_cols, explicit_cols)))
+            num_cols = num_cols + 1u64
         }
-        if cs_pos == Position.Fixed {
-            let fb = position_absolute_box(
-                mut state,
-                mut fonts,
-                cid,
-                Rect { x: 0.0, y: 0.0, w: state.viewport_w, h: state.viewport_h },
-                href,
-            )
-            state.fixed_boxes.push(move fb)
-            cid = state.dom.next_sibling(cid)
-            continue
-        }
-        if cs_pos == Position.Absolute {
-            state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
-            cid = state.dom.next_sibling(cid)
-            continue
-        }
-        item_ids.push(cid)
-        cid = state.dom.next_sibling(cid)
     }
 
     let occ: Vec<bool> = []
@@ -7916,11 +8472,7 @@ priv fn layout_grid_box_impl(
                     scan_r = 0u64
                     scan_c = scan_c + 1u64
                     if scan_c + c_span > num_cols {
-                        let new_tr = if !grid_auto_cols.is_empty() {
-                            grid_auto_cols[(num_cols) % grid_auto_cols.len()]
-                        } else {
-                            GridTrackSize { kind: TrackSizeKind.Fr, value: 1.0, min_pt: 0.0, max_val: 1.0, max_is_fr: true }
-                        }
+                        let new_tr = grid_auto_track(grid_auto_cols.view_of(), num_cols - std.num.min(num_cols, explicit_cols))
                         num_cols = num_cols + 1u64
                         col_tracks.push(new_tr)
                         let new_occ: Vec<bool> = Vec.filled<bool>(std.num.max(num_rows, col_flow_rows) * num_cols, false)
@@ -7972,105 +8524,152 @@ priv fn layout_grid_box_impl(
         }
     }
 
-    let total_col_gaps = if num_cols > 1u64 { s_col_gap * (num_cols - 1u64).to_f64() } else { 0.0 }
-    let avail_track_w = std.f64.max(0.0, cw - total_col_gaps)
-    let col_w: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
-    let used_w = 0.0
-    let total_fr = 0.0
+    GridPlan { col_tracks: move col_tracks, num_cols, placed: move placed, num_rows }
+}
 
-    for c in 0..num_cols {
-        let tr = col_tracks[c]
-        match tr.kind {
-            TrackSizeKind.Pt => {
-                col_w[c] = tr.value
-                used_w = used_w + tr.value
-            }
-            TrackSizeKind.Percent => {
-                let v = (tr.value / 100.0) * avail_track_w
-                col_w[c] = v
-                used_w = used_w + v
-            }
-            TrackSizeKind.Auto => {
-                let mx = 0.0
-                for pi in 0..placed.len() {
-                    if placed[pi].col == c && placed[pi].col_span == 1u64 {
-                        let iw = measure_node_intrinsic(state, fonts, placed[pi].node_id, 0u32)
-                        mx = std.f64.max(mx, iw.max_w)
-                    }
-                }
-                let capped = std.f64.min(mx, avail_track_w)
-                col_w[c] = capped
-                used_w = used_w + capped
-            }
-            TrackSizeKind.Fr => {
-                total_fr = total_fr + std.f64.max(0.0, tr.value)
-            }
-            TrackSizeKind.MinMax => {
-                let min_v = if tr.min_is_pct { (tr.min_pt / 100.0) * avail_track_w } else { tr.min_pt }
-                if tr.max_is_fr {
-                    total_fr = total_fr + std.f64.max(0.0, tr.max_val)
-                } else {
-                    col_w[c] = min_v
-                    used_w = used_w + min_v
-                }
-            }
-        }
+priv fn layout_grid_box(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    avail_w: f64,
+    avail_h: f64,
+    inherited_href: str,
+    forced_outer_w: Option<f64>,
+) -> LayoutBox {
+    if state.layout_depth >= MAX_LAYOUT_DEPTH {
+        return empty_box_sid(BoxKind.Grid, 0u32)
     }
+    state.layout_depth = state.layout_depth + 1u32
+    let b = layout_grid_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w)
+    state.layout_depth = state.layout_depth - 1u32
+    b
+}
 
-    let rem_w = std.f64.max(0.0, avail_track_w - used_w)
-    if total_fr > 0.0 {
-        for c in 0..num_cols {
-            let tr = col_tracks[c]
-            if tr.kind == TrackSizeKind.Fr {
-                col_w[c] = rem_w * (std.f64.max(0.0, tr.value) / total_fr)
-            } else if tr.kind == TrackSizeKind.MinMax && tr.max_is_fr {
-                let min_v = if tr.min_is_pct { (tr.min_pt / 100.0) * avail_track_w } else { tr.min_pt }
-                col_w[c] = std.f64.max(min_v, rem_w * (std.f64.max(0.0, tr.max_val) / total_fr))
-            }
-        }
-    } else if rem_w > 0.0 {
-        for c in 0..num_cols {
-            let tr = col_tracks[c]
-            let max_v = if tr.max_is_pct { (tr.max_val / 100.0) * avail_track_w } else { tr.max_val }
-            if tr.kind == TrackSizeKind.MinMax && !tr.max_is_fr && max_v > col_w[c] {
-                let add = std.f64.min(rem_w, max_v - col_w[c])
-                col_w[c] = col_w[c] + add
-                rem_w = rem_w - add
-            }
-        }
-    }
+priv fn layout_grid_box_impl(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    avail_w: f64,
+    avail_h: f64,
+    inherited_href: str,
+    forced_outer_w: Option<f64>,
+) -> LayoutBox {
+    let sid = state.styled.node_style_id(node_id)
+    let s = state.styled.pool.styles[sid.to_u64()]
+    let pad = resolve_padding(s, avail_w)
+    let border = resolve_border(s)
+    let margin = resolve_margin(s, avail_w)
+    let v_chrome = pad.top + pad.bottom + border.top + border.bottom
+    let href = effective_href(state.dom, node_id, inherited_href)
+    let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, false, mut margin)
 
-    let col_x: Vec<f64> = Vec.with_capacity<f64>(num_cols)
-    if s_is_rtl {
-        let total_gw = if num_cols > 1u64 { s_col_gap * (num_cols - 1u64).to_f64() } else { 0.0 }
-        for c in 0..num_cols {
-            total_gw = total_gw + col_w[c]
-        }
-        let cx = border.left + pad.left + total_gw
-        for c in 0..num_cols {
-            cx = cx - col_w[c]
-            col_x.push(cx)
-            cx = cx - s_col_gap
-        }
+    // An aspect-ratio with an auto height gives the container a definite height.
+    let definite_ch: Option<f64> = if s.height.resolve_opt(avail_h) is .Some(hh) {
+        .Some(hh)
     } else {
-        let cx = border.left + pad.left
-        for c in 0..num_cols {
-            col_x.push(cx)
-            cx = cx + col_w[c] + s_col_gap
+        aspect_ratio_raw_h(s, cw, pad, border)
+    }
+    let child_avail_h = if definite_ch is .Some(hh) { to_content_h(s, hh, pad, border) } else { avail_h }
+    let s_col_gap = s.column_gap
+    let s_row_gap = s.row_gap
+    let s_justify_items = s.justify_items
+    let s_align_items = s.align_items
+    let s_is_rtl = s.direction == Direction.Rtl
+    let s_justify_content = s.justify_content
+    let s_align_content = grid_align_to_justify(s.align_content)
+    let is_abs_cb = s.position != Position.Static || state.dom.node_tag_is(node_id, "body")
+    let grid_tpl_rows = s.grid_template_rows.clone()
+    let grid_auto_rows = s.grid_auto_rows.clone()
+
+    let item_ids: Vec<u32> = []
+    let abs_mark = state.pending_abs.len()
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        let cn = state.dom.nodes[cid.to_u64()]
+        let ctag = state.dom.node_tag(cid)
+        if cn.kind != NodeKind.Element || is_skipped_tag(ctag) {
+            cid = state.dom.next_sibling(cid)
+            continue
         }
+        let csid = state.styled.node_style_id(cid)
+        let cs_disp = state.styled.pool.styles[csid.to_u64()].display
+        let cs_pos = state.styled.pool.styles[csid.to_u64()].position
+        if cs_disp == Display.None {
+            cid = state.dom.next_sibling(cid)
+            continue
+        }
+        if cs_pos == Position.Fixed {
+            let fb = position_absolute_box(
+                mut state,
+                mut fonts,
+                cid,
+                Rect { x: 0.0, y: 0.0, w: state.viewport_w, h: state.viewport_h },
+                href,
+            )
+            state.fixed_boxes.push(move fb)
+            cid = state.dom.next_sibling(cid)
+            continue
+        }
+        if cs_pos == Position.Absolute {
+            state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
+            cid = state.dom.next_sibling(cid)
+            continue
+        }
+        item_ids.push(cid)
+        cid = state.dom.next_sibling(cid)
+    }
+
+    let plan = grid_place_items(state, sid, item_ids.view_of(), .Some(cw))
+    let col_tracks = move plan.col_tracks
+    let num_cols = plan.num_cols
+    let placed = move plan.placed
+    let num_rows = plan.num_rows
+
+    // Columns: the grid track sizing algorithm (CSS Grid §11) on the items'
+    // min-/max-content width contributions.
+    let col_fns: Vec<GridTrackFn> = Vec.with_capacity<GridTrackFn>(num_cols)
+    for c in 0..num_cols {
+        col_fns.push(grid_track_fn(col_tracks[c], .Some(cw)))
+    }
+    let col_items: Vec<GridSizingItem> = Vec.with_capacity<GridSizingItem>(placed.len())
+    for i in 0..placed.len() {
+        let p = placed[i]
+        let iw = measure_node_intrinsic(state, fonts, p.node_id, 0u32)
+        let ps = state.styled.pool.styles[p.style_id.to_u64()]
+        let minimum = grid_item_minimum(col_fns.view_of(), p.col, p.col_span, ps.width.is_auto(), ps.overflow, iw.min_w)
+        col_items.push(GridSizingItem { start: p.col, span: p.col_span, min_c: iw.min_w, max_c: iw.max_w, minimum })
+    }
+    let col_w = grid_size_tracks(
+        col_fns.view_of(), col_items.view_of(), s_col_gap, .Some(cw), 0.0, s_justify_content == JustifyContent.Normal,
+    )
+    let col_free = cw - grid_tracks_total(col_w.view_of(), s_col_gap)
+    if col_free < -0.5 {
+        // The tracks' minimum sizes do not fit (e.g. a long URL in a 1fr
+        // column): the grid overflows, where Chrome would shrink the page.
+        let msg = "grid columns are wider than their container (content overflows; Chrome would shrink the page to fit)"
+        let seen = false
+        for wi in 0..state.warnings.len() {
+            if state.warnings[wi] == msg { seen = true }
+        }
+        if !seen { state.warnings.push(msg) }
+    }
+    let col_off = grid_track_offsets(col_w.view_of(), s_col_gap, grid_content_distribution(s_justify_content, col_free, num_cols))
+    // Left edge of each column (RTL lays the columns out from the right edge).
+    let col_x: Vec<f64> = Vec.with_capacity<f64>(num_cols)
+    for c in 0..num_cols {
+        col_x.push(if s_is_rtl {
+            border.left + pad.left + cw - col_off[c] - col_w[c]
+        } else {
+            border.left + pad.left + col_off[c]
+        })
     }
 
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
     let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
     for i in 0..placed.len() {
         let p = placed[i]
-        let span_w = 0.0
-        for dc in 0..p.col_span {
-            span_w = span_w + col_w[p.col + dc]
-        }
-        if p.col_span > 1u64 {
-            span_w = span_w + s_col_gap * (p.col_span - 1u64).to_f64()
-        }
+        let last_c = p.col + p.col_span - 1u64
+        let span_w = col_off[last_c] + col_w[last_c] - col_off[p.col]
         item_span_ws.push(span_w)
         let ps = state.styled.pool.styles[p.style_id.to_u64()]
         let cm = resolve_margin(ps, span_w)
@@ -8079,9 +8678,8 @@ priv fn layout_grid_box_impl(
             if eff_j == JustifyItems.Stretch || eff_j == JustifyItems.Auto {
                 .Some(std.f64.max(0.0, span_w - cm.left - cm.right))
             } else {
-                let iw = measure_node_intrinsic(state, fonts, p.node_id, 0u32)
                 let hm = std.f64.max(0.0, cm.left) + std.f64.max(0.0, cm.right)
-                .Some(std.f64.min(std.f64.max(0.0, iw.max_w - hm) + 0.5, std.f64.max(0.0, span_w - hm)))
+                .Some(std.f64.min(std.f64.max(0.0, col_items[i].max_c - hm) + 0.5, std.f64.max(0.0, span_w - hm)))
             }
         } else {
             .None
@@ -8090,92 +8688,47 @@ priv fn layout_grid_box_impl(
         item_boxes.push(.Some(move b))
     }
 
-    let row_h: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let total_row_fr = 0.0
+    // Rows: the same algorithm on the items' laid-out heights.
+    let st_self = state.styled.pool.styles[sid.to_u64()]
+    let row_avail: Option<f64> = if definite_ch is .Some(dch) {
+        .Some(clamp_content_height(st_self, to_content_h(st_self, dch, pad, border), avail_h, pad, border))
+    } else {
+        .None
+    }
+    let row_min_avail = clamp_content_height(st_self, 0.0, avail_h, pad, border)
+    let row_fns: Vec<GridTrackFn> = Vec.with_capacity<GridTrackFn>(num_rows)
     for r in 0..num_rows {
-        let tr_opt: Option<GridTrackSize> = if r < grid_tpl_rows.len() {
-            .Some(grid_tpl_rows[r])
-        } else if !grid_auto_rows.is_empty() {
-            .Some(grid_auto_rows[(r - grid_tpl_rows.len()) % grid_auto_rows.len()])
+        let tr = if r < grid_tpl_rows.len() {
+            grid_tpl_rows[r]
         } else {
-            .None
+            grid_auto_track(grid_auto_rows.view_of(), r - grid_tpl_rows.len())
         }
-        if tr_opt is .Some(tr) {
-            match tr.kind {
-                TrackSizeKind.Pt => row_h[r] = tr.value
-                TrackSizeKind.Percent => {
-                    if definite_ch is .Some(dch) {
-                        row_h[r] = (tr.value / 100.0) * to_content_h(state.styled.pool.styles[sid.to_u64()], dch, pad, border)
-                    }
-                }
-                TrackSizeKind.Fr => {
-                    total_row_fr = total_row_fr + std.f64.max(0.0, tr.value)
-                }
-                TrackSizeKind.MinMax => {
-                    row_h[r] = tr.min_pt
-                    if tr.max_is_fr {
-                        total_row_fr = total_row_fr + std.f64.max(0.0, tr.max_val)
-                    }
-                }
-                TrackSizeKind.Auto => ()
-            }
-        }
+        row_fns.push(grid_track_fn(tr, row_avail))
     }
+    let row_items: Vec<GridSizingItem> = Vec.with_capacity<GridSizingItem>(placed.len())
     for i in 0..placed.len() {
         let p = placed[i]
-        if item_boxes[i] is .Some(ib) {
+        let ih = if item_boxes[i] is .Some(ib) {
             let im = box_margin(ib, state.edges)
-            let ih = ib.rect.h + im.top + im.bottom
-            if p.row_span == 1u64 {
-                row_h[p.row] = std.f64.max(row_h[p.row], ih)
-            }
+            ib.rect.h + im.top + im.bottom
+        } else {
+            0.0
         }
+        let ps = state.styled.pool.styles[p.style_id.to_u64()]
+        let minimum = grid_item_minimum(row_fns.view_of(), p.row, p.row_span, ps.height.is_auto(), ps.overflow, ih)
+        row_items.push(GridSizingItem { start: p.row, span: p.row_span, min_c: ih, max_c: ih, minimum })
     }
-    for i in 0..placed.len() {
-        let p = placed[i]
-        if p.row_span > 1u64 {
-            if item_boxes[i] is .Some(ib) {
-                let im = box_margin(ib, state.edges)
-                let ih = ib.rect.h + im.top + im.bottom
-                let sum_r = s_row_gap * (p.row_span - 1u64).to_f64()
-                for dr in 0..p.row_span {
-                    sum_r = sum_r + row_h[p.row + dr]
-                }
-                if ih > sum_r {
-                    row_h[p.row + p.row_span - 1u64] = row_h[p.row + p.row_span - 1u64] + (ih - sum_r)
-                }
-            }
-        }
-    }
-    if definite_ch is .Some(dch) && total_row_fr > 0.0 {
-        let total_row_gaps = if num_rows > 1u64 { s_row_gap * (num_rows - 1u64).to_f64() } else { 0.0 }
-        let non_fr_h = total_row_gaps
-        for r in 0..num_rows {
-            let is_fr = r < grid_tpl_rows.len()
-                && (grid_tpl_rows[r].kind == TrackSizeKind.Fr
-                    || (grid_tpl_rows[r].kind == TrackSizeKind.MinMax && grid_tpl_rows[r].max_is_fr))
-            if !is_fr {
-                non_fr_h = non_fr_h + row_h[r]
-            }
-        }
-        let rem_h = std.f64.max(0.0, to_content_h(state.styled.pool.styles[sid.to_u64()], dch, pad, border) - non_fr_h)
-        for r in 0..std.num.min(num_rows, grid_tpl_rows.len()) {
-            let tr = grid_tpl_rows[r]
-            if tr.kind == TrackSizeKind.Fr {
-                row_h[r] = std.f64.max(row_h[r], rem_h * (std.f64.max(0.0, tr.value) / total_row_fr))
-            } else if tr.kind == TrackSizeKind.MinMax && tr.max_is_fr {
-                row_h[r] = std.f64.max(row_h[r], rem_h * (std.f64.max(0.0, tr.max_val) / total_row_fr))
-            }
-        }
-    }
-
+    let row_h = grid_size_tracks(
+        row_fns.view_of(), row_items.view_of(), s_row_gap, row_avail, row_min_avail, s_align_content == JustifyContent.Normal,
+    )
+    let rows_total = grid_tracks_total(row_h.view_of(), s_row_gap)
+    let row_space = if row_avail is .Some(ra) { ra } else { std.f64.max(rows_total, row_min_avail) }
+    let row_off = grid_track_offsets(row_h.view_of(), s_row_gap, grid_content_distribution(s_align_content, row_space - rows_total, num_rows))
     let row_y: Vec<f64> = Vec.with_capacity<f64>(num_rows)
-    let ry = border.top + pad.top
     for r in 0..num_rows {
-        row_y.push(ry)
-        ry = ry + row_h[r] + (if r + 1u64 < num_rows { s_row_gap } else { 0.0 })
+        row_y.push(border.top + pad.top + row_off[r])
     }
-    let auto_ch = std.f64.max(0.0, ry - (border.top + pad.top))
+    let auto_ch = rows_total
 
     let children_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(placed.len())
     for i in 0..placed.len() {
@@ -8184,13 +8737,15 @@ priv fn layout_grid_box_impl(
         let bm = box_margin(b, state.edges)
         let ps = state.styled.pool.styles[p.style_id.to_u64()]
         let span_w = item_span_ws[i]
-        let span_h = s_row_gap * (p.row_span - 1u64).to_f64()
-        for dr in 0..p.row_span {
-            span_h = span_h + row_h[p.row + dr]
-        }
+        let last_r = p.row + p.row_span - 1u64
+        let span_h = row_off[last_r] + row_h[last_r] - row_off[p.row]
         let eff_align = resolve_item_align(s_align_items, ps.align_self)
         if eff_align == AlignItems.Stretch && ps.height.is_auto() {
-            stretch_box_height(mut state, mut b, std.f64.max(b.rect.h, span_h - bm.top - bm.bottom))
+            // Stretched to its grid area; it only keeps its content height
+            // when its automatic minimum size is content-based (an item in
+            // fixed-size rows shrinks to them and its content overflows).
+            let floor_h = if row_items[i].minimum > 0.0 { b.rect.h } else { 0.0 }
+            stretch_box_height(mut state, mut b, std.f64.max(floor_h, span_h - bm.top - bm.bottom))
         }
         let y_off = match eff_align {
             AlignItems.FlexEnd => span_h - b.rect.h - bm.bottom

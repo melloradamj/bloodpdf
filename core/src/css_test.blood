@@ -1505,6 +1505,31 @@ test "css3 float clear outline aspect-ratio object-fit clip-path and flow-root" 
     }
 }
 
+test "css grid content-sized track functions, justify-content normal and place-content" {
+    let css = """
+        #g1 { grid-template-columns: min-content max-content fit-content(150px) minmax(auto, 1fr) minmax(100px, max-content) auto; }
+        #g2 { justify-content: space-between; place-content: center space-evenly; }
+        #g3 { justify-content: stretch; align-content: normal; }
+    """
+    let dom = parse_html("<div id=\"g1\"></div><div id=\"g2\"></div><div id=\"g3\"></div><div id=\"g4\"></div>")
+    let st = compute_styles(dom, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let g1 = st.style_of(css_find_id(dom, "g1"))
+    let g2 = st.style_of(css_find_id(dom, "g2"))
+    let g3 = st.style_of(css_find_id(dom, "g3"))
+    let g4 = st.style_of(css_find_id(dom, "g4"))
+
+    let t = g1.grid_template_columns.clone()
+    assert t.len() == 6
+    assert t[0].kind == TrackSizeKind.MinContent && t[1].kind == TrackSizeKind.MaxContent
+    assert t[2].kind == TrackSizeKind.FitContent && css_test_approx(t[2].value, 112.5)
+    assert t[3].kind == TrackSizeKind.MinMax && t[3].min_kw == GRID_KW_AUTO && t[3].max_is_fr
+    assert t[4].kind == TrackSizeKind.MinMax && css_test_approx(t[4].min_pt, 75.0) && t[4].max_kw == GRID_KW_MAX_CONTENT
+    assert t[5].kind == TrackSizeKind.Auto
+    assert g2.align_content == AlignContent.Center && g2.justify_content == JustifyContent.SpaceEvenly
+    assert g3.justify_content == JustifyContent.Normal && g3.align_content == AlignContent.Stretch
+    assert g4.justify_content == JustifyContent.Normal
+}
+
 test "css3 grid areas auto-fit negative lines auto-flow align-content and place-items" {
     let css = """
         #g1 {

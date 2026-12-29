@@ -756,11 +756,12 @@ test "layout css grid tracks fr px percent auto repeat and minmax" {
     """
     let lo = lt_run_layout(html, 500.0, 800.0)
 
-    // Mixed tracks: avail_track_w = 430 - 30 = 400 -> 60, 80 (20% of 400), rem=260 -> 86.67, 173.33
+    // Mixed tracks: a percentage track resolves against the content box (gaps
+    // not subtracted, as in Chrome): 60, 86 (20% of 430), fr share 430 - 30 - 146 = 254
     assert lt_approx(lt_must_id(lo, "m0").rect.w, 60.0, 0.2)
-    assert lt_approx(lt_must_id(lo, "m1").rect.w, 80.0, 0.2)
-    assert lt_approx(lt_must_id(lo, "m2").rect.w, 260.0 / 3.0, 0.5)
-    assert lt_approx(lt_must_id(lo, "m3").rect.w, 520.0 / 3.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "m1").rect.w, 86.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "m2").rect.w, 254.0 / 3.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "m3").rect.w, 508.0 / 3.0, 0.5)
 
     // repeat(3, 1fr) with gap 15pt in 330pt -> 3 columns of 100pt at x=0, 115, 230
     let rp0 = lt_must_id(lo, "rp0")
@@ -781,6 +782,138 @@ test "layout css grid tracks fr px percent auto repeat and minmax" {
     assert lt_approx(lt_must_id(lo, "gr0").rect.h, 40.0, 0.2)
     assert lt_approx(lt_must_id(lo, "gr1").rect.h, 50.0, 0.2)
     assert lt_approx(lt_must_id(lo, "gr2").rect.h, 100.0, 0.2)
+}
+
+test "layout css grid content-sized tracks follow the grid track sizing algorithm" {
+    // Geometry checked against Chrome (same page, fixed-size content).
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      .g { display: grid; width: 400pt; }
+      .ib { display: inline-block; height: 10pt; }
+      .w80 { width: 80pt; }
+    </style></head><body>
+      <div class="g" style="grid-template-columns: fit-content(100pt) 1fr">
+        <div id="fc0"><span class="ib w80"></span> <span class="ib w80"></span></div><div id="fc1">b</div>
+      </div>
+      <div class="g" style="grid-template-columns: min-content 1fr">
+        <div id="mc0"><span class="ib w80"></span> <span class="ib w80"></span></div><div id="mc1">b</div>
+      </div>
+      <div class="g" style="grid-template-columns: max-content 1fr">
+        <div id="xc0"><span class="ib w80"></span> <span class="ib w80"></span></div><div id="xc1">b</div>
+      </div>
+      <div class="g" style="grid-template-columns: auto 1fr auto">
+        <div id="au0"><span class="ib w80"></span> <span class="ib w80"></span> <span class="ib w80"></span> <span class="ib w80"></span> <span class="ib w80"></span> <span class="ib w80"></span></div>
+        <div id="au1"><span class="ib" style="width: 20pt"></span></div>
+        <div id="au2"><span class="ib" style="width: 60pt"></span></div>
+      </div>
+      <div class="g" style="grid-template-columns: minmax(100pt, 200pt) 1fr">
+        <div id="mm0">m</div><div id="mm1">b</div>
+      </div>
+      <div class="g" style="grid-template-columns: auto auto; justify-content: start">
+        <div id="sp" style="grid-column: span 2; width: 200pt">s</div>
+        <div id="sp0" style="width: 40pt">a</div><div id="sp1" style="width: 60pt">b</div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+
+    // fit-content(100pt): max-content (~163pt) clamped to 100pt; the fr takes the rest.
+    assert lt_approx(lt_must_id(lo, "fc0").rect.w, 100.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "fc1").rect.x, 100.0, 0.5) && lt_approx(lt_must_id(lo, "fc1").rect.w, 300.0, 0.5)
+    // min-content: the widest unbreakable piece.
+    assert lt_approx(lt_must_id(lo, "mc0").rect.w, 80.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "mc1").rect.x, 80.0, 0.5)
+    // max-content: both pieces on one line (160pt + a space).
+    let xc1 = lt_must_id(lo, "xc1")
+    assert xc1.rect.x > 160.5 && xc1.rect.x < 166.0 && lt_approx(xc1.rect.x + xc1.rect.w, 400.0, 0.5)
+    // auto 1fr auto with too much content: the auto tracks take the free space up to
+    // their max-content (the narrow one is full, the wide one gets the rest) and the
+    // fr track keeps its min-content; nothing is pushed out of the grid.
+    assert lt_approx(lt_must_id(lo, "au0").rect.w, 320.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "au1").rect.x, 320.0, 0.5) && lt_approx(lt_must_id(lo, "au1").rect.w, 20.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "au2").rect.x, 340.0, 0.5) && lt_approx(lt_must_id(lo, "au2").rect.w, 60.0, 0.5)
+    // minmax(100pt, 200pt) grows to its max when there is room.
+    assert lt_approx(lt_must_id(lo, "mm0").rect.w, 200.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "mm1").rect.x, 200.0, 0.5)
+    // A spanning item's extra size is shared by the auto tracks it spans: 40+50, 60+50.
+    assert lt_approx(lt_must_id(lo, "sp0").rect.x, 0.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "sp1").rect.x, 90.0, 0.5)
+}
+
+test "layout css grid justify-content and align-content distribute the tracks" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      .g { display: grid; width: 400pt; grid-template-columns: repeat(3, 100pt); }
+    </style></head><body>
+      <div class="g" style="justify-content: space-between"><div id="j0">a</div><div id="j1">b</div><div id="j2">c</div></div>
+      <div class="g" style="justify-content: center"><div id="c0">a</div><div id="c1">b</div><div id="c2">c</div></div>
+      <div class="g" style="justify-content: space-evenly"><div id="e0">a</div><div id="e1">b</div><div id="e2">c</div></div>
+      <div class="g" style="place-content: end"><div id="p0">a</div><div id="p1">b</div><div id="p2">c</div></div>
+      <div id="ac" style="display: grid; width: 400pt; height: 200pt; align-content: center">
+        <div id="r0" style="height: 20pt">a</div><div id="r1" style="height: 20pt">b</div>
+      </div>
+      <div id="ab" style="display: grid; width: 400pt; height: 200pt; align-content: space-between">
+        <div id="q0" style="height: 20pt">a</div><div id="q1" style="height: 20pt">b</div>
+      </div>
+      <div id="as" style="display: grid; width: 400pt; height: 200pt">
+        <div id="t0">a</div><div id="t1">b</div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 1000.0)
+
+    assert lt_approx(lt_must_id(lo, "j0").rect.x, 0.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "j1").rect.x, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "j2").rect.x, 300.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "c0").rect.x, 50.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "c2").rect.x, 250.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e0").rect.x, 25.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e1").rect.x, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "p0").rect.x, 100.0, 0.1)
+
+    let ac_y = lt_must_id(lo, "ac").rect.y
+    assert lt_approx(lt_must_id(lo, "r0").rect.y - ac_y, 80.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "r1").rect.y - ac_y, 100.0, 0.1)
+    let ab_y = lt_must_id(lo, "ab").rect.y
+    assert lt_approx(lt_must_id(lo, "q0").rect.y - ab_y, 0.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "q1").rect.y - ab_y, 180.0, 0.1)
+    // normal (stretch): the auto rows share the free height.
+    let as_y = lt_must_id(lo, "as").rect.y
+    assert lt_approx(lt_must_id(lo, "t0").rect.h, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "t1").rect.y - as_y, 100.0, 0.1)
+}
+
+test "layout css grid implicit tracks, auto tracks and grid intrinsic width" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      .g { display: grid; width: 400pt; }
+    </style></head><body>
+      <div class="g" style="grid-auto-flow: column"><div id="f0" style="width: 50pt">a</div><div id="f1" style="width: 100pt">b</div></div>
+      <div class="g" style="grid-template-columns: 100pt"><div id="im" style="grid-column: span 2">a</div></div>
+      <div class="g" style="grid-template-columns: 1fr 1fr; grid-auto-rows: minmax(40pt, auto)">
+        <div id="ar0" style="height: 10pt">a</div><div>b</div><div id="ar2" style="height: 60pt">c</div><div>d</div>
+      </div>
+      <div id="fl" style="float: left; display: grid; grid-template-columns: auto auto; column-gap: 10pt">
+        <div style="width: 50pt">a</div><div id="fl1" style="width: 70pt">b</div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+
+    // Implicit columns are auto (not 1fr): max-content, then the free space is shared.
+    assert lt_approx(lt_must_id(lo, "f0").rect.x, 0.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f1").rect.x, 175.0, 0.1)
+    // A span past the explicit columns adds an implicit auto column.
+    assert lt_approx(lt_must_id(lo, "im").rect.w, 400.0, 0.1)
+    // grid-auto-rows: minmax(40pt, auto).
+    let ar0 = lt_must_id(lo, "ar0")
+    assert lt_approx(lt_must_id(lo, "ar2").rect.y - ar0.rect.y, 40.0, 0.1)
+    // A shrink-to-fit grid is as wide as its column tracks.
+    assert lt_approx(lt_must_id(lo, "fl").rect.w, 130.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "fl1").rect.x - lt_must_id(lo, "fl").rect.x, 60.0, 0.1)
 }
 
 test "layout css grid explicit column and row spans with auto-placement" {

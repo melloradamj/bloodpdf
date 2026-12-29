@@ -1994,3 +1994,27 @@ test "paginate list item split across pages keeps its marker with its first line
     assert !pt_page_contains_text(out2.pages[0], "alpha")
     assert pt_page_contains_text(out2.pages[1], "1.")
 }
+
+// Blink does not break between a block's last line and the block-end padding of the blocks it
+// ends: the line moves to the next page when that padding does not fit after it.
+test "paginate last line keeps the block-end padding of its containers on its page" {
+    // Four 20pt lines from y 60 end at 140; the 30pt padding after them would end at 170 > 160.
+    // The break goes before the last line, and widows (2) take one more line with it.
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; } p { margin: 0; width: 60pt; }</style></head><body><div style=\"padding: 0 0 30pt\"><div style=\"height: 60pt\"></div><p>LINEONE LINETWO LINETHREE LINEFOUR</p></div></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "LINETWO")
+    assert !pt_page_contains_text(out.pages[0], "LINETHREE")
+    assert pt_page_contains_text(out.pages[1], "LINETHREE")
+    assert pt_page_contains_text(out.pages[1], "LINEFOUR")
+}
+
+// The last child's block-end margin sits inside its parent's padding, so it is not truncated
+// at a break: it needs room on the page too (like Chrome, which moves the line).
+test "paginate last child's block-end margin inside a padded block needs room" {
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; } p { margin: 0 0 10pt; }</style></head><body><div style=\"padding: 0 0 20pt\"><div style=\"height: 120pt\"></div><p>TAILLINE</p></div></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "TAILLINE")
+    assert pt_page_contains_text(out.pages[1], "TAILLINE")
+}

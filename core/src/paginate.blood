@@ -2288,6 +2288,8 @@ priv struct PlaceFrame {
     // part below the content is breakable space that continues on the next pages.
     box_rect_y: f64
     box_h: f64
+    // The border-box height alone (box_h also covers in-flow content that overflows it)
+    own_h: f64
     fill_driven: bool
     last_flow_idx: u64
     end_reserve: f64
@@ -2378,8 +2380,16 @@ priv fn step_place_frame(
         }
         // The last in-flow child must leave room for this block's bottom border/padding (and
         // that of the blocks this one ends); a fixed-height block has empty space there instead.
+        // Its own block-end margin sits inside those edges (it does not collapse through them),
+        // so it is not truncated by a break and needs room too.
         p.end_reserve = if i == frame.last_flow_idx && !frame.fill_driven {
-            frame.end_reserve + frame.bot_inset
+            let edges_below = frame.end_reserve + frame.bot_inset
+            let trail_margin = if edges_below > 0.0 {
+                std.f64.max(0.0, (frame.box_rect_y + frame.own_h - frame.bot_inset) - (c_rect_y + c_rect_h))
+            } else {
+                0.0
+            }
+            edges_below + trail_margin
         } else {
             0.0
         }
@@ -2693,12 +2703,14 @@ priv fn Paginator.try_dispatch_or_push_frame(
 
     // General fragmentable Block / Column-Flex / Anonymous container -> push iterative PlaceFrame!
     let frame_box_h = box_h
+    let frame_own_h = box_h
     let fill_driven = false
     let border_bottom = 0.0
     let first_piece_h = 0.0
     if slot is .Some(box) {
         fill_driven = box_is_fill_driven(box, p.style_pool, p.edge_pool, p.extras.view_of())
         border_bottom = p.edge_pool.edges[box.edges_id.to_u64()].border.bottom
+        frame_own_h = box.rect.h
         if !p.page_is_empty {
             first_piece_h = frag_min_first_h(p, box, 0u32, true, false)
         }
@@ -2774,6 +2786,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         x_offset
         box_rect_y: info.box_rect_y
         box_h: frame_box_h
+        own_h: frame_own_h
         fill_driven
         last_flow_idx
         end_reserve
@@ -2821,6 +2834,9 @@ priv fn Paginator.place_text_block(
     let top_inset = box_e.border.top + box_e.padding.top
     let bot_inset = box_e.border.bottom + box_e.padding.bottom
     let box_cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
+    // The final line also keeps the block-end border/padding of the ancestors this block ends
+    // with it (Blink does not break between a last line and its containers' block-end edges).
+    let end_bot = bot_inset + p.end_reserve
     let is_first_slice = true
     let idx: u64 = 0
 
@@ -2835,7 +2851,7 @@ priv fn Paginator.place_text_block(
         while idx + fit < total_lines {
             let lh = if line_slots[idx + fit] is .Some(lb) { lb.rect.h } else { 0.0 }
             let is_final_line = idx + fit + 1u64 == total_lines
-            let extra_bot = if is_final_line { bot_inset } else { 0.0 }
+            let extra_bot = if is_final_line { end_bot } else { 0.0 }
             if used + lh + extra_bot <= rem + 0.5 {
                 used = used + lh
                 fit = fit + 1u64
@@ -2844,7 +2860,7 @@ priv fn Paginator.place_text_block(
                 // When the final line itself fits without bot_inset, break before the final line
                 // (never strand an empty padding-only fragment on the next page, and do not push
                 // the entire block to the next page on orphans when at least 1 line already fits!).
-                if is_final_line && bot_inset > 0.0 && used + lh <= rem + 0.5 {
+                if is_final_line && end_bot > 0.0 && used + lh <= rem + 0.5 {
                     overflowed_only_bot_inset = true
                 }
                 break

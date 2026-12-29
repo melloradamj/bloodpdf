@@ -4116,6 +4116,8 @@ test "layout float after inline text sits on that line when it fits like Chrome"
       <p id="p1">Some text <span id="f1" class="l"></span> more text</p>
       <p id="p2">Some text <span id="f2" class="r"></span> more text</p>
       <p id="p3">Some words here <span id="f3" class="w"></span> more text</p>
+      <p id="p4">Some text more text</p>
+      <p id="p5">Some text <span> more</span> text</p>
       <p id="p6">Words<span class="s"></span><span class="s"></span><span class="s"></span><span class="s"></span><span id="f6" class="s"></span> rest of the words wrap here</p>
     </body></html>
     """
@@ -4140,6 +4142,8 @@ test "layout float after inline text sits on that line when it fits like Chrome"
     let f3 = lt_must_id(lo, "f3")
     assert f3.rect.y > p3.rect.y + 10.0
     assert lt_approx(f3.rect.x, p3.rect.x, 0.01)
+    // The space before and the space after an inline boundary collapse into one
+    assert lt_approx(lt_runs_width(lt_must_id(lo, "p5"), lo), lt_runs_width(lt_must_id(lo, "p4"), lo), 0.01)
     // Four floats fit beside "Words"; the fifth goes below that line, at the right; the next line
     // then finds no room until it is below all of them
     let p6 = lt_must_id(lo, "p6")

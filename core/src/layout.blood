@@ -2966,6 +2966,14 @@ priv fn push_text_atoms_impl(
                 while i < n && (text.byte(i) == 32u8 || text.byte(i) == 9u8) {
                     i = i + 1u64
                 }
+                // CSS Text 3 §4.1.1: a collapsible space right after another one collapses away, also
+                // across inline element boundaries and floats ("text <span> more</span>" has one space)
+                if !span_chrome && !atoms.is_empty()
+                    && (atoms[atoms.len() - 1u64].kind is InlineAtomKind.Space { collapsible: prev_coll, .. })
+                    && prev_coll
+                {
+                    continue
+                }
                 // Match Chrome HarfBuzzShaper: U+0020 always uses the primary font when it has a space glyph
                 // (space_font_id falls back only when !has_glyph(primary, 32), e.g. NotoSansCJK-Subset).
                 push_styled_atom(mut atoms, InlineAtomKind.Space { text: " ", collapsible: true }, space_props, sp_sid, space_font_id, sp_w, ascent, descent, lh, link_href, span_chrome, pad_t, pad_b)

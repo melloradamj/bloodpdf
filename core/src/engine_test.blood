@@ -2262,3 +2262,87 @@ test "a long table streams under a body with a background color and fills each p
     assert n == pages
     assert missing.is_empty()
 }
+
+// Where the text `(marker) Tj` is drawn in an uncompressed PDF (its first occurrence): the
+// last `Tm` before it plus the `Td` moves after that (the PDF writer positions text with these).
+priv fn engine_test_text_xy(pdf: [u8], marker: str) -> Option<(f64, f64)> {
+    let target = "($marker) Tj"
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let ls: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= pdf.len() {
+        if i == pdf.len() || pdf[i] == '\n' {
+            let line = std.text.from_utf8_lossy(pdf[ls..i])
+            if line == target {
+                let found: (f64, f64) = (x, y)
+                return .Some(found)
+            }
+            let parts = line.split(" ")
+            if line == "BT" {
+                x = 0.0
+                y = 0.0
+            } else if line.ends_with(" Tm") && parts.len() == 7u64 {
+                x = try { std.num.parse_f64(parts[4])? } catch { std.Malformed { .. } => 0.0 }
+                y = try { std.num.parse_f64(parts[5])? } catch { std.Malformed { .. } => 0.0 }
+            } else if line.ends_with(" Td") && parts.len() == 3u64 {
+                x = x + try { std.num.parse_f64(parts[0])? } catch { std.Malformed { .. } => 0.0 }
+                y = y + try { std.num.parse_f64(parts[1])? } catch { std.Malformed { .. } => 0.0 }
+            }
+            ls = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn engine_test_body_table_tail(n_rows: u64, css: str, tail: str) -> str {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<!DOCTYPE html><html><head><style>")
+    sb.push_str(css)
+    sb.push_str("</style></head><body><p>LEADP</p><table><thead><tr><th>HEAD</th><th>V</th></tr></thead><tbody>")
+    for i in 1..(n_rows + 1u64) {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("X</td><td>V</td></tr>")
+    }
+    sb.push_str("</tbody><tfoot><tr><td>FOOTMARK</td><td>F</td></tr></tfoot></table>")
+    sb.push_str(tail)
+    sb.push_str("</body></html>")
+    sb.into_str_lossy()
+}
+
+test "a streamed table and the content after it sit where the whole-document path puts them" {
+    // The streamed rows are laid out in the table's own coordinates and were placed at the
+    // body's margin edge: the body's padding (and border-box sizing), a centered or narrow
+    // body, and the table's own margins moved the header but not the rows. The content after
+    // the table was laid out page-wide at the margin edge too. 127 rows render whole, 300 stream.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let css_list = [
+        "body{padding:20px}",
+        "body{max-width:300px;margin:0 auto;padding:10px 25px;box-sizing:border-box}",
+        "body{width:300px;padding:0 30px}",
+        "table{width:auto;margin:10px 40px}",
+        "table{width:60%;margin:0 auto}",
+    ]
+    let tail = "<p style=\"text-align:right\">TAILP</p>"
+    for css in css_list {
+        let whole = render_html_to_pdf(engine_test_body_table_tail(127u64, css, tail), opts)
+        let html = engine_test_body_table_tail(300u64, css, tail)
+        let streamed = render_html_to_pdf(html, opts)
+        let (_, _, did_stream) = engine_test_stream_whole(html, 65536u64)
+        assert did_stream
+        for m in ["HEAD", "R1X", "R2X", "LEADP", "TAILP"] {
+            let a = engine_test_text_xy(whole.pdf_bytes.view_of(), m)
+            let b = engine_test_text_xy(streamed.pdf_bytes.view_of(), m)
+            assert a is .Some(_)
+            assert b is .Some(_)
+            if a is .Some(pa) {
+                if b is .Some(pb) {
+                    assert std.f64.abs(pa.0 - pb.0) < 0.01
+                }
+            }
+        }
+    }
+}

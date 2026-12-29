@@ -13673,6 +13673,11 @@ pub fn lazy_table_row_count(lazy: LazyTableContext, sec_idx: u64) -> u64 {
     }
 }
 
+// The x the section's rows are laid out at, in the table's own coordinates.
+pub fn lazy_table_row_x(lazy: LazyTableContext, sec_idx: u64) -> f64 {
+    if sec_idx < lazy.sections.len() { lazy.sections[sec_idx].row_x } else { 0.0 }
+}
+
 pub fn lazy_table_tbody_bg(lazy: LazyTableContext, sec_idx: u64) -> Color {
     if sec_idx < lazy.sections.len() {
         lazy.sections[sec_idx].tbody_bg

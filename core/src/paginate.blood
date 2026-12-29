@@ -7677,6 +7677,14 @@ pub struct StreamingPaginatorSession {
     priv footers: Vec<LayoutBox>
     priv bottom_captions: Vec<LayoutBox>
     priv table_x_offset: f64
+    // The streamed rows (and footers laid out at the end of the file) are laid out in the table's
+    // own coordinates; the table and its other parts were moved to the table's place in the body
+    // (body padding and border, table margins, centering): this is that move.
+    priv row_dx: f64
+    // The body's content box (x relative to root_x, width): content after the table is laid out
+    // and placed in it.
+    priv body_cx: f64
+    priv body_cw: f64
     priv spacing_v: f64
     priv thead_h: f64
     priv tfoot_h: f64
@@ -7778,7 +7786,8 @@ pub fn StreamingPaginatorSession.begin(
     }
     let root_can_collapse_top = root_e.padding.top == 0.0 && root_e.border.top == 0.0
     record_box_own_metadata(mut p, root_box, 0u32, p.page_origin_y() + root_mt)
-    let prev_end_y = box_content_rect(root_box, p.edge_pool, p.extras.view_of()).y
+    let root_content = box_content_rect(root_box, p.edge_pool, p.extras.view_of())
+    let prev_end_y = root_content.y
     let top_children = std.mem.take(mut root_box.children)
     let child_count = top_children.len()
     let keep_cap = p.page_content_h() * 0.45
@@ -7841,6 +7850,7 @@ pub fn StreamingPaginatorSession.begin(
     let footers: Vec<LayoutBox> = []
     let bottom_captions: Vec<LayoutBox> = []
     let sec_idx: u64 = 0u64
+    let sec_x = 0.0
     let found_sec = false
     for ch in move tchildren {
         if ch.kind == BoxKind.TableHeaderGroup {
@@ -7849,6 +7859,7 @@ pub fn StreamingPaginatorSession.begin(
             footers.push(move ch)
         } else if ch.kind == BoxKind.TableBodyGroup && ch.flags == BOX_FLAG_LAZY_TABLE {
             sec_idx = ch.run_start.to_u64()
+            sec_x = ch.rect.x
             found_sec = true
         } else if ch.kind != BoxKind.TableBodyGroup && ch.kind != BoxKind.TableRow {
             if p.style_pool.styles[ch.style_id.to_u64()].caption_side == CaptionSide.Bottom
@@ -7863,6 +7874,7 @@ pub fn StreamingPaginatorSession.begin(
     if !found_sec {
         return .None
     }
+    let row_dx = if p.lazy_ctx is .Some(lazy) { sec_x - lazy_table_row_x(lazy, sec_idx) } else { 0.0 }
 
     let top_cap_h = 0.0
     for ci in 0..top_captions.len() {
@@ -7923,6 +7935,9 @@ pub fn StreamingPaginatorSession.begin(
         footers: move footers
         bottom_captions: move bottom_captions
         table_x_offset: root_x
+        row_dx
+        body_cx: root_content.x
+        body_cw: root_content.w
         spacing_v
         thead_h
         tfoot_h
@@ -8057,7 +8072,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
             )
 
             let page_idx = sess.p.cur_page
-            let dx = sess.p.page_origin_x() + sess.table_x_offset
+            let dx = sess.p.page_origin_x() + sess.table_x_offset + sess.row_dx
             let target_y = sess.p.page_origin_y() + sess.p.cursor_y
             let dy = target_y - row.rect.y
             let plain_leaf_row = row.extra_id == BOX_EXTRA_NONE && row.run_len == 0u16
@@ -8233,7 +8248,7 @@ pub fn StreamingPaginatorSession.layout_eof_tail(
             sess.sec_idx,
             tbody_id,
             min_node_id,
-            content_w,
+            if sess.body_cw > 0.0 { sess.body_cw } else { content_w },
             content_h,
             mut sess.p.style_pool,
             mut sess.p.edge_pool,
@@ -8267,6 +8282,9 @@ pub fn StreamingPaginatorSession.close_table_and_body(
     mut images: Vec<DecodedImage>,
 ) -> () {
     for ef in move extra_footers {
+        if sess.row_dx != 0.0 {
+            shift_box_tree_pools(mut ef, sess.row_dx, 0.0, mut sess.p.run_pool, mut sess.p.extras)
+        }
         sess.tfoot_h = sess.tfoot_h + ef.rect.h
         sess.footers.push(move ef)
     }
@@ -8301,7 +8319,7 @@ pub fn StreamingPaginatorSession.close_table_and_body(
         }
         sess.p.apply_flow_gap(gap, tb.rect.h, m.top)
         prev_mb = m.bottom
-        sess.p.place_box(move tb, sess.root_x, sess.fixed_boxes.view_of(), fonts, images.view_of())
+        sess.p.place_box(move tb, sess.root_x + sess.body_cx, sess.fixed_boxes.view_of(), fonts, images.view_of())
         flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), fonts, images.view_of(), sess.p.cur_page.to_u64())
     }
 

@@ -2780,6 +2780,26 @@ test "layout inline table grid and flex sit on their first baseline" {
     assert lt_approx(lt_run_with(lo, "blkA").y, lt_run_with(lo, "blkR2").y, 0.5)
 }
 
+test "layout shrink-to-fit width of a table counts every cell of a row" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <div id="f" style="float:left"><div id="t" style="display:table;border-spacing:5pt"><div id="c1" style="display:table-cell">Left words</div><div id="c2" style="display:table-cell">Right words</div></div></div>
+    <div style="clear:both"><div style="display:table"><div id="ref" style="display:table-cell">One</div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let c1 = lt_must_id(lo, "c1")
+    let c2 = lt_must_id(lo, "c2")
+    let t = lt_must_id(lo, "t")
+    let f = lt_must_id(lo, "f")
+    // Neither cell wraps: each is one line high, like a one-word cell.
+    let ref_h = lt_must_id(lo, "ref").rect.h
+    assert lt_approx(c1.rect.h, ref_h, 0.5)
+    assert lt_approx(c2.rect.h, ref_h, 0.5)
+    assert lt_approx(t.rect.w, c1.rect.w + c2.rect.w + 15.0, 1.0)
+    assert lt_approx(f.rect.w, t.rect.w, 1.0)
+}
+
 test "layout before and after of table grid and flex containers are drawn once" {
     let html = """
     <html><head><style>body{margin:0;counter-reset:n}
@@ -2832,4 +2852,20 @@ test "layout before and after of table grid and flex containers are drawn once" 
     assert !lt_has_text(lo, "Num3")
     // attr() reads the element the pseudo-element belongs to.
     assert lt_has_text(lo, "FromAttr")
+}
+
+test "layout inline grid and column flex shrink to their content" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <p>a <span id="g" style="display:inline-grid;grid-template-columns:30pt 30pt;column-gap:4pt"><span>x</span><span>y</span><span>z</span></span> b</p>
+    <p>a <span id="h" style="display:inline-grid;grid-template-columns:auto auto;column-gap:6pt"><span>wide item</span><span>qz</span></span> b</p>
+    <p>a <span id="f" style="display:inline-flex;flex-direction:column"><span>top</span><span>bottomword</span></span> b</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "g").rect.w, 64.0, 0.5)
+    let wide = lt_run_with(lo, "wide item")
+    let qz = lt_run_with(lo, "qz")
+    assert lt_approx(lt_must_id(lo, "h").rect.w, wide.width + 6.0 + qz.width, 1.0)
+    assert lt_approx(lt_must_id(lo, "f").rect.w, lt_run_with(lo, "bottomword").width, 1.0)
 }

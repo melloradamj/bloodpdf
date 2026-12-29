@@ -1431,6 +1431,70 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
     PseudoIntrinsic { iw: IntrinsicWidths { min_w: 0.0, max_w: 0.0 }, lead_ws: false, trail_ws: false }
 }
 
+// Content widths of a grid container's columns (see measure_node_intrinsic), or none when
+// the grid uses something this does not model (auto-fill / auto-fit repeats, column flow,
+// explicitly placed or spanning items).
+priv fn grid_intrinsic_widths(
+    state: LayoutState,
+    fonts: FontRegistry,
+    node_id: u32,
+    s: ComputedStyle,
+    depth: u32,
+) -> Option<IntrinsicWidths> {
+    let tracks = s.grid_template_columns.view_of()
+    let n = tracks.len()
+    if n == 0u64 || s.grid_auto_flow != GridAutoFlow.Row || !s.grid_template_areas.is_empty() {
+        return .None
+    }
+    for ti in 0..n {
+        if tracks[ti].repeat_auto_fill || tracks[ti].repeat_auto_fit {
+            return .None
+        }
+    }
+    let col_min: Vec<f64> = Vec.filled(n, 0.0)
+    let col_max: Vec<f64> = Vec.filled(n, 0.0)
+    let k: u64 = 0
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        let cn = state.dom.nodes[cid.to_u64()]
+        if cn.kind == NodeKind.Element && !is_skipped_tag(state.dom.node_tag(cid)) {
+            let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+            if cs.display != Display.None && cs.position != Position.Absolute && cs.position != Position.Fixed {
+                if cs.grid_column != GridPlacement.auto() || cs.grid_row != GridPlacement.auto() || !cs.grid_area.is_empty() {
+                    return .None
+                }
+                let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
+                let c = k % n
+                col_min[c] = std.f64.max(col_min[c], iw.min_w)
+                col_max[c] = std.f64.max(col_max[c], iw.max_w)
+                k = k + 1u64
+            }
+        } else if cn.kind == NodeKind.Text && !is_ascii_whitespace_only(state.dom.node_text(cid)) {
+            return .None
+        }
+        cid = state.dom.next_sibling(cid)
+    }
+    let sum_min = 0.0
+    let sum_max = 0.0
+    for ti in 0..n {
+        let t = tracks[ti]
+        let (mn, mx) = match t.kind {
+            TrackSizeKind.Pt => (t.value, t.value)
+            TrackSizeKind.MinMax => {
+                let lo = if t.min_is_pct { 0.0 } else { t.min_pt }
+                // A fixed maximum is where the column grows to under a max-content width.
+                let hi = if t.max_is_fr || t.max_is_pct { col_max[ti] } else { t.max_val }
+                (std.f64.max(lo, col_min[ti]), std.f64.max(lo, hi))
+            }
+            _ => (col_min[ti], col_max[ti])
+        }
+        sum_min = sum_min + mn
+        sum_max = sum_max + mx
+    }
+    let gaps = s.column_gap * (n - 1u64).to_f64()
+    .Some(IntrinsicWidths { min_w: sum_min + gaps, max_w: sum_max + gaps })
+}
+
 priv fn measure_node_intrinsic(
     state: LayoutState,
     fonts: FontRegistry,
@@ -1545,6 +1609,62 @@ priv fn measure_node_intrinsic(
             min_w: min_inner + h_chrome + h_margin
             max_w: sum_max + gaps + h_chrome + h_margin
         }
+    }
+
+    // Flex column: the items are blockified and stacked, so the widest one counts (measured
+    // as inline content they would add up along one line).
+    if s.display == Display.Flex || s.display == Display.InlineFlex {
+        let col_min = 0.0
+        let col_max = 0.0
+        let cid = state.dom.first_child(node_id)
+        while cid != DOM_NONE {
+            let cn = state.dom.nodes[cid.to_u64()]
+            if cn.kind == NodeKind.Element || (cn.kind == NodeKind.Text && !is_ascii_whitespace_only(state.dom.node_text(cid))) {
+                let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
+                col_min = std.f64.max(col_min, iw.min_w)
+                col_max = std.f64.max(col_max, iw.max_w)
+            }
+            cid = state.dom.next_sibling(cid)
+        }
+        return IntrinsicWidths {
+            min_w: col_min + h_chrome + h_margin
+            max_w: col_max + h_chrome + h_margin
+        }
+    }
+
+    // Grid with explicit columns and auto-placed items: the columns sit side by side. Item k
+    // goes to column k mod n (row-major auto placement); a fixed column is its size, any
+    // other one as wide as its widest item, plus the column gaps.
+    if (s.display == Display.Grid || s.display == Display.InlineGrid) && !s.grid_template_columns.is_empty() {
+        if grid_intrinsic_widths(state, fonts, node_id, s, depth) is .Some(gw) {
+            return IntrinsicWidths {
+                min_w: gw.min_w + h_chrome + h_margin
+                max_w: gw.max_w + h_chrome + h_margin
+            }
+        }
+    }
+
+    // Table row: its cells sit side by side, so their widths add up, with the horizontal
+    // border-spacing (inherited from the table) around each cell (CSS 2.1 §17.6.1).
+    if s.display == Display.TableRow {
+        let sum_min = 0.0
+        let sum_max = 0.0
+        let count: u64 = 0
+        let cid = state.dom.first_child(node_id)
+        while cid != DOM_NONE {
+            if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+                let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
+                let cst = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+                if cst.display != Display.None && cst.position != Position.Absolute && cst.position != Position.Fixed {
+                    sum_min = sum_min + iw.min_w
+                    sum_max = sum_max + iw.max_w
+                    count = count + 1u64
+                }
+            }
+            cid = state.dom.next_sibling(cid)
+        }
+        let sp = if s.border_collapse == BorderCollapse.Collapse || count == 0u64 { 0.0 } else { s.border_spacing_h * (count + 1u64).to_f64() }
+        return IntrinsicWidths { min_w: sum_min + sp, max_w: sum_max + sp }
     }
 
     // General container: group consecutive inline children and max over block children

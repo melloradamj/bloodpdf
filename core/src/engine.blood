@@ -74,6 +74,8 @@ priv fn parse_and_resolve_sheets(
         let _ = vp_ord
         sheet = merge_stylesheets(vp_sheets)
     }
+    options.viewport_dependent = sheets_depend_on_viewport_size(dom.styles.view_of(), options.extra_css)
+        || dom_inline_styles_depend_on_viewport_size(dom)
     dom.styles = []
     options.extra_css = ""
     for face in mut sheet.font_faces {
@@ -144,6 +146,26 @@ priv fn sheets_depend_on_viewport(styles: [str], extra_css: str) -> bool {
         }
     }
     css_text_depends_on_viewport(extra_css)
+}
+
+priv fn sheets_depend_on_viewport_size(styles: [str], extra_css: str) -> bool {
+    for i in 0..styles.len() {
+        if css_text_depends_on_viewport_size(styles[i]) {
+            return true
+        }
+    }
+    css_text_depends_on_viewport_size(extra_css)
+}
+
+// Does a style attribute parsed so far use viewport units?
+priv fn dom_inline_styles_depend_on_viewport_size(dom: DomTree) -> bool {
+    for i in 0..dom.attrs.len() {
+        let nid = dom.attrs[i].name_id.to_u64()
+        if nid < dom.tag_pool.len() && dom.tag_pool[nid] == "style" && css_text_depends_on_viewport_size(dom.attr_value(i)) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn register_doc_fonts(
@@ -759,6 +781,9 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     sess.stream_loaded_rows(mut fonts, mut r.images)
                 }
                 sess.close_table_and_body(move extra_footers, move trailing_body, mut fonts, mut r.images)
+                for w in move sess.take_warnings() {
+                    r.warnings.push(move w)
+                }
                 r.sess = .Some(move sess)
             }
         }

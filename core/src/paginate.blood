@@ -396,21 +396,23 @@ pub fn resolve_page_content_area(
     is_blank: bool,
 ) -> (f64, f64) {
     let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank)
-    let w_lu = blink_layout_unit_pt(raw.width)
-    let h_lu = blink_layout_unit_pt(raw.height)
-    let ml_lu = blink_layout_unit_trunc_pt(raw.margin_left)
-    let mr_lu = blink_layout_unit_trunc_pt(raw.margin_right)
-    let mt_lu = blink_layout_unit_trunc_pt(raw.margin_top)
-    let mb_lu = blink_layout_unit_trunc_pt(raw.margin_bottom)
-    let bw_h = page_bdr_w(raw.border_left) + page_bdr_w(raw.border_right)
-    let bw_v = page_bdr_w(raw.border_top) + page_bdr_w(raw.border_bottom)
     // A shrunk document (content_scale < 1) is laid out on a page box zoomed
     // by 1/content_scale (Blink PageContainerLayoutAlgorithm: page style with
-    // zoom = PaginationScaleFactor), whose page area is then Ceil()'d as
-    // usual; the page draws it scaled down by content_scale.
+    // zoom = PaginationScaleFactor). The zoom applies to the computed page size
+    // and margins before they become LayoutUnits, and the page area is then
+    // Ceil()'d as usual: at 1.5x, A4 with 28pt margins is 1080px wide (not
+    // ceil(720.016 * 1.5) = 1081). The page draws it scaled down by content_scale.
     let zoom = 1.0 / page_content_scale(options)
-    let cw = std.f64.max(36.0, blink_ceil_px_pt((w_lu - ml_lu - mr_lu - bw_h) * zoom))
-    let ch = std.f64.max(36.0, blink_ceil_px_pt((h_lu - mt_lu - mb_lu - bw_v) * zoom))
+    let w_lu = blink_layout_unit_pt(raw.width * zoom)
+    let h_lu = blink_layout_unit_pt(raw.height * zoom)
+    let ml_lu = blink_layout_unit_trunc_pt(raw.margin_left * zoom)
+    let mr_lu = blink_layout_unit_trunc_pt(raw.margin_right * zoom)
+    let mt_lu = blink_layout_unit_trunc_pt(raw.margin_top * zoom)
+    let mb_lu = blink_layout_unit_trunc_pt(raw.margin_bottom * zoom)
+    let bw_h = (page_bdr_w(raw.border_left) + page_bdr_w(raw.border_right)) * zoom
+    let bw_v = (page_bdr_w(raw.border_top) + page_bdr_w(raw.border_bottom)) * zoom
+    let cw = std.f64.max(36.0, blink_ceil_px_pt(w_lu - ml_lu - mr_lu - bw_h))
+    let ch = std.f64.max(36.0, blink_ceil_px_pt(h_lu - mt_lu - mb_lu - bw_v))
     (cw, ch)
 }
 
@@ -665,7 +667,10 @@ priv fn end_page_content_scale(mut cmds: Vec<DrawCommand>, scale: f64) -> () {
 // and content past the bottom flows on to the next page, so neither side culls here.
 priv fn page_content_clip(pb: PageBuilder) -> Rect {
     let far: f64 = 1.0e9
-    Rect { x: pb.content_x, y: pb.content_y, w: far, h: far }
+    // A shrunk page shows the document only up to its (wider) page area's right edge: content
+    // wider than the largest shrink is cut there, and Skia drops the glyphs past it.
+    let w = if pb.scale < 1.0 { pb.content_w } else { far }
+    Rect { x: pb.content_x, y: pb.content_y, w, h: far }
 }
 
 // position: fixed boxes are laid out in page-box coordinates (they may sit in the margins), so
@@ -8282,10 +8287,26 @@ pub fn StreamingPaginatorSession.layout_eof_tail(
             mut fonts,
         )
         sess.p.lazy_ctx = .Some(move lazy)
+        // The page was shrunk (or not) from the document before the rows streamed: content after
+        // the table wider than that page area would have made Chrome shrink it (more).
+        let tail_wide = for tb in res.1.view_of() {
+            let (_, _, x1, _) = box_scrollable_overflow(tb, sess.p.style_pool, sess.p.run_pool, 0u32)
+            if sess.root_x + sess.body_cx + x1 > content_w + 0.75 { break true }
+        } else {
+            false
+        }
+        if tail_wide {
+            sess.p.warnings.push("content wider than page: content after a long table passes the page edge (Chrome would shrink the page)")
+        }
         res
     } else {
         ([], [], [])
     }
+}
+
+// Warnings of the streamed pages (taken once the table is closed).
+pub fn StreamingPaginatorSession.take_warnings(mut sess: StreamingPaginatorSession) -> Vec<str> {
+    std.mem.take(mut sess.p.warnings)
 }
 
 // Keep the end-of-file tail (extra <tfoot> rows and the <body> content after the

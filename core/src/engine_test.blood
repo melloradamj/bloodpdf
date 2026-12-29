@@ -1175,7 +1175,7 @@ test "engine shrinks a document wider than the page to fit, like Chrome printing
     let res = render_html_to_pdf(html, opts)
     assert res.page_count == 1u32
     assert res.warnings.len() == 1u64
-    assert res.warnings[0] == "content wider than page: shrunk to 68%"
+    assert res.warnings[0] == "info: content wider than page: shrunk to 68% like Chrome"
     // The page content is drawn scaled (0.676587 = 511.5 / 756) and clipped to the page area.
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "q\n0.676587 0 0 0.676587 ")
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " re\nW n\n")
@@ -1193,7 +1193,57 @@ test "engine shrinks at most to two thirds and cuts content still wider" {
     opts.compress = false
     let res = render_html_to_pdf("<html><body><p style=\"white-space:nowrap\">wide</p><div style=\"width:3000px;height:20px\"></div></body></html>", opts)
     assert res.warnings.len() == 1u64
-    assert res.warnings[0] == "content wider than page: shrunk to 67%, cut at the right edge"
+    assert res.warnings[0] == "info: content wider than page: shrunk to 67% and cut at the right edge like Chrome"
+}
+
+// Chrome's print options for A4 with 10 mm margins: the paper in whole points (596 x 842) and
+// the margins in whole points (28pt): a page area of 721 x 1049 CSS px.
+priv fn engine_test_chrome_a4_10mm() -> RenderOptions {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.margin_top = 28.0
+    opts.margin_right = 28.0
+    opts.margin_bottom = 28.0
+    opts.margin_left = 28.0
+    opts
+}
+
+test "engine cuts text past the right edge of a page shrunk at most, like Chrome" {
+    // A document wider than 1.5 page areas is laid out 1080px wide (A4, 28pt margins) and cut
+    // there: Chrome clips the page there and its PDF backend drops the glyphs past it, so a word
+    // at 2000px is not in the PDF; a word at 900px is.
+    let opts = engine_test_chrome_a4_10mm()
+    let html = "<html><body style=\"margin:0\"><div style=\"width:3000px;white-space:nowrap\"><span style=\"display:inline-block;width:900px\"></span>KEPTWORD<span style=\"display:inline-block;width:1100px\"></span>CUTWORD</div></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0] == "info: content wider than page: shrunk to 67% and cut at the right edge like Chrome"
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(KEPTWORD) Tj")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "CUTWORD")
+}
+
+test "engine says a shrunk page may differ from Chrome when its CSS depends on the viewport size" {
+    // Chrome lays the shrunk document out on a wider viewport, so viewport units and width media
+    // queries change there; bloodpdf keeps their first values: the warning says it may differ.
+    let opts = engine_test_chrome_a4_10mm()
+    let vw = render_html_to_pdf("<html><body><div style=\"width:120vw;height:10px\"></div></body></html>", opts)
+    assert vw.warnings.len() == 1u64
+    assert vw.warnings[0].starts_with("content wider than page: shrunk to ")
+    assert vw.warnings[0].ends_with("(may differ from Chrome: viewport units or size media queries)")
+    let mq = render_html_to_pdf("<html><head><style>@media (max-width: 900px) { p { color: red } }</style></head><body><div style=\"width:900px;height:10px\"></div><p>x</p></body></html>", opts)
+    assert mq.warnings.len() == 1u64
+    assert mq.warnings[0].ends_with("(may differ from Chrome: viewport units or size media queries)")
+    // @media print and plain lengths do not depend on the viewport size
+    let print = render_html_to_pdf("<html><head><style>@media print { p { color: red } }</style></head><body><div style=\"width:900px;height:10px\"></div><p>x</p></body></html>", opts)
+    assert print.warnings.len() == 1u64
+    assert print.warnings[0] == "info: content wider than page: shrunk to 79% like Chrome"
+    // A right-to-left root pushed past the right edge: Chrome prints the left part of the
+    // wider layout. A right-to-left body under a left-to-right root prints like any page.
+    let rtl = render_html_to_pdf("<html style=\"direction:rtl\"><body><div style=\"position:relative;left:300px\">x</div></body></html>", opts)
+    assert rtl.warnings.len() == 1u64
+    assert rtl.warnings[0].ends_with("(may differ from Chrome: right-to-left page)")
+    let body_rtl = render_html_to_pdf("<html><body style=\"direction:rtl\"><div style=\"position:relative;left:300px\">x</div></body></html>", opts)
+    assert body_rtl.warnings.len() == 1u64
+    assert body_rtl.warnings[0].starts_with("info: content wider than page: shrunk to ")
 }
 
 test "engine shrinks a page whose full-width table is wider than the page at min-content" {
@@ -1207,7 +1257,7 @@ test "engine shrinks a page whose full-width table is wider than the page at min
     let res = render_html_to_pdf(html, opts)
     assert res.warnings.len() == 1u64
     // Squeezed columns overlapped the word and the amounts, and only that overlap was shrunk (98%).
-    assert res.warnings[0] == "content wider than page: shrunk to 82%"
+    assert res.warnings[0] == "info: content wider than page: shrunk to 82% like Chrome"
 }
 
 test "engine shrink to fit makes pages taller in layout units, so fewer pages" {
@@ -1244,7 +1294,7 @@ test "engine shrinks a wide document on the streaming table path too" {
     opts.compress = false
     let res = render_html_to_pdf(std.bytes.to_str(raw.view_of())?, opts)
     assert res.warnings.len() == 1u64
-    assert res.warnings[0] == "content wider than page: shrunk to 75%"
+    assert res.warnings[0] == "info: content wider than page: shrunk to 75% like Chrome"
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "Row 300")
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " re\nW n\n")
 }
@@ -1499,7 +1549,7 @@ test "a streamed table wider than the page is shrunk to fit like the whole-docum
     let opts = RenderOptions.default()
     let whole = render_html_to_pdf(engine_test_wide_long_table(false, true, 3u64), opts)
     let streamed = render_html_to_pdf(engine_test_wide_long_table(true, true, 3u64), opts)
-    assert whole.warnings.len() == 1u64 && whole.warnings[0].starts_with("content wider than page: shrunk to")
+    assert whole.warnings.len() == 1u64 && whole.warnings[0].starts_with("info: content wider than page: shrunk to")
     assert streamed.warnings.len() == 1u64
     assert streamed.warnings[0] == whole.warnings[0]
     assert streamed.page_count == whole.page_count
@@ -1607,7 +1657,7 @@ test "engine does not warn about a grid that overflows its container but not the
     // A grid that passes the page edge gives the page-level warning only.
     let wide = render_html_to_pdf("<!DOCTYPE html><body><div style=\"display:grid;grid-template-columns:400px 400px\"><div>a</div><div>b</div></div></body>", opts)
     assert wide.warnings.len() == 1u64
-    assert wide.warnings[0].starts_with("content wider than page: shrunk to ")
+    assert wide.warnings[0].starts_with("info: content wider than page: shrunk to ")
 }
 
 priv fn engine_test_streamed_tfoot_table(n_rows: u64, css: str, foot: str) -> str {
@@ -2345,6 +2395,15 @@ test "a streamed table and the content after it sit where the whole-document pat
             }
         }
     }
+}
+
+test "content after a streamed table wider than the page area gives a warning" {
+    // The page is shrunk (or not) before the rows stream, from the document parsed so far;
+    // content after the table that passes the page edge would have made Chrome shrink the page.
+    let opts = RenderOptions.default()
+    let res = render_html_to_pdf(engine_test_body_table_tail(300u64, "", "<div style=\"width:1200px\">WIDETAIL</div>"), opts)
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0] == "content wider than page: content after a long table passes the page edge (Chrome would shrink the page)"
 }
 
 test "inline content after a streamed table is drawn in an anonymous block" {

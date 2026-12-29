@@ -16025,9 +16025,12 @@ priv fn layout_state_restart(
 pub const PRINT_MAX_SHRINK_FACTOR: f64 = 1.5
 
 // How far (in pt) the document may pass the page area before it is shrunk:
-// one CSS px. Chrome compares exactly (in 1/64 px units), but its page area
-// is wider than ours by 1 to 2 px (it rounds the paper size and margins up
-// first), so content passing ours by under a pixel fits on Chrome's page.
+// one CSS px. Chrome compares the two exactly (in LayoutUnits: a document
+// 721.5px wide on its 721px page area is drawn at 99.93%), but shrinking for
+// less than a pixel moves nothing by more than a pixel, and bloodpdf's text
+// runs can pass the edge by under a pixel where Chrome's line boxes do not
+// (the trailing space of a wrapped right-to-left line), which would shrink
+// pages that Chrome prints unshrunk.
 priv const PRINT_SHRINK_TOLERANCE_PT: f64 = 0.75
 
 // Lays the document out like layout_document_impl and, if it is wider than
@@ -16067,11 +16070,33 @@ priv fn layout_document_fit_impl(
     let root2 = layout_state_root(mut state2, mut fonts, wide_w, wide_h)
     let doc_w2 = document_overflow_right(root2, state2.styled.pool, state2.edges, state2.runs)
     let pct = std.f64.round(100.0 / factor).to_i64()
-    // The wider page area is Ceil()'d from the page box zoomed by the factor,
-    // so content may pass it by under a pixel; anything more is cut off.
-    let cut = if doc_w2 > wide_w + PRINT_SHRINK_TOLERANCE_PT { ", cut at the right edge" } else { "" }
-    state2.warnings.push("content wider than page: shrunk to $pct%$cut")
+    // The wider page area is Ceil()'d from the page box zoomed by the factor (both engines),
+    // so a document passing it by under a pixel loses nothing visible; more is cut off at the
+    // page edge, as Chrome does (the paginator clips there and drops the glyphs past it).
+    let cut = if doc_w2 > wide_w + PRINT_SHRINK_TOLERANCE_PT { " and cut at the right edge" } else { "" }
+    if options.viewport_dependent {
+        // Chrome evaluates viewport units and width media queries again on the wider viewport.
+        state2.warnings.push("content wider than page: shrunk to $pct%$cut (may differ from Chrome: viewport units or size media queries)")
+    } else if root_is_rtl(state2) {
+        // A right-to-left root shrunk by content passing the right edge: Chrome keeps the
+        // content at the right of the wider layout and prints its left part (measured: lines
+        // cut at the left page edge), which bloodpdf does not reproduce.
+        state2.warnings.push("content wider than page: shrunk to $pct%$cut (may differ from Chrome: right-to-left page)")
+    } else {
+        state2.warnings.push("info: content wider than page: shrunk to $pct%$cut like Chrome")
+    }
     layout_state_finish(move state2, move root2, mut ext_images, move anon_undo)
+}
+
+// Is the root element (<html>, the parent of <body>) right-to-left? (Not just the body.)
+priv fn root_is_rtl(state: LayoutState) -> bool {
+    let body_id = dom_find_body(state.dom)
+    if body_id == DOM_NONE || body_id.to_u64() >= state.dom.nodes.len() {
+        return false
+    }
+    let .Some(hid) = state.dom.node_parent(body_id) else { return false }
+    let sid = state.styled.node_style_id(hid).to_u64()
+    sid < state.styled.pool.styles.len() && state.styled.pool.styles[sid].direction == Direction.Rtl
 }
 
 pub fn layout_document(

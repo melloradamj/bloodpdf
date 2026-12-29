@@ -1455,6 +1455,20 @@ priv fn measure_text_with_fallback(
     total
 }
 
+// A line may break after the "-" at byte `i` of `text` (a word that starts at byte `start`):
+// not word-initially, and not before a space, another "-" or U+2060 WORD JOINER. As Chrome,
+// "TEA-EG-250" may break after either hyphen, before a digit too.
+priv fn layout_hyphen_breaks_after(text: str, start: u64, i: u64) -> bool {
+    if i <= start || i + 1u64 >= text.len() || text.byte(i) != 45u8 {
+        return false
+    }
+    let nxt = text.byte(i + 1u64)
+    if nxt == 32u8 || nxt == 9u8 || nxt == 10u8 || nxt == 45u8 {
+        return false
+    }
+    !(nxt >= 0x80u8 && layout_utf8_next(text, i + 1u64).0 == 0x2060u32)
+}
+
 priv fn measure_text_intrinsic(
     fonts: FontRegistry,
     text_raw: str,
@@ -1494,14 +1508,25 @@ priv fn measure_text_intrinsic(
             let word = words[wi]
             let wn = word.len()
             if wn == 0u64 { continue }
+            // Segments end at a soft hyphen (drawn as "-" when the line breaks there) or just
+            // after a hyphen the line breaker may break after (see layout_hyphen_breaks_after).
             let seg_s: u64 = 0
             while seg_s < wn {
                 let seg_e = seg_s
-                while seg_e < wn && !(!s.hyphens_none && seg_e + 1u64 < wn && word.byte(seg_e) == 0xC2u8 && word.byte(seg_e + 1u64) == 0xADu8) {
+                let at_shy = false
+                while seg_e < wn {
+                    if !s.hyphens_none && seg_e + 1u64 < wn && word.byte(seg_e) == 0xC2u8 && word.byte(seg_e + 1u64) == 0xADu8 {
+                        at_shy = true
+                        break
+                    }
+                    if layout_hyphen_breaks_after(word, seg_s, seg_e) {
+                        seg_e = seg_e + 1u64
+                        break
+                    }
                     seg_e = seg_e + 1u64
                 }
                 if seg_e > seg_s {
-                    let add_h = if seg_e < wn {
+                    let add_h = if at_shy {
                         if hyph_w < 0.0 {
                             hyph_w = fonts.measure_text(font_id, "-", s.font_size, s.letter_spacing)
                         }
@@ -1509,7 +1534,7 @@ priv fn measure_text_intrinsic(
                     } else { 0.0 }
                     max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, word[seg_s..seg_e]) + add_h)
                 }
-                seg_s = seg_e + 2u64
+                seg_s = if at_shy { seg_e + 2u64 } else { seg_e }
             }
         }
     }
@@ -3029,15 +3054,9 @@ priv fn push_text_atoms_impl(
             if cb == 32u8 || cb == 9u8 || (cb == 10u8 && preserve_nl) {
                 break
             }
-            if cb == 45u8 && i > start && i + 1u64 < n {
-                let nxt = text.byte(i + 1u64)
-                if nxt != 32u8 && nxt != 9u8 && nxt != 10u8 && nxt != 45u8 {
-                    let next_is_wj = nxt >= 0x80u8 && layout_utf8_next(text, i + 1u64).0 == 0x2060u32
-                    if !next_is_wj {
-                        i = i + 1u64
-                        break
-                    }
-                }
+            if layout_hyphen_breaks_after(text, start, i) {
+                i = i + 1u64
+                break
             }
             if cb >= 0x80u8 {
                 let (cp, step) = layout_utf8_next(text, i)
@@ -11444,13 +11463,11 @@ priv fn layout_table_box_impl(
         }
 
         if target_w <= guess_min + 0.001 {
-            let scale = if guess_min > avail_cols_w + 0.5 && table_has_explicit_w {
-                avail_cols_w / std.f64.max(0.001, guess_min)
-            } else {
-                1.0
-            }
+            // An auto-layout table is never narrower than its columns' min-content widths, even
+            // with a smaller specified width (CSS Tables 3 §3.9.1, as Chrome): it overflows its
+            // container, and a document wider than the page is shrunk to fit when printed.
             for c in 0..num_cols {
-                col_w[c] = if scale < 1.0 { std.f64.max(4.0, col_min[c] * scale) } else { col_min[c] }
+                col_w[c] = col_min[c]
             }
         } else {
             // stage: 0=pct grow, 1=fixed grow, 2=auto grow, 3=excess auto, 4=excess fixed, 5=excess pct

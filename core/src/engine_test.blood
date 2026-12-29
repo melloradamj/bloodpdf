@@ -2397,6 +2397,28 @@ test "a streamed table and the content after it sit where the whole-document pat
     }
 }
 
+test "blocks after a streamed table keep their left margin, auto margins too" {
+    // The content after a streamed table is laid out block by block at the end of the file and
+    // was placed at the body's content edge without its own left margin: a totals block with
+    // `margin-left: auto` (invoice templates) sat at the left instead of the right.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let tail = "<div style=\"width:120px;margin-left:auto\">TOTALMARK</div><div style=\"margin-left:50px\">INDENTMARK</div>"
+    let whole = render_html_to_pdf(engine_test_body_table_tail(127u64, "", tail), opts)
+    let streamed = render_html_to_pdf(engine_test_body_table_tail(300u64, "", tail), opts)
+    for m in ["TOTALMARK", "INDENTMARK"] {
+        let a = engine_test_text_xy(whole.pdf_bytes.view_of(), m)
+        let b = engine_test_text_xy(streamed.pdf_bytes.view_of(), m)
+        assert a is .Some(_)
+        assert b is .Some(_)
+        if a is .Some(pa) {
+            if b is .Some(pb) {
+                assert std.f64.abs(pa.0 - pb.0) < 0.01
+            }
+        }
+    }
+}
+
 test "content after a streamed table wider than the page area gives a warning" {
     // The page is shrunk (or not) before the rows stream, from the document parsed so far;
     // content after the table that passes the page edge would have made Chrome shrink the page.

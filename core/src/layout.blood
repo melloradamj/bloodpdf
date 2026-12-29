@@ -14378,13 +14378,23 @@ pub fn lazy_table_layout_eof_tail(
             }
             sib = state.dom.next_sibling(sib)
         }
-        // Lay out any trailing <body> siblings after <table>
+        // Lay out any trailing <body> siblings after <table> (content_w is the body's content
+        // width; the paginator places them at its content edge). Each box goes after its own
+        // left margin there, as the body's block layout puts it (auto margins too: a
+        // `margin-left: auto` totals block stays at the right).
         let bsib = state.dom.next_sibling(table_id)
         while bsib != DOM_NONE {
             if bsib >= min_node_id && state.dom.nodes[bsib.to_u64()].kind == NodeKind.Element {
                 let bsid = state.styled.node_style_id(bsib)
                 if state.styled.pool.styles[bsid.to_u64()].display != Display.None {
+                    let first_new = trailing_body.len()
                     layout_element_into(mut state, mut fonts, bsib, content_w, content_h, "", .None, mut trailing_body)
+                    for ti in first_new..trailing_body.len() {
+                        let dx = box_margin(trailing_body[ti], state.edges).left - trailing_body[ti].rect.x
+                        if std.f64.abs(dx) > 0.0001 {
+                            shift_box_tree(mut state, mut trailing_body[ti], dx, 0.0)
+                        }
+                    }
                 }
             }
             bsib = state.dom.next_sibling(bsib)

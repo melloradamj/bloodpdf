@@ -1165,6 +1165,10 @@ pub struct StreamingHtmlParser {
     // A <tbody> has streamed (sent a batch): the renderer follows one streamed table, so tables
     // after it are parsed whole and laid out with the content after it.
     stream_emitted: bool = false
+    // Keep a whole owned input once it is parsed (for a second pass over the same document)
+    // instead of freeing it: see StreamingHtmlParser.take_kept_input.
+    keep_input: bool = false
+    kept_input: str = ""
     pub batch_row_limit: u32
 }
 
@@ -1398,6 +1402,18 @@ pub fn StreamingHtmlParser.feed_owned_str(mut p: StreamingHtmlParser, move s: st
     p.feed_bytes(std.bytes.of_str(sv).view_of())
 }
 
+// Like feed_owned_str, and the document is handed back by take_kept_input once it is all parsed
+// (a second pass then needs no copy of it).
+pub fn StreamingHtmlParser.feed_owned_str_kept(mut p: StreamingHtmlParser, move s: str) {
+    p.keep_input = true
+    p.feed_owned_str(move s)
+}
+
+// The whole owned input fed with feed_owned_str_kept, once parsed to the end ("" otherwise).
+pub fn StreamingHtmlParser.take_kept_input(mut p: StreamingHtmlParser) -> str {
+    std.mem.replace(mut p.kept_input, "")
+}
+
 pub fn StreamingHtmlParser.step(mut p: StreamingHtmlParser, is_eof: bool) -> HtmlFeedStep {
     if !p.held.is_empty() {
         if !is_eof {
@@ -1436,6 +1452,9 @@ pub fn StreamingHtmlParser.step(mut p: StreamingHtmlParser, is_eof: bool) -> Htm
         p.buf_str = move buf
     } else {
         p.cursor = 0u64
+        if p.keep_input && p.builder.owned_input && !buf.is_empty() {
+            p.kept_input = move buf
+        }
     }
     res
 }

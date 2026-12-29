@@ -1515,3 +1515,35 @@ test "a streamed table wider than the page is shrunk to fit like the whole-docum
     assert streamed_late.warnings[0] == whole_late.warnings[0]
     assert streamed_late.page_count == whole_late.page_count
 }
+
+test "the measuring pass runs only for enough table rows and hands the input back" {
+    // Fewer than one batch of <tr> start tags: one pass straight from the owned input
+    let few = std.bytes.Bytes.new()
+    for _ in 0..127u64 { few.push_str("<tr><td>x</td></tr>") }
+    assert !html_may_stream_table(few.into_str_lossy())
+    let many = std.bytes.Bytes.new()
+    for _ in 0..128u64 { many.push_str("<TR class=r><td>x</td></TR>") }
+    assert html_may_stream_table(many.into_str_lossy())
+    assert !html_may_stream_table("<track><trow><tr")
+
+    // The parser gives a whole owned document back once it is parsed, unchanged, without a copy
+    let doc = "<html><body><table><tbody>"
+    for i in 0..300u64 { doc.push("<tr><td>row $i</td></tr>") }
+    doc.push("</tbody></table><img src=\"data:image/png;base64,iVBORw0KGgo=\"></body></html>")
+    let expect = doc.clone()
+    let p = StreamingHtmlParser.new()
+    p.feed_owned_str_kept(move doc)
+    // drained like the renderer: what can be parsed, then the rest at EOF
+    for eof in [false, true] {
+        while true {
+            match p.step(eof) {
+                HtmlFeedStep.Done | HtmlFeedStep.NeedMore => break
+                HtmlFeedStep.BatchReady { mark, .. } => {
+                    let d = p.take_dom_for_batch()
+                    p.return_dom_and_rewind(move d, mark)
+                }
+            }
+        }
+    }
+    assert p.take_kept_input() == expect
+}

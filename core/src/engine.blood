@@ -177,6 +177,9 @@ priv fn render_dom_impl(
     )
     layout_out.fixed_boxes = []
     sheet.page_rules = []
+    for w in move paged.warnings {
+        warnings.push(move w)
+    }
     let page_count = paged.pages.len().to_u32()
 
     let font_resources = fonts.finalize_resources()

@@ -1973,3 +1973,104 @@ test "paginate cull_run_to_clip trims glyphs outside the clip like Chrome's PDF 
         assert false
     }
 }
+
+// A list item whose lines are split across pages (or moved whole by orphans) keeps its marker,
+// on the page of its first line.
+test "paginate list item split across pages keeps its marker with its first line" {
+    let words = "alpha beta gamma delta epsilon zeta theta kappa lambda sigma omega "
+    let body = "$words$words$words"
+    let css = "@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; } ol { margin: 0; }"
+    // Two lines fit below the spacer: the item breaks inside, the marker stays on page 1.
+    let split = "<html><head><style>$css</style></head><body><div style=\"height: 120pt\"></div><ol><li>$body</li></ol></body></html>"
+    let out = pt_run_paginate(split, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "alpha")
+    assert pt_page_contains_text(out.pages[0], "1.")
+    assert !pt_page_contains_text(out.pages[1], "1.")
+    // One line fits: orphans move the whole item, and its marker with it.
+    let moved = "<html><head><style>$css</style></head><body><div style=\"height: 130pt\"></div><ol><li>$body</li></ol></body></html>"
+    let out2 = pt_run_paginate(moved, RenderOptions.default())
+    assert out2.pages.len() == 2u64
+    assert !pt_page_contains_text(out2.pages[0], "alpha")
+    assert pt_page_contains_text(out2.pages[1], "1.")
+}
+
+// Blink does not break between a block's last line and the block-end padding of the blocks it
+// ends: the line moves to the next page when that padding does not fit after it.
+test "paginate last line keeps the block-end padding of its containers on its page" {
+    // Four 20pt lines from y 60 end at 140; the 30pt padding after them would end at 170 > 160.
+    // The break goes before the last line, and widows (2) take one more line with it.
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; } p { margin: 0; width: 60pt; }</style></head><body><div style=\"padding: 0 0 30pt\"><div style=\"height: 60pt\"></div><p>LINEONE LINETWO LINETHREE LINEFOUR</p></div></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "LINETWO")
+    assert !pt_page_contains_text(out.pages[0], "LINETHREE")
+    assert pt_page_contains_text(out.pages[1], "LINETHREE")
+    assert pt_page_contains_text(out.pages[1], "LINEFOUR")
+}
+
+// The last child's block-end margin sits inside its parent's padding, so it is not truncated
+// at a break: it needs room on the page too (like Chrome, which moves the line).
+test "paginate last child's block-end margin inside a padded block needs room" {
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; } p { margin: 0 0 10pt; }</style></head><body><div style=\"padding: 0 0 20pt\"><div style=\"height: 120pt\"></div><p>TAILLINE</p></div></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "TAILLINE")
+    assert pt_page_contains_text(out.pages[1], "TAILLINE")
+}
+
+// Text that overflows a set-height box nested in another block continues on the next page,
+// like Chrome, instead of running off the page end and being lost.
+test "paginate text overflowing a nested set-height box continues on the next page" {
+    let words = "alpha beta gamma delta epsilon zeta theta kappa lambda sigma omega "
+    let body = "$words$words$words$words$words$words$words$words ENDWORD"
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; }</style></head><body><div style=\"height: 100pt\"></div><section><div style=\"height: 30pt; width: 120pt\">$body</div></section></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() >= 2u64
+    assert pt_page_contains_text(out.pages[0], "alpha")
+    let last = out.pages.len() - 1u64
+    assert pt_page_contains_text(out.pages[last], "ENDWORD")
+    // Every line sits inside a page's content area (none runs past the page end).
+    for pi in 0..out.pages.len() {
+        for cmd in out.pages[pi].commands {
+            if cmd is DrawCommand.DrawText { run } {
+                assert run.y <= 180.0 + 0.5
+            }
+        }
+    }
+}
+
+// A box in the overflow that crosses the page end before its first line fits moves on whole,
+// with its top padding and background (Chrome breaks before it).
+test "paginate overflowing box whose first line does not fit moves to the next page whole" {
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; }</style></head><body><div style=\"height: 130pt\"></div><section><div style=\"height: 10pt\"><div style=\"height: 25pt\"></div><div style=\"padding-top: 10pt; background: #ff0000\">ITEMLINE</div></div></section></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_fills(out.pages[0], 255u8, 0u8, 0u8).is_empty()
+    let fills = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    assert !fills.is_empty()
+    assert pt_approx(pt_fills_top(fills.view_of()), 20.0, 0.5)
+    assert pt_page_contains_text(out.pages[1], "ITEMLINE")
+}
+
+// With collapsed borders, the repeated footer row's bottom border sticks out below the row by half
+// its width: the rows that fit on a page leave room for it, so it stays inside the page area.
+test "paginate repeated table footer keeps its collapsed bottom border on the page" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 16.4pt; } table { border-collapse: collapse; width: 100%; } td { border: 6pt solid #00ff00; padding: 0; }</style></head><body><table><tbody>")
+    for i in 1..40 {
+        b.push_str("<tr><td>row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody><tfoot><tr><td>FOOTROW</td></tr></tfoot></table></body></html>")
+    let html = b.to_str()?
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() >= 2u64
+    for pi in 0..out.pages.len() {
+        assert pt_page_contains_text(out.pages[pi], "FOOTROW")
+        let fills = pt_page_fills(out.pages[pi], 0u8, 255u8, 0u8)
+        assert !fills.is_empty()
+        assert pt_fills_bottom(fills.view_of()) <= 180.0 + 0.5
+    }
+}

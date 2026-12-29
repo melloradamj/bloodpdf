@@ -1547,3 +1547,30 @@ test "the measuring pass runs only for enough table rows and hands the input bac
     }
     assert p.take_kept_input() == expect
 }
+
+test "engine warns when multi-column content lands in the last column past the page edge" {
+    // 260pt x 160pt page area; the columns start 100pt down, so 3 lines fit per column there.
+    // Laid out unbounded (10 lines a column) the long word is in the first column and stays on
+    // the page; on the page it lands in the second column and passes the page edge, where
+    // Chrome (which lays columns out page by page) would shrink the page.
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; } p { margin: 0; } .m { columns: 2; column-gap: 0; }</style></head><body><div style=\"height: 100pt\"></div><div class=\"m\">")
+    for i in 1..21 {
+        if i == 5 {
+            b.push_str("<p>WWWWWWWWWWWWWWWWWWWW</p>")
+        } else {
+            b.push_str("<p>line ")
+            b.push_u64(i)
+            b.push_str("</p>")
+        }
+    }
+    b.push_str("</div></body></html>")
+    let html = b.to_str()?
+    let res = render_html_to_pdf(html, RenderOptions.default())
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0].starts_with("content wider than page: multi-column")
+    // The same columns with the word short enough for its column: no warning.
+    let short = html.replace("WWWWWWWWWWWWWWWWWWWW", "WWWWWWWW")
+    let ok = render_html_to_pdf(short, RenderOptions.default())
+    assert ok.warnings.is_empty()
+}

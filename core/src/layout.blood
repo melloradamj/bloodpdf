@@ -10737,6 +10737,133 @@ priv fn layout_element(
 }
 
 // ============================================================================
+// position: sticky
+// ============================================================================
+//
+// Chrome prints a sticky box where it would be with every scroll container
+// scrolled to its start (CSS Positioned Layout 3 §3.4): the box moves by the
+// least amount that puts it `top`/`left` inside its nearest scrollport (the
+// content box of the nearest ancestor with `overflow` other than visible, else
+// the viewport, whose origin is the top-left of the first page area), or, in a
+// scroll container, also `bottom`/`right` inside it, without leaving its
+// containing block's content box. It moves only visually, like a relatively
+// positioned box. `bottom`/`right` against the viewport are not applied: in
+// Chrome they depend on the browser window's size, not on the page.
+
+priv fn apply_sticky_offsets(mut state: LayoutState, mut root: LayoutBox, viewport_h: f64) -> () {
+    let any_sticky = for i in 0..state.styled.pool.styles.len() {
+        if state.styled.pool.styles[i].position == Position.Sticky {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_sticky {
+        return
+    }
+    // Where the paginator puts the root's content on page 1 (see the root
+    // placement in paginate): body's top margin collapses with the gap above
+    // its first in-flow child when nothing separates them.
+    let e = state.edges.edges[root.edges_id.to_u64()]
+    let root_mt = if e.margin.top > 0.0 && e.margin.top < viewport_h * 0.5 { e.margin.top } else { 0.0 }
+    let content = box_content_rect(root, state.edges, state.extras.view_of())
+    let vp_top = if e.border.top == 0.0 && e.padding.top == 0.0 {
+        let gap0 = for i in 0..root.children.len() {
+            let cp = state.styled.pool.styles[root.children[i].style_id.to_u64()].position
+            if cp != Position.Absolute && cp != Position.Fixed {
+                break root.children[i].rect.y - content.y
+            }
+        } else {
+            0.0
+        }
+        let first_top = if gap0 >= 0.0 { std.f64.max(root_mt, gap0) } else { std.f64.max(0.0, root_mt + gap0) }
+        content.y - (first_top - gap0)
+    } else {
+        root.rect.y - root_mt
+    }
+    let vp = Rect { x: root.rect.x - e.margin.left, y: vp_top, w: state.viewport_w, h: viewport_h }
+    sticky_walk(mut state, mut root, content, vp, true, 0u32)
+}
+
+priv fn box_kind_is_formatting_parent(k: BoxKind) -> bool {
+    k != BoxKind.TextLine
+        && k != BoxKind.Inline
+        && k != BoxKind.Anonymous
+        && k != BoxKind.TableRow
+        && k != BoxKind.TableHeaderGroup
+        && k != BoxKind.TableBodyGroup
+        && k != BoxKind.TableFooterGroup
+}
+
+priv fn sticky_walk(mut state: LayoutState, mut b: LayoutBox, cb: Rect, sp: Rect, sp_is_viewport: bool, depth: u32) -> () {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return
+    }
+    // The containing block of a sticky box is its nearest block container;
+    // table parts are constrained by the table.
+    let child_cb = if box_kind_is_formatting_parent(b.kind) {
+        box_content_rect(b, state.edges, state.extras.view_of())
+    } else {
+        cb
+    }
+    for i in 0..b.children.len() {
+        let c_sid = b.children[i].style_id
+        let c_kind = b.children[i].kind
+        let st = state.styled.pool.styles[c_sid.to_u64()]
+        let is_element_box = c_kind != BoxKind.TextLine && c_kind != BoxKind.Inline && c_kind != BoxKind.Anonymous && c_sid != b.style_id
+        if st.position == Position.Sticky && is_element_box {
+            let (dx, dy) = sticky_offset(state, b.children[i], st, child_cb, sp, sp_is_viewport)
+            if dx != 0.0 || dy != 0.0 {
+                shift_box_tree(mut state, mut b.children[i], dx, dy)
+            }
+        }
+        if st.overflow != Overflow.Visible && is_element_box {
+            // Blink insets the scrollport by the scroll container's padding.
+            let port = box_content_rect(b.children[i], state.edges, state.extras.view_of())
+            sticky_walk(mut state, mut b.children[i], child_cb, port, false, depth + 1u32)
+        } else {
+            sticky_walk(mut state, mut b.children[i], child_cb, sp, sp_is_viewport, depth + 1u32)
+        }
+    }
+}
+
+priv fn sticky_offset(state: LayoutState, c: LayoutBox, st: ComputedStyle, cb: Rect, sp: Rect, sp_is_viewport: bool) -> (f64, f64) {
+    let m = state.edges.edges[c.edges_id.to_u64()].margin
+    let r = c.rect
+    let dy = 0.0
+    if !st.top.is_auto() {
+        let want = sp.y + st.top.resolve(sp.h) - r.y
+        if want > 0.0 {
+            let room = (cb.y + cb.h) - (r.y + r.h + std.f64.max(0.0, m.bottom))
+            dy = std.f64.max(0.0, std.f64.min(want, room))
+        }
+    }
+    if dy == 0.0 && !sp_is_viewport && !st.bottom.is_auto() {
+        let want = (r.y + r.h) - (sp.y + sp.h - st.bottom.resolve(sp.h))
+        if want > 0.0 {
+            let room = r.y - std.f64.max(0.0, m.top) - cb.y
+            dy = -std.f64.max(0.0, std.f64.min(want, room))
+        }
+    }
+    let dx = 0.0
+    if !st.left.is_auto() {
+        let want = sp.x + st.left.resolve(sp.w) - r.x
+        if want > 0.0 {
+            let room = (cb.x + cb.w) - (r.x + r.w + std.f64.max(0.0, m.right))
+            dx = std.f64.max(0.0, std.f64.min(want, room))
+        }
+    }
+    if dx == 0.0 && !sp_is_viewport && !st.right.is_auto() {
+        let want = (r.x + r.w) - (sp.x + sp.w - st.right.resolve(sp.w))
+        if want > 0.0 {
+            let room = r.x - std.f64.max(0.0, m.left) - cb.x
+            dx = -std.f64.max(0.0, std.f64.min(want, room))
+        }
+    }
+    (dx, dy)
+}
+
+// ============================================================================
 // Public Layout Entrypoints
 // ============================================================================
 
@@ -10797,6 +10924,7 @@ priv fn layout_document_impl(
         "",
         .None,
     )
+    apply_sticky_offsets(mut state, mut root_box, content_h)
     // CSS Backgrounds 3 §2.11.2: propagate <html> background to root_box when <body> is transparent
     if state.styled.pool.styles[root_box.style_id.to_u64()].background_color.is_transparent() {
         if state.dom.node_parent(body_id) is .Some(hid) {

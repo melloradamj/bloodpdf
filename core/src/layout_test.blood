@@ -2637,3 +2637,49 @@ test "gh15 block-in-inline splitting exact repro, nesting, links, tables, chrome
 
 
 
+
+// ============================================================================
+// position: sticky (offsets as printed with every scroller at its start)
+// ============================================================================
+
+test "layout sticky top offset against the viewport is limited by its containing block" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .s { position: sticky; height: 30pt; width: 50pt; }
+    </style></head><body>
+      <div id="s1" class="s" style="top: 20pt"></div>
+      <div id="box" style="height: 40pt"><div id="s2" class="s" style="top: 100pt; left: 15pt"></div></div>
+      <div id="far" style="height: 50pt"><div id="s3" class="s" style="top: 20pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "s1").rect.y, 20.0, 0.1)
+    // s2's static top 30 wants to move to 100, but only 10 fits in its 40pt parent;
+    // left: 15pt moves it right
+    let box = lt_must_id(lo, "box")
+    let s2 = lt_must_id(lo, "s2")
+    assert lt_approx(s2.rect.y, box.rect.y + 10.0, 0.1)
+    assert lt_approx(s2.rect.x, 15.0, 0.1)
+    // already below 20pt: not moved
+    assert lt_approx(lt_must_id(lo, "s3").rect.y, lt_must_id(lo, "far").rect.y, 0.1)
+}
+
+test "layout sticky inside a scroll container uses its content box and bottom" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .sc { height: 100pt; overflow: hidden; padding-top: 10pt; }
+      .s { position: sticky; height: 20pt; }
+    </style></head><body>
+      <div id="sc1" class="sc"><div id="t" class="s" style="top: 30pt"></div></div>
+      <div id="sc2" class="sc" style="padding-top: 0"><div style="height: 150pt"></div><div id="b" class="s" style="bottom: 10pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let sc1 = lt_must_id(lo, "sc1")
+    assert lt_approx(lt_must_id(lo, "t").rect.y, sc1.rect.y + 10.0 + 30.0, 0.1)
+    let sc2 = lt_must_id(lo, "sc2")
+    // pulled up from 150 so its bottom is 10pt above the scrollport's bottom
+    assert lt_approx(lt_must_id(lo, "b").rect.y, sc2.rect.y + 100.0 - 10.0 - 20.0, 0.1)
+}

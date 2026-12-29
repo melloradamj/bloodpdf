@@ -4885,8 +4885,9 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             }
         }
         1 => {
-            style.position = match packed_str_idx(";static;relative;absolute;fixed;", v_lower) {
+            style.position = match packed_str_idx(";static;relative;absolute;fixed;sticky;-webkit-sticky;", v_lower) {
                 0 => Position.Static, 1 => Position.Relative, 2 => Position.Absolute, 3 => Position.Fixed
+                4 | 5 => Position.Sticky
                 _ => style.position
             }
         }

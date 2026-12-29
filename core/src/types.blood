@@ -602,6 +602,7 @@ pub enum Position {
     Relative
     Absolute
     Fixed
+    Sticky
 }
 
 @derive(Copy, Eq, Show)

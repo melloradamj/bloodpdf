@@ -6338,6 +6338,7 @@ priv fn layout_block_apply_multicol(
         orphans: std.num.max(1u64, s.orphans.to_u64())
         widows: std.num.max(1u64, s.widows.to_u64())
         rtl: s.direction == Direction.Rtl
+        forced_rows: false
     }
     // Keep the unfragmented column flow so pagination can refragment the
     // container when it does not fit in the space left on a page.
@@ -6350,6 +6351,9 @@ priv fn layout_block_apply_multicol(
     )
     let total_h = 0.0
     for piece in move pieces {
+        if piece.forced_rows {
+            info.forced_rows = true
+        }
         for bx in move piece.boxes {
             shift_box_tree(mut state, mut bx, 0.0, content_y)
             children_boxes.push(move bx)
@@ -6395,6 +6399,12 @@ priv const MC_NO_BREAK: u64 = 0xFFFFFFFFFFFFFFFFu64
 // A break between two lines of a paragraph also records which run of lines
 // (`run`, 0 for other breaks), how many lines of it precede the break (`k`)
 // and its length (`n`): orphans and widows depend on where the column starts.
+// A forced break (`break-before` / `break-after: column`) always ends the
+// column. A break between table rows repeats the table's header group at the
+// top of the next column and its footer group at the bottom of this one,
+// like Blink, but only in columns at least four times as tall as the group
+// (`rep_ts`, `rep_bs`): the header moves the content after the break down by
+// `rep_t`, the footer ends this column `rep_b` lower (see mc_brk_at).
 @derive(Copy)
 priv struct McBreak {
     b: f64
@@ -6406,6 +6416,11 @@ priv struct McBreak {
     n: u32
     orphans: u32
     widows: u32
+    forced: bool
+    rep_t: f32
+    rep_ts: f32
+    rep_b: f32
+    rep_bs: f32
 }
 
 // A run of lines (the lines of one paragraph): its extent, length, orphans,
@@ -6425,16 +6440,50 @@ priv struct McRun {
 }
 
 // Where a column starts: flow position, and the run of lines and line count
-// when it starts inside a paragraph.
+// when it starts inside a paragraph; `kb` is the first break that may end it
+// (a column after a table break with a repeated header starts above the
+// break it follows).
 @derive(Copy)
 priv struct McPos {
     y: f64
     run: u32
     k: u32
+    kb: u64
 }
 
 priv fn mc_brk(b: f64, t: f64, appeal: u8, elastic: bool) -> McBreak {
-    McBreak { b, t, appeal, elastic, run: 0u32, k: 0u32, n: 0u32, orphans: 0u32, widows: 0u32 }
+    McBreak {
+        b, t, appeal, elastic, run: 0u32, k: 0u32, n: 0u32, orphans: 0u32, widows: 0u32
+        forced: false, rep_t: 0.0f32, rep_ts: 0.0f32, rep_b: 0.0f32, rep_bs: 0.0f32
+    }
+}
+
+// Like Blink, a table header or footer group repeats in a column only when
+// it is at most a quarter of the column height.
+priv fn mc_repeats(group_h: f64, col_h: f64) -> bool {
+    group_h > 0.0 && group_h <= col_h * 0.25 + MC_EPS
+}
+
+// The break as it is in columns of height `h`, with the repeated table
+// header and footer groups that fit there.
+priv fn mc_brk_at(br: McBreak, h: f64) -> McBreak {
+    let out = br
+    if mc_repeats(br.rep_ts.to_f64(), h) {
+        out.t = br.t - br.rep_t.to_f64()
+    }
+    if mc_repeats(br.rep_bs.to_f64(), h) {
+        out.b = br.b + br.rep_b.to_f64()
+    }
+    out
+}
+
+priv fn mc_has_repeats(breaks: [McBreak]) -> bool {
+    for i in 0..breaks.len() {
+        if breaks[i].rep_t > 0.0f32 || breaks[i].rep_b > 0.0f32 {
+            return true
+        }
+    }
+    false
 }
 
 // Like Blink: a break that leaves fewer than `orphans` lines of a paragraph
@@ -6459,6 +6508,8 @@ pub struct McPiece {
     pub h: f64
     // The worst appeal of the column breaks inside this share (3 = perfect).
     pub appeal: u8
+    // Forced column breaks made a second row of columns in this share.
+    pub forced_rows: bool
 }
 
 priv struct McCursor {
@@ -6470,10 +6521,13 @@ priv struct McCursor {
     next_avail: f64
     top_ok: bool
     appeal: u8
+    forced_rows: bool
 }
 
 // Column ends of a fill: where each column's content stops (`end_b`) and
 // where the next column's starts (`end_t`); MC_UNLIMITED for the flow end.
+// `forced_rest`: the columns ran out at a forced break with content left
+// (and no column overflowed): the rest goes to the next row of columns.
 priv struct McFill {
     end_b: Vec<f64>
     end_t: Vec<f64>
@@ -6481,6 +6535,7 @@ priv struct McFill {
     shortage: f64
     next: McPos
     appeal: u8
+    forced_rest: bool
 }
 
 priv fn mc_box_is_multicol(b: LayoutBox, extras: [LayoutExtra]) -> bool {
@@ -6528,6 +6583,7 @@ priv fn mc_collect_breaks(
     widows: u64,
     cap: u8,
     depth: u32,
+    parent_sid: u32,
     mut out: Vec<McBreak>,
     mut solids: Vec<McBreak>,
     mut runs: Vec<McRun>,
@@ -6556,7 +6612,9 @@ priv fn mc_collect_breaks(
                 first_break: out.len()
             })
         }
-        if depth < MAX_LAYOUT_DEPTH && mc_box_fragmentable(boxes[i], styles, extras) {
+        if depth < MAX_LAYOUT_DEPTH && mc_box_is_table(boxes[i], styles) {
+            mc_collect_table_breaks(boxes[i], styles, cap, mut out, mut solids)
+        } else if depth < MAX_LAYOUT_DEPTH && mc_box_fragmentable(boxes[i], styles, extras) {
             let cs = styles.styles[boxes[i].style_id.to_u64()]
             let avoid = cs.break_inside == BreakValue.Avoid
             let ccap = if avoid { mc_min_u8(cap, 2u8) } else { cap }
@@ -6566,7 +6624,7 @@ priv fn mc_collect_breaks(
             }
             mc_collect_breaks(
                 boxes[i].children.view_of(), styles, edges, extras, std.num.max(1u64, cs.orphans.to_u64()),
-                std.num.max(1u64, cs.widows.to_u64()), ccap, depth + 1u32, mut out, mut solids, mut runs,
+                std.num.max(1u64, cs.widows.to_u64()), ccap, depth + 1u32, boxes[i].style_id, mut out, mut solids, mut runs,
             )
             if !avoid && !cs.height.is_auto() {
                 // A fixed-height block can break in the space below its content.
@@ -6605,9 +6663,145 @@ priv fn mc_collect_breaks(
                 if avoid_after || avoid_before {
                     appeal = mc_min_u8(appeal, 2u8)
                 }
+                // break-before / break-after: column, also on a first or last
+                // descendant (forced breaks propagate to the container's edge).
+                // A child box that shares its parent's style (an anonymous
+                // piece of the parent) has no break values of its own.
+                let forced_after = !is_line && boxes[i].style_id != parent_sid && mc_forced_after(boxes[i], styles, 0u32)
+                let forced_before = !next_is_line && boxes[i + 1u64].style_id != parent_sid
+                    && mc_forced_before(boxes[i + 1u64], styles, 0u32)
+                if forced_after || forced_before {
+                    // Margins after a forced break are kept (CSS Fragmentation 5.2).
+                    br.forced = true
+                    br.b = std.f64.min(boxes[i + 1u64].rect.y, max_bot + std.f64.max(0.0, box_margin(boxes[i], edges).bottom))
+                    br.t = std.f64.max(max_bot, boxes[i + 1u64].rect.y - std.f64.max(0.0, box_margin(boxes[i + 1u64], edges).top))
+                    appeal = 3u8
+                }
             }
             br.appeal = appeal
             mc_push_break(mut out, br)
+        }
+    }
+}
+
+// A box with `break-before: column`, itself or its first in-flow descendant.
+priv fn mc_forced_before(b: LayoutBox, styles: StylePool, depth: u32) -> bool {
+    if b.kind == BoxKind.TextLine {
+        return false
+    }
+    if styles.styles[b.style_id.to_u64()].break_before == BreakValue.Column {
+        return true
+    }
+    if depth < 32u32 && (b.kind == BoxKind.Block || b.kind == BoxKind.Anonymous) && !b.children.is_empty()
+        && b.children[0].style_id != b.style_id
+    {
+        return mc_forced_before(b.children[0], styles, depth + 1u32)
+    }
+    false
+}
+
+// A box with `break-after: column`, itself or its last in-flow descendant.
+priv fn mc_forced_after(b: LayoutBox, styles: StylePool, depth: u32) -> bool {
+    if b.kind == BoxKind.TextLine {
+        return false
+    }
+    if styles.styles[b.style_id.to_u64()].break_after == BreakValue.Column {
+        return true
+    }
+    let n = b.children.len()
+    if depth < 32u32 && (b.kind == BoxKind.Block || b.kind == BoxKind.Anonymous) && n > 0u64
+        && b.children[n - 1u64].style_id != b.style_id
+    {
+        return mc_forced_after(b.children[n - 1u64], styles, depth + 1u32)
+    }
+    false
+}
+
+// A table in the column flow: columns may break between its rows.
+priv fn mc_box_is_table(b: LayoutBox, styles: StylePool) -> bool {
+    if b.kind != BoxKind.Table || b.children.is_empty() {
+        return false
+    }
+    let s = styles.styles[b.style_id.to_u64()]
+    s.position != Position.Absolute && s.position != Position.Fixed && s.float == FloatKind.None
+}
+
+// The header and footer groups a table may repeat in each column: header
+// height, how far it moves the rows after it (its height and the border
+// spacing below it), footer height, and how far it reaches (the spacing
+// above it and its height).
+priv fn mc_table_repeat(t: LayoutBox, styles: StylePool) -> (f64, f64, f64, f64) {
+    let ts = styles.styles[t.style_id.to_u64()]
+    let sp = if ts.border_collapse == BorderCollapse.Collapse { 0.0 } else { ts.border_spacing_v }
+    let hh = 0.0
+    let fh = 0.0
+    let seen_h = false
+    for i in 0..t.children.len() {
+        let k = t.children[i].kind
+        if k == BoxKind.TableHeaderGroup && !seen_h {
+            seen_h = true
+            hh = t.children[i].rect.h
+        } else if k == BoxKind.TableFooterGroup {
+            fh = t.children[i].rect.h
+        }
+    }
+    let ha = if hh > 0.0 { hh + sp } else { 0.0 }
+    let fa = if fh > 0.0 { fh + sp } else { 0.0 }
+    (hh, ha, fh, fa)
+}
+
+// Breaks between the body rows of a table (Blink breaks tables between
+// rows; rows, the header, the footer and captions do not break). A break
+// inside a cell spanning rows is not taken.
+priv fn mc_collect_table_breaks(t: LayoutBox, styles: StylePool, cap: u8, mut out: Vec<McBreak>, mut solids: Vec<McBreak>) -> () {
+    let (hh, ha, fh, fa) = mc_table_repeat(t, styles)
+    let ts = styles.styles[t.style_id.to_u64()]
+    let tcap = if ts.break_inside == BreakValue.Avoid { mc_min_u8(cap, 2u8) } else { cap }
+    if ts.break_inside == BreakValue.Avoid {
+        solids.push(mc_brk(t.rect.y + t.rect.h, t.rect.y, 0u8, false))
+    }
+    let has_prev = false
+    let prev_bot = 0.0
+    let span_bot: f64 = -1.0e18
+    let prev_sid: u32 = 0u32
+    for si in 0..t.children.len() {
+        let sec = t.children[si]
+        if sec.kind != BoxKind.TableBodyGroup {
+            solids.push(mc_brk(sec.rect.y + sec.rect.h, sec.rect.y, 0u8, false))
+            continue
+        }
+        for ri in 0..sec.children.len() {
+            let row = sec.children[ri]
+            if row.kind != BoxKind.TableRow {
+                continue
+            }
+            let top = row.rect.y
+            let bot = row.rect.y + row.rect.h
+            if has_prev && top >= span_bot - MC_EPS {
+                let ps = styles.styles[prev_sid.to_u64()]
+                let rs = styles.styles[row.style_id.to_u64()]
+                let br = mc_brk(prev_bot, std.f64.max(top, prev_bot), tcap, false)
+                if ps.break_after == BreakValue.Avoid || rs.break_before == BreakValue.Avoid {
+                    br.appeal = mc_min_u8(tcap, 2u8)
+                }
+                if ps.break_after == BreakValue.Column || rs.break_before == BreakValue.Column {
+                    br.forced = true
+                    br.appeal = 3u8
+                }
+                br.rep_t = ha.to_f32()
+                br.rep_ts = hh.to_f32()
+                br.rep_b = fa.to_f32()
+                br.rep_bs = fh.to_f32()
+                mc_push_break(mut out, br)
+            }
+            solids.push(mc_brk(bot, top, 0u8, false))
+            span_bot = std.f64.max(span_bot, bot)
+            for ci in 0..row.children.len() {
+                span_bot = std.f64.max(span_bot, row.children[ci].rect.y + row.children[ci].rect.h)
+            }
+            prev_bot = bot
+            prev_sid = row.style_id
+            has_prev = true
         }
     }
 }
@@ -6629,28 +6823,62 @@ priv fn mc_break_end(br: McBreak) -> f64 {
 }
 
 // Greedy column fill at column height `h`: each column ends at the latest
-// break with the best appeal that fits. `fits` is false when the content
-// needs more than `max_cols` columns or a column overflows; `shortage` is
-// then the least height increase that lets some column take more.
+// break with the best appeal that fits, or at the first forced break.
+// `fits` is false when the content needs more than `max_cols` columns or a
+// column overflows; `shortage` is then the least height increase that lets
+// some column take more.
 priv fn mc_fill(breaks: [McBreak], start: McPos, flow_end: f64, h: f64, max_cols: u64) -> McFill {
+    if !mc_has_repeats(breaks) {
+        return mc_fill_at(breaks, start, flow_end, h, max_cols)
+    }
+    let adj: Vec<McBreak> = Vec.with_capacity<McBreak>(breaks.len())
+    for i in 0..breaks.len() {
+        adj.push(mc_brk_at(breaks[i], h))
+    }
+    mc_fill_at(adj.view_of(), start, flow_end, h, max_cols)
+}
+
+priv fn mc_fill_at(breaks: [McBreak], start: McPos, flow_end: f64, h: f64, max_cols: u64) -> McFill {
     let end_b: Vec<f64> = []
     let end_t: Vec<f64> = []
     let col = start
-    let k: u64 = 0
+    let k: u64 = start.kb
     let nb = breaks.len()
     let min_short: f64 = -1.0
     let fits = true
+    let overflow = false
     let worst: u8 = 3u8
     while true {
         let s = col.y
         let limit = s + h
+        while k < nb && mc_break_end(breaks[k]) <= s + MC_EPS {
+            k = k + 1u64
+        }
+        // A forced break before the column end ends the column there.
+        let forced: u64 = MC_NO_BREAK
+        let fj = k
+        while fj < nb && breaks[fj].b <= limit + MC_EPS && breaks[fj].b < flow_end - MC_EPS {
+            if breaks[fj].forced && breaks[fj].b > s + MC_EPS {
+                forced = fj
+                break
+            }
+            fj = fj + 1u64
+        }
+        if forced != MC_NO_BREAK {
+            end_b.push(breaks[forced].b)
+            end_t.push(breaks[forced].t)
+            let next_f = McPos { y: breaks[forced].t, run: 0u32, k: 0u32, kb: forced + 1u64 }
+            if end_b.len() >= max_cols {
+                return McFill { end_b, end_t, fits: false, shortage: min_short, next: next_f, appeal: worst, forced_rest: !overflow }
+            }
+            col = next_f
+            k = forced + 1u64
+            continue
+        }
         if flow_end <= limit + MC_EPS {
             end_b.push(MC_UNLIMITED)
             end_t.push(MC_UNLIMITED)
-            return McFill { end_b, end_t, fits, shortage: min_short, next: col, appeal: worst }
-        }
-        while k < nb && mc_break_end(breaks[k]) <= s + MC_EPS {
-            k = k + 1u64
+            return McFill { end_b, end_t, fits, shortage: min_short, next: col, appeal: worst, forced_rest: false }
         }
         if k >= nb {
             // Nothing left to break at: this column takes the rest and overflows.
@@ -6660,7 +6888,7 @@ priv fn mc_fill(breaks: [McBreak], start: McPos, flow_end: f64, h: f64, max_cols
             if min_short < 0.0 || sh < min_short {
                 min_short = sh
             }
-            return McFill { end_b, end_t, fits: false, shortage: min_short, next: col, appeal: worst }
+            return McFill { end_b, end_t, fits: false, shortage: min_short, next: col, appeal: worst, forced_rest: false }
         }
         let best: u64 = MC_NO_BREAK
         let best_pos = 0.0
@@ -6681,6 +6909,7 @@ priv fn mc_fill(breaks: [McBreak], start: McPos, flow_end: f64, h: f64, max_cols
             best = k
             best_pos = if breaks[k].elastic { std.f64.max(breaks[k].b, s + MC_EPS * 2.0) } else { breaks[k].b }
             fits = false
+            overflow = true
             sh = best_pos - limit
             worst = 0u8
         } else {
@@ -6707,14 +6936,15 @@ priv fn mc_fill(breaks: [McBreak], start: McPos, flow_end: f64, h: f64, max_cols
         let next_t = if breaks[best].elastic { best_pos } else { breaks[best].t }
         end_b.push(best_pos)
         end_t.push(next_t)
-        let next_col = McPos { y: next_t, run: breaks[best].run, k: breaks[best].k }
+        let next_kb = if breaks[best].elastic { best } else { best + 1u64 }
+        let next_col = McPos { y: next_t, run: breaks[best].run, k: breaks[best].k, kb: next_kb }
         if end_b.len() >= max_cols {
-            return McFill { end_b, end_t, fits: false, shortage: min_short, next: next_col, appeal: worst }
+            return McFill { end_b, end_t, fits: false, shortage: min_short, next: next_col, appeal: worst, forced_rest: false }
         }
         col = next_col
-        k = if breaks[best].elastic { best } else { best + 1u64 }
+        k = next_kb
     }
-    McFill { end_b, end_t, fits: false, shortage: min_short, next: col, appeal: worst }
+    McFill { end_b, end_t, fits: false, shortage: min_short, next: col, appeal: worst, forced_rest: false }
 }
 
 // The break of run `r` after its line `kk` (0 < kk < n).
@@ -6764,10 +6994,38 @@ priv fn mc_balance(breaks: [McBreak], solids: [McBreak], runs: [McRun], startp: 
             tallest = std.f64.max(tallest, mc_run_unbreakable(breaks, r, startp.k, start))
         }
     }
-    let h = std.f64.max(std.f64.max(0.0, (flow_end_m - start) / cols.to_f64()), std.f64.min(tallest, flow_end - start))
+    // Forced breaks cut the content into runs; like Blink, the columns left
+    // over go to the runs that need the tallest columns, and the first guess
+    // is the tallest column of a run.
+    let run_h: Vec<f64> = []
+    let run_top = start
+    for i in startp.kb..breaks.len() {
+        if breaks[i].forced && breaks[i].b > start + MC_EPS && breaks[i].b < flow_end - MC_EPS {
+            run_h.push(std.f64.max(0.0, breaks[i].b - run_top))
+            run_top = breaks[i].t
+        }
+    }
+    run_h.push(std.f64.max(0.0, flow_end_m - run_top))
+    let forced_left = run_h.len() - 1u64
+    let run_cols: Vec<f64> = Vec.filled<f64>(run_h.len(), 1.0)
+    let spare = if cols > run_h.len() { cols - run_h.len() } else { 0u64 }
+    for _c in 0..spare {
+        let bi: u64 = 0
+        for ri in 1..run_h.len() {
+            if run_h[ri] / run_cols[ri] > run_h[bi] / run_cols[bi] {
+                bi = ri
+            }
+        }
+        run_cols[bi] = run_cols[bi] + 1.0
+    }
+    let guess = 0.0
+    for ri in 0..run_h.len() {
+        guess = std.f64.max(guess, run_h[ri] / run_cols[ri])
+    }
+    let h = std.f64.max(guess, std.f64.min(tallest, flow_end - start))
     for _iter in 0..(breaks.len() + 2u64) {
         let f = mc_fill(breaks, startp, flow_end, h, cols)
-        if f.fits {
+        if f.fits || (f.forced_rest && forced_left >= cols) {
             return h
         }
         h = h + std.f64.max(f.shortage, MC_EPS)
@@ -6825,13 +7083,19 @@ priv fn mc_split_box(
     b: f64,
     t: f64,
     frag_bottom: f64,
+    col_h: f64,
     mut styles: StylePool,
     mut edges: EdgePool,
+    mut runs: TextRunPool,
     mut extras: Vec<LayoutExtra>,
     depth: u32,
 ) -> (LayoutBox, LayoutBox) {
     let kids = std.mem.take(mut bx.children)
-    let (kb, ka) = mc_split_list(move kids, b, t, frag_bottom, mut styles, mut edges, mut extras, depth + 1u32)
+    let (kb, ka) = if bx.kind == BoxKind.Table {
+        mc_split_table_kids(move kids, bx.style_id, b, t, col_h, mut styles, mut edges, mut runs, mut extras, depth + 1u32)
+    } else {
+        mc_split_list(move kids, b, t, frag_bottom, col_h, mut styles, mut edges, mut runs, mut extras, depth + 1u32)
+    }
     let top = bx.rect.y
     let bot = bx.rect.y + bx.rect.h
     let e = edges.edges[bx.edges_id.to_u64()]
@@ -6874,13 +7138,149 @@ priv fn mc_split_box(
     (bx, af)
 }
 
+// Splits a table's children at a break between body rows (`b`, `t` as the
+// columns see them, with the repeated groups): sections above go before,
+// below go after, the body group holding the break is split between its
+// rows. The header group is repeated at the top of the part after and the
+// footer group at the bottom of the part before when the column is tall
+// enough (mc_repeats); with collapsed borders, a row starting or ending a
+// part draws the border the row next to it drew across the break.
+priv fn mc_split_table_kids(
+    move kids: Vec<LayoutBox>,
+    table_sid: u32,
+    b: f64,
+    t: f64,
+    col_h: f64,
+    mut styles: StylePool,
+    mut edges: EdgePool,
+    mut runs: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+    depth: u32,
+) -> (Vec<LayoutBox>, Vec<LayoutBox>) {
+    let shell = make_layout_box(BoxKind.Table, Rect.zero(), table_sid, 0u32, 0u32, 0u16, move kids)
+    // Rounded like the values the breaks keep, so both agree.
+    let (hh0, ha0, fh0, fa0) = mc_table_repeat(shell, styles)
+    let hh = hh0.to_f32().to_f64()
+    let ha = ha0.to_f32().to_f64()
+    let fh = fh0.to_f32().to_f64()
+    let fa = fa0.to_f32().to_f64()
+    let kids2 = std.mem.take(mut shell.children)
+    let rep_h = mc_repeats(hh, col_h)
+    let rep_f = mc_repeats(fh, col_h)
+    let rb = if rep_f { b - fa } else { b }
+    let rt = if rep_h { t + ha } else { t }
+    let header: Option<LayoutBox> = .None
+    let footer: Option<LayoutBox> = .None
+    for i in 0..kids2.len() {
+        if kids2[i].kind == BoxKind.TableHeaderGroup && rep_h && header.is_none() {
+            header = .Some(clone_box_tree_pools(kids2[i], mut runs, mut extras))
+        } else if kids2[i].kind == BoxKind.TableFooterGroup && rep_f {
+            footer = .Some(clone_box_tree_pools(kids2[i], mut runs, mut extras))
+        }
+    }
+    let before: Vec<LayoutBox> = []
+    let after: Vec<LayoutBox> = []
+    if move header is .Some(hb) {
+        let hdr = move hb
+        let dy = t - hdr.rect.y
+        shift_box_tree_pools(mut hdr, 0.0, dy, mut runs, mut extras)
+        after.push(move hdr)
+    }
+    for sec in move kids2 {
+        let top = sec.rect.y
+        let bot = sec.rect.y + sec.rect.h
+        if bot <= rb + MC_EPS {
+            before.push(move sec)
+        } else if top >= rb - MC_EPS {
+            after.push(move sec)
+        } else if sec.kind == BoxKind.TableBodyGroup && depth < MAX_LAYOUT_DEPTH {
+            let (bf, af) = mc_split_box(move sec, rb, rt, rb, col_h, mut styles, mut edges, mut runs, mut extras, depth)
+            before.push(move bf)
+            after.push(move af)
+        } else {
+            before.push(move sec)
+        }
+    }
+    if styles.styles[table_sid.to_u64()].border_collapse == BorderCollapse.Collapse {
+        mc_fix_collapsed_seam(mut before, mut after, !rep_f, !rep_h, mut styles)
+    }
+    if move footer is .Some(fb) {
+        let ftr = move fb
+        let dy = (b - fh) - ftr.rect.y
+        shift_box_tree_pools(mut ftr, 0.0, dy, mut runs, mut extras)
+        before.push(move ftr)
+    }
+    (before, after)
+}
+
+// The last body row before a table break and the first after it.
+priv fn mc_last_row_path(secs: [LayoutBox]) -> Option<(u64, u64)> {
+    let i = secs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if secs[i].kind == BoxKind.TableBodyGroup && !secs[i].children.is_empty() {
+            return .Some((i, secs[i].children.len() - 1u64))
+        }
+    }
+    .None
+}
+
+priv fn mc_first_row_path(secs: [LayoutBox]) -> Option<(u64, u64)> {
+    for i in 0..secs.len() {
+        if secs[i].kind == BoxKind.TableBodyGroup && !secs[i].children.is_empty() {
+            return .Some((i, 0u64))
+        }
+    }
+    .None
+}
+
+priv fn mc_side_visible(bs: BorderSide) -> bool {
+    bs.width > 0.0 && bs.style != BorderStyle.None
+}
+
+// With collapsed borders each border between two rows is drawn by one of
+// them. Across a column break both parts need it: the row ending the part
+// before (`fix_bottom`) and the row starting the part after (`fix_top`)
+// draw the one the other row drew.
+priv fn mc_fix_collapsed_seam(
+    mut before: Vec<LayoutBox>,
+    mut after: Vec<LayoutBox>,
+    fix_bottom: bool,
+    fix_top: bool,
+    mut styles: StylePool,
+) -> () {
+    let .Some((bs, br)) = mc_last_row_path(before.view_of()) else { return }
+    let .Some((as_, ar)) = mc_first_row_path(after.view_of()) else { return }
+    let nb = before[bs].children[br].children.len()
+    let na = after[as_].children[ar].children.len()
+    let n = std.num.min(nb, na)
+    for ci in 0..n {
+        let up_sid = before[bs].children[br].children[ci].style_id
+        let dn_sid = after[as_].children[ar].children[ci].style_id
+        let up_b = styles.styles[up_sid.to_u64()].border_bottom
+        let dn_t = styles.styles[dn_sid.to_u64()].border_top
+        if fix_top && !mc_side_visible(dn_t) && mc_side_visible(up_b) {
+            let st = styles.get(dn_sid)
+            st.border_top = up_b
+            after[as_].children[ar].children[ci].style_id = styles.intern(move st)
+        }
+        if fix_bottom && !mc_side_visible(up_b) && mc_side_visible(dn_t) {
+            let st = styles.get(up_sid)
+            st.border_bottom = dn_t
+            before[bs].children[br].children[ci].style_id = styles.intern(move st)
+        }
+    }
+}
+
 priv fn mc_split_list(
     move boxes: Vec<LayoutBox>,
     b: f64,
     t: f64,
     frag_bottom: f64,
+    col_h: f64,
     mut styles: StylePool,
     mut edges: EdgePool,
+    mut runs: TextRunPool,
     mut extras: Vec<LayoutExtra>,
     depth: u32,
 ) -> (Vec<LayoutBox>, Vec<LayoutBox>) {
@@ -6893,8 +7293,10 @@ priv fn mc_split_list(
             before.push(move bx)
         } else if top >= b - MC_EPS {
             after.push(move bx)
-        } else if depth < MAX_LAYOUT_DEPTH && (mc_box_fragmentable(bx, styles, extras.view_of()) || mc_box_elastic(bx, styles)) {
-            let (bf, af) = mc_split_box(move bx, b, t, frag_bottom, mut styles, mut edges, mut extras, depth)
+        } else if depth < MAX_LAYOUT_DEPTH
+            && (mc_box_fragmentable(bx, styles, extras.view_of()) || mc_box_elastic(bx, styles) || mc_box_is_table(bx, styles))
+        {
+            let (bf, af) = mc_split_box(move bx, b, t, frag_bottom, col_h, mut styles, mut edges, mut runs, mut extras, depth)
             before.push(move bf)
             after.push(move af)
         } else {
@@ -6934,7 +7336,7 @@ priv fn mc_place_row(
             std.mem.take(mut rest)
         } else {
             let (bf, af) = mc_split_list(
-                std.mem.take(mut rest), eb, et, std.f64.max(eb, s + h), mut styles, mut edges, mut extras, 0u32,
+                std.mem.take(mut rest), eb, et, std.f64.max(eb, s + h), h, mut styles, mut edges, mut runs, mut extras, 0u32,
             )
             rest = move af
             bf
@@ -6980,7 +7382,10 @@ priv fn mc_push_rules(mut cur: McCursor, info: MulticolInfo, used: u64, row_y: f
 }
 
 priv fn mc_next_piece(mut cur: McCursor) -> () {
-    cur.pieces.push(McPiece { boxes: std.mem.take(mut cur.boxes), rules: std.mem.take(mut cur.rules), h: cur.y, appeal: cur.appeal })
+    cur.pieces.push(McPiece {
+        boxes: std.mem.take(mut cur.boxes), rules: std.mem.take(mut cur.rules), h: cur.y, appeal: cur.appeal, forced_rows: cur.forced_rows
+    })
+    cur.forced_rows = false
     cur.y = 0.0
     cur.avail = cur.next_avail
     cur.top_ok = true
@@ -7011,10 +7416,18 @@ priv fn mc_place_segment(
     let solids: Vec<McBreak> = []
     let line_runs: Vec<McRun> = []
     mc_collect_breaks(
-        seg.view_of(), styles, edges, extras.view_of(), info.orphans, info.widows, 3u8, 0u32, mut breaks, mut solids, mut line_runs,
+        seg.view_of(), styles, edges, extras.view_of(), info.orphans, info.widows, 3u8, 0u32, 0xFFFFFFFFu32,
+        mut breaks, mut solids, mut line_runs,
     )
+    let any_forced = for i in 0..breaks.len() {
+        if breaks[i].forced {
+            break true
+        }
+    } else {
+        false
+    }
     let rest = move seg
-    let s = McPos { y: start, run: 0u32, k: 0u32 }
+    let s = McPos { y: start, run: 0u32, k: 0u32, kb: 0u64 }
     let guard: u32 = 0u32
     while !rest.is_empty() && guard < 100000u32 {
         guard = guard + 1u32
@@ -7025,12 +7438,23 @@ priv fn mc_place_segment(
         let bal = if could_fit { mc_balance(breaks.view_of(), solids.view_of(), line_runs.view_of(), s, flow_end, flow_end_m, info.cols) } else { MC_UNLIMITED }
         let fixed = info.fixed_h >= 0.0
         let h = if fixed { if info.fill_auto { info.fixed_h } else { std.f64.min(bal, info.fixed_h) } } else { bal }
-        if unlimited || h <= room + MC_EPS {
+        // Forced column breaks that use up the columns before the content
+        // ends: like Blink, the row then takes the rest of the page and the
+        // content continues in a new row on the next one (in one share, the
+        // next row goes below).
+        let forced_rest = any_forced && !fixed && (unlimited || h <= room + MC_EPS)
+            && mc_fill(breaks.view_of(), s, flow_end, h, info.cols).forced_rest
+        if unlimited || (h <= room + MC_EPS && !forced_rest) {
             // The rest fits in one row here. Overflow columns (a fixed height
-            // too low for the content) continue to the right.
+            // too low for the content or its forced breaks) continue to the
+            // right.
             let row_y = cur.y
+            let max_c = if forced_rest { info.cols } else { 0xFFFFFFFFu64 }
+            if forced_rest {
+                cur.forced_rows = true
+            }
             let (r2, s2, used, ap) = mc_place_row(
-                move rest, breaks.view_of(), s, flow_end, h, 0xFFFFFFFFu64, info, row_y, mut cur.boxes,
+                move rest, breaks.view_of(), s, flow_end, h, max_c, info, row_y, mut cur.boxes,
                 mut styles, mut edges, mut runs, mut extras,
             )
             mc_push_rules(mut cur, info, used, row_y, h)
@@ -7043,7 +7467,7 @@ priv fn mc_place_segment(
         // Not enough room left: columns fill the page and the rest continues
         // on the next one. Move on first if not even the first piece fits.
         let first_b = flow_end
-        for i in 0..breaks.len() {
+        for i in s.kb..breaks.len() {
             if mc_break_end(breaks[i]) > s.y + MC_EPS {
                 first_b = std.f64.max(breaks[i].b, s.y)
                 break
@@ -7107,7 +7531,7 @@ pub fn mc_fragment_flow(
     mut runs: TextRunPool,
     mut extras: Vec<LayoutExtra>,
 ) -> Vec<McPiece> {
-    let cur = McCursor { pieces: [], boxes: [], rules: [], y: 0.0, avail: first_avail, next_avail, top_ok: first_at_top, appeal: 3u8 }
+    let cur = McCursor { pieces: [], boxes: [], rules: [], y: 0.0, avail: first_avail, next_avail, top_ok: first_at_top, appeal: 3u8, forced_rows: false }
     let seg: Vec<LayoutBox> = []
     for bx in move flow {
         if bx.kind != BoxKind.TextLine && styles.styles[bx.style_id.to_u64()].column_span_all {

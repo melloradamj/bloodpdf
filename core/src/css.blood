@@ -7468,35 +7468,40 @@ priv fn css_session_walk_subtree(
                     else if t == "body" || t == "BODY" { break true }
                 }
             } else { false }
-            if !has_body {
-                let doc_style = ComputedStyle.default()
-                doc_style.display = Display.Block
-                if !has_html {
-                    let h_matched: Vec<CssMatchedDecl> = []
-                    if s.index.by_tag.lookup("html") is .Some(bi) {
-                        for rid in s.index.buckets[bi.to_u64()] {
-                            let r = s.index.rules[rid.to_u64()]
-                            if !r.is_ua && r.sel.compounds.len() == 1 && css_compound_is_plain(r.sel.compounds[0]) {
-                                css_push_rule_decls(mut h_matched, r)
-                            }
-                        }
-                    }
-                    for rid in s.index.universal {
+            // With no <html> element the document node stands in for the root element: `html` and
+            // `:root` rules style it, and body (or the content) inherits from it, as from Chrome's
+            // implied <html>. A page with a <body> but no <html> tag needs this too.
+            let doc_style = ComputedStyle.default()
+            doc_style.display = Display.Block
+            let doc_styled = false
+            if !has_html {
+                let h_matched: Vec<CssMatchedDecl> = []
+                if s.index.by_tag.lookup("html") is .Some(bi) {
+                    for rid in s.index.buckets[bi.to_u64()] {
                         let r = s.index.rules[rid.to_u64()]
-                        if !r.is_ua && r.sel.compounds.len() == 1 && r.sel.compounds[0].pseudos.len() == 1
-                            && (r.sel.compounds[0].pseudos[0] is CssPseudoClass.Root)
-                            && r.sel.compounds[0].id.is_empty() && r.sel.compounds[0].classes.is_empty()
-                        {
+                        if !r.is_ua && r.sel.compounds.len() == 1 && css_compound_is_plain(r.sel.compounds[0]) {
                             css_push_rule_decls(mut h_matched, r)
                         }
                     }
-                    if !h_matched.is_empty() {
-                        if css_apply_matched_list(mut doc_style, ComputedStyle.default(), mut h_matched, tree, item.node_id, mut s.node_props, s.rem_pt, s.viewport_w, s.viewport_h) {
-                            next_cp_scope = item.node_id
-                        }
-                        s.rem_pt = doc_style.font_size
+                }
+                for rid in s.index.universal {
+                    let r = s.index.rules[rid.to_u64()]
+                    if !r.is_ua && r.sel.compounds.len() == 1 && r.sel.compounds[0].pseudos.len() == 1
+                        && (r.sel.compounds[0].pseudos[0] is CssPseudoClass.Root)
+                        && r.sel.compounds[0].id.is_empty() && r.sel.compounds[0].classes.is_empty()
+                    {
+                        css_push_rule_decls(mut h_matched, r)
                     }
                 }
+                if !h_matched.is_empty() {
+                    if css_apply_matched_list(mut doc_style, ComputedStyle.default(), mut h_matched, tree, item.node_id, mut s.node_props, s.rem_pt, s.viewport_w, s.viewport_h) {
+                        next_cp_scope = item.node_id
+                    }
+                    s.rem_pt = doc_style.font_size
+                    doc_styled = true
+                }
+            }
+            if !has_body {
                 let b_matched: Vec<CssMatchedDecl> = []
                 let has_author_body = false
                 if s.index.by_tag.lookup("body") is .Some(bi) {
@@ -7518,8 +7523,11 @@ priv fn css_session_walk_subtree(
                     }
                 }
                 if has_author_body || !has_html {
-                    s.node_style[idx] = pool.intern(move doc_style)
+                    doc_styled = true
                 }
+            }
+            if doc_styled {
+                s.node_style[idx] = pool.intern(move doc_style)
             }
             if item.depth < CSS_MAX_DEPTH {
                 s.child_tmp.truncate(0)

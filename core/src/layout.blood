@@ -14417,7 +14417,8 @@ priv fn layout_state_root(
     // CSS Backgrounds 3 §2.11.2: propagate <html> background to root_box when <body> is transparent
     if state.styled.pool.styles[root_box.style_id.to_u64()].background_color.is_transparent() {
         if state.dom.node_parent(body_id) is .Some(hid) {
-            if state.dom.node_tag_is(hid, "html") {
+            // the document node stands in for a missing <html> (its `html` rules style it)
+            if state.dom.node_tag_is(hid, "html") || state.dom.nodes[hid.to_u64()].kind == NodeKind.Document {
                 let hbg = state.styled.pool.styles[state.styled.node_style_id(hid).to_u64()].background_color
                 if !hbg.is_transparent() {
                     let rs = state.styled.pool.get(root_box.style_id)

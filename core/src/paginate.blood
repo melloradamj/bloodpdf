@@ -1381,7 +1381,7 @@ priv fn Paginator.ensure_page_for_side(mut p: Paginator, brk: BreakValue) -> () 
                 p.after_forced_break = true
             }
         }
-        BreakValue.Auto | BreakValue.Avoid => ()
+        BreakValue.Auto | BreakValue.Avoid | BreakValue.Column => ()
     }
 }
 
@@ -1594,7 +1594,7 @@ priv fn effective_start_page_name(b: LayoutBox, style_pool: StylePool, edge_pool
     own.clone()
 }
 
-priv fn subtree_has_forced_break_depth(b: LayoutBox, style_pool: StylePool, parent_page_name: str, depth: u32) -> bool {
+priv fn subtree_has_forced_break_depth(b: LayoutBox, style_pool: StylePool, extras: [LayoutExtra], parent_page_name: str, depth: u32) -> bool {
     if depth >= MAX_PAGINATE_DEPTH {
         return false
     }
@@ -1614,6 +1614,9 @@ priv fn subtree_has_forced_break_depth(b: LayoutBox, style_pool: StylePool, pare
     {
         return true
     }
+    if mc_box_has_forced_rows(b, extras) {
+        return true
+    }
     let cur_pn = parent_page_name
     if st.float == FloatKind.None && b.kind != BoxKind.TextLine && b.kind != BoxKind.Inline {
         if st.page_name != parent_page_name {
@@ -1622,16 +1625,16 @@ priv fn subtree_has_forced_break_depth(b: LayoutBox, style_pool: StylePool, pare
         cur_pn = st.page_name
     }
     for i in 0..b.children.len() {
-        if subtree_has_forced_break_depth(b.children[i], style_pool, cur_pn, depth + 1u32) {
+        if subtree_has_forced_break_depth(b.children[i], style_pool, extras, cur_pn, depth + 1u32) {
             return true
         }
     }
     false
 }
 
-priv fn children_have_forced_break(b: LayoutBox, style_pool: StylePool, cur_page_name: str) -> bool {
+priv fn children_have_forced_break(b: LayoutBox, style_pool: StylePool, extras: [LayoutExtra], cur_page_name: str) -> bool {
     for i in 0..b.children.len() {
-        if subtree_has_forced_break_depth(b.children[i], style_pool, cur_page_name, 0u32) {
+        if subtree_has_forced_break_depth(b.children[i], style_pool, extras, cur_page_name, 0u32) {
             return true
         }
     }
@@ -2242,6 +2245,24 @@ priv fn Paginator.place_empty_block_sliced(mut p: Paginator, mut slot: Option<La
     }
 }
 
+// A multi-column container whose forced column breaks need a second row
+// of columns (which starts on the next page).
+priv fn mc_has_forced_rows(slot: Option<LayoutBox>, extras: [LayoutExtra]) -> bool {
+    if slot is .Some(box) {
+        return mc_box_has_forced_rows(box, extras)
+    }
+    false
+}
+
+priv fn mc_box_has_forced_rows(box: LayoutBox, extras: [LayoutExtra]) -> bool {
+    if box.extra_id != BOX_EXTRA_NONE && box.extra_id.to_u64() < extras.len() {
+        if extras[box.extra_id.to_u64()].mc_info is .Some(info) {
+            return info.forced_rows
+        }
+    }
+    false
+}
+
 priv fn Paginator.multicol_can_refragment(p: Paginator, slot: Option<LayoutBox>) -> bool {
     if slot is .Some(box) {
         if box.extra_id != BOX_EXTRA_NONE && box.extra_id.to_u64() < p.extras.len() {
@@ -2745,7 +2766,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
                 page_name = effective_start_page_name(box, p.style_pool, p.edge_pool, 0u32)
             }
             let base_pn = if is_named_participant { page_name } else { p.cur_page_name }
-            has_forced = children_have_forced_break(box, p.style_pool, base_pn)
+            has_forced = children_have_forced_break(box, p.style_pool, p.extras.view_of(), base_pn)
         }
     }
 
@@ -2765,7 +2786,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
 
     // Fast path: box fits completely on current page with no internal forced breaks
     // (leaving room for the block-end border/padding of the ancestors it ends)
-    if !has_forced && box_h + end_reserve <= rem + 0.5 {
+    if !has_forced && !mc_has_forced_rows(slot, p.extras.view_of()) && box_h + end_reserve <= rem + 0.5 {
         p.place_atomic_slot(mut slot, x_offset)
         if is_named_participant {
             p.cur_page_committed = true

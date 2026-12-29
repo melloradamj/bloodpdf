@@ -1711,6 +1711,75 @@ test "paginate multi-column container fills the page then continues balanced on 
     }
 }
 
+test "paginate multi-column table taller than the page continues in the next columns and pages" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><head><style>@page { size: 300pt 200pt; margin: 0; } body { margin: 0; font-size: 8pt; line-height: 10pt; } #mc { width: 210pt; columns: 2; column-gap: 10pt; } table { border-collapse: collapse; } td, th { padding: 0; }</style></head><body><div id=\"mc\"><table><thead><tr><th>HEAD</th></tr></thead><tbody>")
+    for i in 1..51u32 {
+        b.push_str("<tr><td>R")
+        b.push_u64(i.to_u64())
+        b.push_str("X</td></tr>")
+    }
+    b.push_str("</tbody></table></div><p>after</p></body></html>")
+    let html_vec = std.bytes.Bytes.into_vec(move b)
+    let html = std.bytes.to_str(html_vec.view_of())?
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    // Page 1: HEAD R1-R19 | HEAD R20-R38; page 2: the last 12 rows balanced, 6 per column
+    assert pt_page_count_matching_runs(out.pages[0], "HEAD") == 2u32
+    let r19 = pt_page_find_text_run(out.pages[0], "R19X")
+    let r20 = pt_page_find_text_run(out.pages[0], "R20X")
+    let r38 = pt_page_find_text_run(out.pages[0], "R38X")
+    assert r19.is_some() && r20.is_some() && r38.is_some()
+    if r20 is .Some(a) {
+        assert pt_approx(a.x, 110.0, 1.0)
+        assert a.y < 20.0
+    }
+    assert pt_page_count_matching_runs(out.pages[1], "HEAD") == 2u32
+    let r39 = pt_page_find_text_run(out.pages[1], "R39X")
+    let r45 = pt_page_find_text_run(out.pages[1], "R45X")
+    let r50 = pt_page_find_text_run(out.pages[1], "R50X")
+    assert r39.is_some() && r45.is_some() && r50.is_some()
+    if r39 is .Some(a) {
+        if r45 is .Some(c) {
+            assert pt_approx(a.x, 0.0, 1.0) && pt_approx(c.x, 110.0, 1.0) && pt_approx(a.y, c.y, 0.5)
+        }
+    }
+    assert pt_page_contains_text(out.pages[1], "after")
+}
+
+test "paginate forced column breaks start the next column and a new page when the columns run out" {
+    let html = """
+    <html><head><style>
+      @page { size: 300pt 200pt; margin: 0; }
+      body { margin: 0; font-size: 8pt; line-height: 10pt; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; }
+      p { margin: 0; }
+      .b { break-before: column; }
+    </style></head><body><p class="b">out</p><div id="mc"><p>a1</p><p class="b">b1</p><p class="b">c1</p></div><p>after</p></body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    // A column break outside a multi-column container does nothing; inside,
+    // a1 | b1 fill the first row, which takes the rest of the page like Blink
+    assert out.pages.len() == 2u64
+    let o = pt_page_find_text_run(out.pages[0], "out")
+    let a1 = pt_page_find_text_run(out.pages[0], "a1")
+    let b1 = pt_page_find_text_run(out.pages[0], "b1")
+    assert o.is_some() && a1.is_some() && b1.is_some()
+    if o is .Some(r) {
+        assert r.y < 10.0
+    }
+    if a1 is .Some(a) {
+        if b1 is .Some(c) {
+            assert pt_approx(a.x, 0.0, 1.0) && pt_approx(c.x, 110.0, 1.0) && pt_approx(a.y, c.y, 0.5)
+        }
+    }
+    let c1 = pt_page_find_text_run(out.pages[1], "c1")
+    assert c1.is_some() && pt_page_contains_text(out.pages[1], "after")
+    if c1 is .Some(c) {
+        assert pt_approx(c.x, 0.0, 1.0) && c.y < 10.0
+    }
+}
+
 test "paginate multi-column container moves to the next page rather than break inside an avoid box" {
     let html = """
     <html><head><style>

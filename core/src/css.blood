@@ -4140,12 +4140,13 @@ priv fn css_parse_font_families(raw: str) -> Vec<str> {
 }
 
 priv fn css_parse_break_value(raw: str) -> Option<BreakValue> {
-    match packed_str_idx(";auto;always;page;avoid;avoid-page;left;right;avoid-column;", std.text.ascii_lower_str(raw.trim())) {
+    match packed_str_idx(";auto;always;page;avoid;avoid-page;left;right;avoid-column;column;", std.text.ascii_lower_str(raw.trim())) {
         0 => .Some(BreakValue.Auto)
         1 | 2 => .Some(BreakValue.Always)
         3 | 4 | 7 => .Some(BreakValue.Avoid)
         5 => .Some(BreakValue.Left)
         6 => .Some(BreakValue.Right)
+        8 => .Some(BreakValue.Column)
         _ => .None
     }
 }
@@ -5466,7 +5467,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -5932,8 +5933,9 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             else if bs.len() >= 2 { style.border_spacing_h = bs[0]; style.border_spacing_v = bs[1] }
         }
         136 => match packed_str_idx(";fixed;auto;", v_lower) { 0 => style.table_layout = TableLayout.Fixed, 1 => style.table_layout = TableLayout.Auto, _ => {} }
-        137 | 138 => { if css_parse_break_value(val) is .Some(bv) { style.break_before = bv } }
-        139 | 140 => { if css_parse_break_value(val) is .Some(bv) { style.break_after = bv } }
+        // `column` is a break-before / break-after value only (not page-break-*).
+        137 | 138 => { if css_parse_break_value(val) is .Some(bv) { if bv != BreakValue.Column || pid == 137 { style.break_before = bv } } }
+        139 | 140 => { if css_parse_break_value(val) is .Some(bv) { if bv != BreakValue.Column || pid == 139 { style.break_after = bv } } }
         141 | 142 => { if css_parse_break_value(val) is .Some(bv) { style.break_inside = bv } }
         143 => { if css_parse_i32(v_lower) is .Some(v) { if v >= 1 { style.orphans = v.to_u32() } } }
         144 => { if css_parse_i32(v_lower) is .Some(v) { if v >= 1 { style.widows = v.to_u32() } } }
@@ -5974,6 +5976,14 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         157 => css_apply_quotes(mut style, val)
         158 => { if css_parse_font_variant_numeric(v_lower, false) is .Some(nm) { style.font_numeric = nm } }
         159 => css_apply_font_feature_settings(mut style, val)
+        // Chrome's legacy aliases: `always` is a column break, `avoid` avoids one.
+        160 => match packed_str_idx(";auto;always;avoid;", v_lower) {
+            0 => style.break_before = BreakValue.Auto, 1 => style.break_before = BreakValue.Column, 2 => style.break_before = BreakValue.Avoid, _ => {}
+        }
+        161 => match packed_str_idx(";auto;always;avoid;", v_lower) {
+            0 => style.break_after = BreakValue.Auto, 1 => style.break_after = BreakValue.Column, 2 => style.break_after = BreakValue.Avoid, _ => {}
+        }
+        162 => match packed_str_idx(";auto;avoid;", v_lower) { 0 => style.break_inside = BreakValue.Auto, 1 => style.break_inside = BreakValue.Avoid, _ => {} }
         _ => {}
     }
 }

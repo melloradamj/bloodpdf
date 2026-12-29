@@ -2119,6 +2119,95 @@ test "layout multi-column right-to-left columns start at the right" {
     assert lt_approx(lt_must_id(lo, "p2").rect.x, mc.rect.x, 0.5)
 }
 
+test "layout multi-column table breaks between rows with its header and footer repeated in each column" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; }
+      table { border-collapse: collapse; }
+      td, th { padding: 0; }
+    </style></head><body>
+      <div id="mc"><table><thead><tr><th>HEAD</th></tr></thead><tfoot><tr><td>FOOT</td></tr></tfoot><tbody>
+        <tr id="r1"><td>r1</td></tr><tr><td>r2</td></tr><tr><td>r3</td></tr><tr id="r4"><td>r4</td></tr>
+        <tr id="r5"><td>r5</td></tr><tr><td>r6</td></tr><tr><td>r7</td></tr><tr id="r8"><td>r8</td></tr>
+      </tbody></table></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    // Like Blink: 10pt groups repeat in 60pt columns (at most a quarter of
+    // the height): HEAD r1-r4 FOOT | HEAD r5-r8 FOOT
+    assert lt_approx(mc.rect.h, 60.0, 0.1)
+    let r4 = lt_must_id(lo, "r4")
+    let r5 = lt_must_id(lo, "r5")
+    let r8 = lt_must_id(lo, "r8")
+    assert lt_approx(r4.rect.x, mc.rect.x, 0.5) && lt_approx(r4.rect.y, mc.rect.y + 40.0, 0.1)
+    assert lt_approx(r5.rect.x, mc.rect.x + 110.0, 0.5) && lt_approx(r5.rect.y, mc.rect.y + 10.0, 0.1)
+    assert lt_approx(r8.rect.y, mc.rect.y + 40.0, 0.1)
+    let runs: Vec<TextRun> = []
+    lt_collect_runs(mc, lo, mut runs)
+    let heads: Vec<f64> = []
+    let feet: Vec<f64> = []
+    for r in runs {
+        if r.text.contains("HEAD") { heads.push(r.x) }
+        if r.text.contains("FOOT") { feet.push(r.x) }
+    }
+    assert heads.len() == 2u64 && feet.len() == 2u64
+    assert std.f64.abs(heads[1] - heads[0]) > 100.0 && std.f64.abs(feet[1] - feet[0]) > 100.0
+}
+
+test "layout multi-column table header does not repeat in a column under four times its height" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; }
+      table { border-collapse: collapse; }
+      td, th { padding: 0; }
+    </style></head><body>
+      <div id="mc"><table><thead><tr><th>HEAD</th></tr></thead><tbody>
+        <tr><td>r1</td></tr><tr id="r2"><td>r2</td></tr><tr id="r3"><td>r3</td></tr>
+      </tbody></table></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    // HEAD r1 | r2 r3: a 20pt column is too low to repeat a 10pt header
+    assert lt_approx(mc.rect.h, 20.0, 0.1)
+    let r2 = lt_must_id(lo, "r2")
+    assert lt_approx(r2.rect.x, mc.rect.x + 110.0, 0.5) && lt_approx(r2.rect.y, mc.rect.y, 0.1)
+}
+
+test "layout multi-column forced column breaks keep the margins at the break" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; }
+      #mw { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; margin-top: 20pt; }
+      p { margin: 6pt 0; }
+      .b { break-before: column; }
+      .w { -webkit-column-break-before: always; }
+      .pg { page-break-before: column; }
+    </style></head><body>
+      <div id="mc"><p id="a">a1<br>a2</p><p id="b" class="b">b1<br>b2<br>b3<br>b4<br>b5</p></div>
+      <div id="mw"><p>w1<br>w2</p><p id="w" class="w">w3</p><p id="n" class="pg">w4</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    let b = lt_must_id(lo, "b")
+    // a1 a2 | b1-b5, the column after the break starting with b's top margin;
+    // the columns hold the margins at the break and at the end: 6+50+6
+    assert lt_approx(b.rect.x, mc.rect.x + 110.0, 0.5)
+    assert lt_approx(b.rect.y, mc.rect.y + 6.0, 0.1)
+    assert lt_approx(mc.rect.h, 62.0, 0.1)
+    // The legacy alias also breaks; page-break-before has no column value
+    let mw = lt_must_id(lo, "mw")
+    let w = lt_must_id(lo, "w")
+    let n = lt_must_id(lo, "n")
+    assert lt_approx(w.rect.x, mw.rect.x + 110.0, 0.5) && lt_approx(w.rect.y, mw.rect.y + 6.0, 0.1)
+    assert lt_approx(n.rect.x, mw.rect.x + 110.0, 0.5) && n.rect.y > w.rect.y + 5.0
+}
+
 test "layout wave2 aspect-ratio object-fit contain cover and background-image url" {
     let png_uri = lt_make_rgb_png_data_uri(4u32, 2u32) // 2:1 natural aspect ratio
     let html = """

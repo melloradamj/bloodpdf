@@ -1083,6 +1083,8 @@ pub enum BreakValue {
     Avoid
     Left
     Right
+    // `column`: a forced break inside a multi-column container, none elsewhere.
+    Column
 }
 
 @derive(Copy, Eq, Show)
@@ -3325,6 +3327,9 @@ pub struct MulticolInfo {
     pub orphans: u64
     pub widows: u64
     pub rtl: bool
+    // Forced column breaks leave content for a second row of columns: on a
+    // page that row starts on the next page, so pagination refragments it.
+    pub forced_rows: bool
 }
 
 pub fn LayoutExtra.empty() -> LayoutExtra {

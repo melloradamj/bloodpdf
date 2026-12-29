@@ -1529,6 +1529,9 @@ pub struct ComputedStyle {
     pub background_repeat: BackgroundRepeat
     pub vertical_align_offset: Length
     pub text_indent_pct: f64
+    // display: contents (with display Inline): the element makes no box of its own; the layout's
+    // DOM fixup lays its children out in its place (contents_fixup_dom)
+    pub display_contents: bool = false
 }
 
 pub fn ComputedStyle.default() -> ComputedStyle {
@@ -2279,6 +2282,18 @@ pub fn blink_clamp_line_width(w_pt: f64) -> f64 {
     } else {
         std.f64.floor(w_px + 1.0e-6) * 0.75
     }
+}
+
+// Chrome's print settings hold the paper size in whole points, rounded up
+// (A4 595.28 x 841.89 pt prints as 596 x 842): a page size given as a print
+// option, not by @page size, is laid out at that size.
+pub fn chrome_paper_pt(pt: f64) -> f64 {
+    std.f64.ceil(pt - 1.0e-6)
+}
+
+// Chrome writes the paper as the PDF /MediaBox at 300 dpi (596 pt -> 595.92).
+pub fn chrome_media_box_pt(pt: f64) -> f64 {
+    std.f64.floor(pt * (300.0 / 72.0) + 0.5) * (72.0 / 300.0)
 }
 
 // Blink LayoutUnit::FromFloatRound(px) quantized to 1/64 CSS px, returned in PDF points.

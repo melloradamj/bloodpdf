@@ -639,12 +639,45 @@ priv fn is_table_cell_node(dom: DomTree, node_id: u32, s: ComputedStyle) -> bool
         || dom.node_tag_is(node_id, "th")
 }
 
+// Where a table cell's extra height goes: below the content of top cells, above that of bottom
+// cells, around that of middle ones. Chrome prints cells with vertical-align: baseline (and the
+// values that act like it on cells: sub, super, lengths) like top ones: in its fragmented (print)
+// layout it does not move them down to the row baseline (but sizes the row for it, see
+// table_row_baseline_height).
 priv fn cell_valign_shift(va: VerticalAlign, extra_h: f64) -> f64 {
     match va {
-        VerticalAlign.Top => 0.0
+        VerticalAlign.Middle => extra_h * 0.5
         VerticalAlign.Bottom => extra_h
-        _ => extra_h * 0.5
+        _ => 0.0
     }
+}
+
+priv fn cell_valign_is_baseline(va: VerticalAlign) -> bool {
+    va != VerticalAlign.Top && va != VerticalAlign.Middle && va != VerticalAlign.Bottom
+}
+
+// CSS 2.1 §17.5.3: the baseline-aligned cells of a row put their first line (a cell without lines:
+// its content box bottom) on the row baseline, the lowest of them. Chrome's printed row is as tall
+// as that alignment needs even though it leaves the content at the cell tops. Returns that
+// height (0 when the row has no baseline cells).
+priv fn table_row_baseline_height(state: LayoutState, cells: [LayoutBox], infos: [TableCellInfo]) -> f64 {
+    let n = std.num.min(cells.len(), infos.len())
+    let row_bl = 0.0
+    let below = 0.0
+    for ci in 0..n {
+        if !cell_valign_is_baseline(infos[ci].vertical_align) || infos[ci].rowspan > 1u16 {
+            continue
+        }
+        let c = cells[ci]
+        let bl = if inline_atomic_first_baseline(c, state.edges, state.runs, 0u32) is .Some(y) {
+            y - c.rect.y
+        } else {
+            c.rect.h - box_padding(c, state.edges).bottom - box_border(c, state.edges).bottom
+        }
+        row_bl = std.f64.max(row_bl, bl)
+        below = std.f64.max(below, c.rect.h - bl)
+    }
+    row_bl + below
 }
 
 priv fn expand_cell_box_height(mut state: LayoutState, mut cell_box: LayoutBox, va: VerticalAlign, extra_h: f64) -> () {
@@ -2638,6 +2671,10 @@ priv struct InlineAtom {
     span_pad_right: f64
     span_pad_top: f64
     span_pad_bottom: f64
+    // horizontal margins of the inline boxes that start / end at this atom (CSS 2.1 §10.3.1:
+    // they apply to inline elements); outside the padding and background, never broken across
+    span_margin_left: f64 = 0.0
+    span_margin_right: f64 = 0.0
     // the source text when a Word draws other characters (synthesized small caps draw
     // capitals for lowercase letters); goes to the PDF text layer as /ActualText
     actual_text: str = ""
@@ -3481,6 +3518,7 @@ priv fn collect_inline_atoms_inner(
         }
     }
 
+    let first_atom = atoms.len()
     if state.styled.before_style_id(node_id).is_some() {
         push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, true, avail_w, avail_h, href)
     }
@@ -3500,10 +3538,34 @@ priv fn collect_inline_atoms_inner(
     if state.styled.after_style_id(node_id).is_some() {
         push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, false, avail_w, avail_h, href)
     }
+    add_inline_box_margins(mut atoms, first_atom, state.styled.pool.styles[sid.to_u64()], avail_w)
     if !bidi_close.is_empty() {
         push_bidi_ctrl_atom(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], bidi_close)
     }
     counters_exit_node(mut state, prev_cdepth)
+}
+
+// An inline element's left and right margins (auto is 0) go on the first and last atoms of its
+// content, so they take room in the line before and after it.
+priv fn add_inline_box_margins(mut atoms: Vec<InlineAtom>, first_atom: u64, s: ComputedStyle, cb_w: f64) -> () {
+    let ml = if s.margin_left.is_auto() { 0.0 } else { blink_layout_unit_signed_pt(s.margin_left.resolve(cb_w)) }
+    let mr = if s.margin_right.is_auto() { 0.0 } else { blink_layout_unit_signed_pt(s.margin_right.resolve(cb_w)) }
+    if ml == 0.0 && mr == 0.0 {
+        return
+    }
+    let first = first_atom
+    while first < atoms.len() && (atoms[first].kind is InlineAtomKind.SoftBreak) {
+        first = first + 1u64
+    }
+    if first >= atoms.len() {
+        return
+    }
+    let last = atoms.len() - 1u64
+    while last > first && (atoms[last].kind is InlineAtomKind.SoftBreak) {
+        last = last - 1u64
+    }
+    atoms[first].span_margin_left = atoms[first].span_margin_left + ml
+    atoms[last].span_margin_right = atoms[last].span_margin_right + mr
 }
 
 priv fn split_word_atom_at_width(
@@ -3534,7 +3596,7 @@ priv fn split_word_atom_at_width(
     }
 
     let pad_l = if atom.has_span_chrome { atom.span_pad_left } else { 0.0 }
-    let budget = avail_w - pad_l
+    let budget = avail_w - pad_l - atom.span_margin_left
     let split_k: u64 = 0
     if budget > 0.0 {
         let lo: u64 = 0
@@ -3571,10 +3633,12 @@ priv fn split_word_atom_at_width(
     left_atom.kind = InlineAtomKind.Word { text: left_text }
     left_atom.width = lw
     left_atom.span_pad_right = 0.0
+    left_atom.span_margin_right = 0.0
     let right_atom = atom.clone()
     right_atom.kind = InlineAtomKind.Word { text: right_text }
     right_atom.width = rw
     right_atom.span_pad_left = 0.0
+    right_atom.span_margin_left = 0.0
     .Some((move left_atom, move right_atom))
 }
 
@@ -3997,6 +4061,7 @@ priv fn layout_inline_atoms_floats_ex(
             }
 
             let item_w = a.width + boundary_kern + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
+                + a.span_margin_left + a.span_margin_right
             let is_break_all = a.props.word_break_all || bs_word_break_all
             let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap
 
@@ -4144,6 +4209,8 @@ priv fn layout_inline_atoms_floats_ex(
     let strut_bot = block_descent + strut_desc_lead
     let sub_shift_pt = bs_font_size * 0.2 + 0.75
     let super_shift_pt = -(bs_font_size / 3.0 + 0.75)
+    // vertical-align: middle puts a box's midpoint half the parent's x-height above the baseline
+    let parent_xh = fonts.ex_pt(block_font_id, bs_font_size)
 
     // UAX #9 §3.4: Resolve paragraph-level BiDi embedding levels ONCE before line-level L1/L2
     let any_para_bidi = is_rtl || bs_bidi_override
@@ -4218,7 +4285,7 @@ priv fn layout_inline_atoms_floats_ex(
             let a = atoms[k]
             if a.kind is InlineAtomKind.SoftBreak { continue }
             let pad_h = if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 }
-            line_w = line_w + a.width + pad_h
+            line_w = line_w + a.width + pad_h + a.span_margin_left + a.span_margin_right
             let a_is_atomic = a.kind is InlineAtomKind.AtomicBox { .. }
             let (a_asc_lead, a_desc_lead) = if a_is_atomic {
                 let half = (a.line_height - (a.ascent + a.descent)) * 0.5
@@ -4240,6 +4307,8 @@ priv fn layout_inline_atoms_floats_ex(
                         any_sub_sup = true
                         sub_shift_pt
                     }
+                    // Blink: the midpoint of the box with its (possibly uneven) half-leadings
+                    VerticalAlign.Middle => ((a_top - a_bot) - parent_xh) * 0.5
                     _ => 0.0
                 }
                 if !a.props.vertical_align_offset.is_auto() {
@@ -4303,6 +4372,7 @@ priv fn layout_inline_atoms_floats_ex(
             avail_line_w
             max_width
             bs_font_size
+            parent_xh
             sub_shift_pt
             super_shift_pt
             line_has_sub_sup
@@ -4340,9 +4410,11 @@ priv fn layout_inline_atoms_floats_ex(
 
             while k < le {
                 let a = atoms[k]
+                pen_x = pen_x + a.span_margin_left
                 match a.kind {
                     InlineAtomKind.AtomicBox { .. } => {
                         pen_x = emit_atomic_inline_atom(mut state, a, pen_x, emit_ctx, mut line_children)
+                            + a.span_margin_right
                         k = k + 1u64
                     }
                     InlineAtomKind.HardBreak | InlineAtomKind.SoftBreak => {
@@ -4367,12 +4439,17 @@ priv fn layout_inline_atoms_floats_ex(
                         let act = ""
                         let has_act = false
                         let seg_pen_x = run_start_x + (if run_chrome { run_pad_l } else { 0.0 })
+                        let run_first_k = k
 
                         while k < le {
                             let cur = atoms[k]
                             if cur.kind is InlineAtomKind.SoftBreak {
                                 k = k + 1u64
                                 continue
+                            }
+                            // an inline box's margin ends or starts here: the run stops at it
+                            if k > run_first_k && (cur.span_margin_left != 0.0 || atoms[k - 1u64].span_margin_right != 0.0) {
+                                break
                             }
                             if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome) {
                                 break
@@ -4506,6 +4583,9 @@ priv fn layout_inline_atoms_floats_ex(
                                 _ => ()
                             }
                         }
+                        if k > run_first_k {
+                            pen_x = pen_x + atoms[k - 1u64].span_margin_right
+                        }
                     }
                 }
             }
@@ -4564,6 +4644,7 @@ priv struct LineEmitCtx {
     avail_line_w: f64
     max_width: f64
     bs_font_size: f64
+    parent_xh: f64
     sub_shift_pt: f64
     super_shift_pt: f64
     line_has_sub_sup: bool
@@ -4619,6 +4700,13 @@ priv fn apply_run_text_shadow(mut state: LayoutState, r_idx: u32, shadow_sid: u3
     state.runs.set_run_shadows(r_idx, sh.view_of())
 }
 
+priv fn push_bidi_margin_gap(mut items: Vec<BidiVisItem>, mut owns: Vec<(bool, bool)>, level: u8, width: f64) -> () {
+    if width != 0.0 {
+        items.push(BidiVisItem { level, kind: BidiVisItemKind.Gap { width } })
+        owns.push((false, false))
+    }
+}
+
 priv fn same_inline_atom_group(
     cur: InlineAtom,
     run_font: u32,
@@ -4653,7 +4741,7 @@ priv fn emit_atomic_inline_atom(
         let box_x = pen_x + abm.left
         let box_y = match a.props.vertical_align {
             VerticalAlign.Top => ctx.cur_y + abm.top
-            VerticalAlign.Middle => ctx.cur_y + (ctx.line_h - ab.rect.h) * 0.5
+            VerticalAlign.Middle => ctx.baseline_y - (a.ascent + a.descent + ctx.parent_xh) * 0.5 + abm.top
             VerticalAlign.Bottom => ctx.cur_y + ctx.line_h - ab.rect.h - abm.bottom
             _ => ctx.baseline_y - baseline_offset + abm.top
         }
@@ -4678,13 +4766,13 @@ priv fn compute_span_y_offset(
     ctx: LineEmitCtx,
 ) -> f64 {
     let (span_asc_lead, span_desc_lead) = blink_leading_space(is_ttf, run_lh, span_ascent, span_descent)
-    let parent_xh = ctx.bs_font_size * 0.52
+    let parent_xh = ctx.parent_xh
     let y_off = match run_props.vertical_align {
         VerticalAlign.Super => ctx.super_shift_pt
         VerticalAlign.Sub => ctx.sub_shift_pt
         VerticalAlign.Top => (ctx.cur_y + span_asc_lead + span_ascent) - ctx.baseline_y
         VerticalAlign.Bottom => (ctx.cur_y + ctx.line_h - span_desc_lead - span_descent) - ctx.baseline_y
-        VerticalAlign.Middle => ((span_ascent - span_descent) - parent_xh) * 0.5
+        VerticalAlign.Middle => (((span_ascent + span_asc_lead) - (span_descent + span_desc_lead)) - parent_xh) * 0.5
         VerticalAlign.Baseline => 0.0
     }
     if !run_props.vertical_align_offset.is_auto() {
@@ -5024,15 +5112,22 @@ priv fn emit_bidi_line_atoms(
     while si < sn {
         let sg = segs[si]
         let a = atoms[sg.atom_idx]
+        // inline box margins: gaps before its first and after its last atom
+        if sg.byte_start == 0u64 && a.span_margin_left != 0.0 {
+            vis_items.push(BidiVisItem { level: sg.level, kind: BidiVisItemKind.Gap { width: a.span_margin_left } })
+            vis_owns.push((false, false))
+        }
         if a.kind is InlineAtomKind.AtomicBox { .. } {
             vis_items.push(BidiVisItem { level: sg.level, kind: BidiVisItemKind.Atomic { atom_idx: sg.atom_idx } })
             vis_owns.push((false, false))
+            push_bidi_margin_gap(mut vis_items, mut vis_owns, sg.level, a.span_margin_right)
             si = si + 1u64
             continue
         }
         if extra_space_w > 0.0 && (a.kind is InlineAtomKind.Space { .. }) && !a.has_span_chrome {
             vis_items.push(BidiVisItem { level: sg.level, kind: BidiVisItemKind.Gap { width: a.width + extra_space_w } })
             vis_owns.push((false, false))
+            push_bidi_margin_gap(mut vis_items, mut vis_owns, sg.level, a.span_margin_right)
             si = si + 1u64
             continue
         }
@@ -5051,11 +5146,14 @@ priv fn emit_bidi_line_atoms(
         let est_w = 0.0
         let own_s = run_pad_l > 0.0
         let own_e = false
+        let run_first_si = si
+        let run_mr = 0.0
 
         while si < sn {
             let cs = segs[si]
             if cs.level != run_lv { break }
             let cur = atoms[cs.atom_idx]
+            if si > run_first_si && cs.byte_start == 0u64 && cur.span_margin_left != 0.0 { break }
             if cur.kind is InlineAtomKind.AtomicBox { .. } { break }
             if extra_space_w > 0.0 && (cur.kind is InlineAtomKind.Space { .. }) && !cur.has_span_chrome {
                 break
@@ -5082,6 +5180,10 @@ priv fn emit_bidi_line_atoms(
                         own_e = true
                     }
                     si = si + 1u64
+                    if cs.byte_end == text.len() && cur.span_margin_right != 0.0 {
+                        run_mr = cur.span_margin_right
+                        break
+                    }
                     if run_chrome && seg_pr > 0.0 {
                         break
                     }
@@ -5111,6 +5213,7 @@ priv fn emit_bidi_line_atoms(
             })
             vis_owns.push((own_s, own_e))
         }
+        push_bidi_margin_gap(mut vis_items, mut vis_owns, run_lv, run_mr)
     }
 
     // UAX #9 Rule L2: reorder item indices visually from dynamic max_lv down to 1
@@ -9497,13 +9600,25 @@ priv fn layout_flex_box_impl(
     }
     let cross_start = 0.0
     let extra_cross_gap = 0.0
-    if n_lines == 1u64 {
+    if n_lines == 1u64 && s_flex_wrap == FlexWrap.Nowrap {
         if container_cross_avail is .Some(cca) {
-            line_cross_sizes[0] = std.f64.max(line_cross_sizes[0], cca)
+            // Flexbox §9.4 step 15: a single-line container's line is exactly its inner cross
+            // size, so taller items overflow it (flex-end ones at the top)
+            line_cross_sizes[0] = cca
         }
-    } else if n_lines > 1u64 {
+    } else if n_lines >= 1u64 {
+        // A multi-line container (flex-wrap), even with one line, places its lines by align-content
         if container_cross_avail is .Some(cca) {
             let free_cross = std.f64.max(0.0, cca - sum_lines_cross)
+            // Lines taller than the container overflow it (Flexbox §8.4): at its end for flex-end,
+            // on both sides for center, and at its start otherwise (space-around and
+            // space-evenly fall back to safe centering, like Chrome).
+            let over = std.f64.min(0.0, cca - sum_lines_cross)
+            cross_start = match s_align_content {
+                AlignContent.FlexEnd => over
+                AlignContent.Center => over * 0.5
+                _ => 0.0
+            }
             match s_align_content {
                 AlignContent.Stretch => {
                     let add = free_cross / n_lines.to_f64()
@@ -9512,17 +9627,19 @@ priv fn layout_flex_box_impl(
                     }
                 }
                 AlignContent.FlexStart => ()
-                AlignContent.FlexEnd => { cross_start = free_cross }
-                AlignContent.Center => { cross_start = free_cross * 0.5 }
-                AlignContent.SpaceBetween => { extra_cross_gap = free_cross / (n_lines - 1u64).to_f64() }
+                AlignContent.FlexEnd => { cross_start = cross_start + free_cross }
+                AlignContent.Center => { cross_start = cross_start + free_cross * 0.5 }
+                AlignContent.SpaceBetween => {
+                    if n_lines > 1u64 { extra_cross_gap = free_cross / (n_lines - 1u64).to_f64() }
+                }
                 AlignContent.SpaceAround => {
                     let per = free_cross / n_lines.to_f64()
-                    cross_start = per * 0.5
+                    cross_start = cross_start + per * 0.5
                     extra_cross_gap = per
                 }
                 AlignContent.SpaceEvenly => {
                     let per = free_cross / (n_lines + 1u64).to_f64()
-                    cross_start = per
+                    cross_start = cross_start + per
                     extra_cross_gap = per
                 }
             }
@@ -9594,7 +9711,17 @@ priv fn layout_flex_box_impl(
                 let mt_auto = its.margin_top.is_auto()
                 let mb_auto = its.margin_bottom.is_auto()
                 if !mt_auto && !mb_auto && eff_align == AlignItems.Stretch && its.height.is_auto() {
-                    stretch_box_height(mut state, mut b, std.f64.max(b.rect.h, line_cross - bm.top - bm.bottom))
+                    // Flexbox §9.4 step 11: the item takes the line's cross size, even when its
+                    // content is taller (that overflows); a min-height keeps its laid-out size
+                    let stretch_h = line_cross - bm.top - bm.bottom
+                    let floor_h = if its.min_height.resolve_opt(child_avail_h).is_some() {
+                        b.rect.h
+                    } else {
+                        let bp = box_padding(b, state.edges)
+                        let bb = box_border(b, state.edges)
+                        bp.top + bp.bottom + bb.top + bb.bottom
+                    }
+                    stretch_box_height(mut state, mut b, std.f64.max(floor_h, stretch_h))
                 }
                 let cross_off = if !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
                     std.f64.max(bm.top, max_baseline - flex_first_baseline_offset(b, state.runs))
@@ -12538,6 +12665,7 @@ priv fn layout_table_single_row_placed(
         tbl_bt, tbl_bb, tbl_bl, tbl_br, avail_h, inherited_href, mut cell_style_cache,
     )
     let tr_sid = state.styled.node_style_id(tr.node_id)
+    let cur_rh = std.f64.max(cur_rh, table_row_baseline_height(state, cells_out.view_of(), tr.cells.view_of()))
     for ci in 0..cells_out.len() {
         place_aligned_table_cell(mut state, mut cells_out[ci], tr.cells[ci], num_cols, col_x, is_rtl, cur_rh, row_y)
     }
@@ -13284,7 +13412,7 @@ priv fn layout_table_section(
             has_prev_sec, has_next_sec, prev_sec_bot, next_sec_top,
             tbl_bt, tbl_bb, tbl_bl, tbl_br, avail_h, inherited_href, mut cell_style_cache,
         )
-        row_h[ri] = cur_rh
+        row_h[ri] = std.f64.max(cur_rh, table_row_baseline_height(state, cells_out.view_of(), sec.rows[ri].cells.view_of()))
         row_cell_boxes.push(move cells_out)
     }
 
@@ -13983,6 +14111,84 @@ priv fn anon_fix_children(
     changed
 }
 
+// display: contents (CSS Display 3 §2.5): the element makes no box and its children are laid out
+// in its place. An element holding only inline-level content becomes a bare inline (its inherited
+// properties only: no margins, padding, borders or background), which keeps the styles its text
+// inherits. One with block-level children, or in a flex, grid or table container (whose children
+// become items, cells...), is taken out of the tree with its children moved up into its parent;
+// text directly inside it then takes the parent's style, and its ::before / ::after are dropped.
+priv fn contents_fixup_dom(mut dom: DomTree, mut styled: StyledTree, mut undo: AnonFixupUndo, first_parent: u64) -> () {
+    let i: u64 = first_parent
+    while i < dom.nodes.len() {
+        let n = dom.nodes[i]
+        let id = i.to_u32()
+        i = i + 1u64
+        if n.kind != NodeKind.Element || n.is_svg || n.parent == DOM_NONE || id.to_u64() >= styled.node_style.len() {
+            continue
+        }
+        let sid = styled.node_style_id(id)
+        if !styled.pool.styles[sid.to_u64()].display_contents {
+            continue
+        }
+        let p = n.parent
+        let pd = styled.pool.styles[styled.node_style_id(p).to_u64()].display
+        let p_items = pd == Display.Flex || pd == Display.InlineFlex || pd == Display.Grid || pd == Display.InlineGrid
+            || anon_context_of(pd) != ANON_CTX_NONE && anon_context_of(pd) != ANON_CTX_FLOW
+        let has_block_child = false
+        let c = n.first_child
+        while c != DOM_NONE {
+            let cn = dom.nodes[c.to_u64()]
+            if cn.kind == NodeKind.Element && c.to_u64() < styled.node_style.len() {
+                let cs = styled.pool.styles[styled.node_style_id(c).to_u64()]
+                if cs.display != Display.None && !cs.display_contents && !is_inline_level_display(cs.display) {
+                    has_block_child = true
+                    break
+                }
+            }
+            c = cn.next_sibling
+        }
+        if !p_items && !has_block_child {
+            let bare = css_inherit_from(styled.pool.styles[sid.to_u64()])
+            undo.saved_styles.push((id, sid))
+            styled.node_style[id.to_u64()] = styled.pool.intern(move bare)
+            continue
+        }
+        // Unlink the element and put its children where it was.
+        let prev = {
+            let pc = dom.nodes[p.to_u64()].first_child
+            let pv = DOM_NONE
+            while pc != DOM_NONE && pc != id {
+                pv = pc
+                pc = dom.nodes[pc.to_u64()].next_sibling
+            }
+            pv
+        }
+        let first = n.first_child
+        let after = n.next_sibling
+        let head = if first != DOM_NONE { first } else { after }
+        if prev == DOM_NONE {
+            anon_save_node(mut undo, dom, p)
+            dom.nodes[p.to_u64()].first_child = head
+        } else {
+            anon_save_node(mut undo, dom, prev)
+            dom.nodes[prev.to_u64()].next_sibling = head
+        }
+        let k = first
+        while k != DOM_NONE {
+            anon_save_node(mut undo, dom, k)
+            dom.nodes[k.to_u64()].parent = p
+            let nx = dom.nodes[k.to_u64()].next_sibling
+            if nx == DOM_NONE {
+                dom.nodes[k.to_u64()].next_sibling = after
+            }
+            k = nx
+        }
+        anon_save_node(mut undo, dom, id)
+        dom.nodes[id.to_u64()].first_child = DOM_NONE
+        dom.nodes[id.to_u64()].next_sibling = DOM_NONE
+    }
+}
+
 // Runs the fixup over the whole DOM. The new wrappers are appended to `dom.nodes`, so the
 // loop reaches them too (an anonymous row gets its anonymous cells). The returned record can
 // undo the change (needed when the DOM goes back to the streaming parser). Only parents from
@@ -13997,6 +14203,7 @@ priv fn anon_fixup_dom(mut dom: DomTree, mut styled: StyledTree, first_parent: u
         saved_before: []
         saved_after: []
     }
+    contents_fixup_dom(mut dom, mut styled, mut undo, first_parent)
     let style_cache = Map.new<u64, u32>()
     let has_pseudos = !styled.before_styles.is_empty() || !styled.after_styles.is_empty()
     let anon_tag: u16 = 0u16

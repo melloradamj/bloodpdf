@@ -520,13 +520,14 @@ test "engine landscape vs portrait MediaBox dimensions" {
     let opts_p = RenderOptions.default()
     opts_p.compress = false
     let res_p = render_html_to_pdf(html, opts_p)
-    assert engine_test_bytes_contains_ascii(res_p.pdf_bytes.view_of(), "/MediaBox [0 0 595.28 841.89]")
+    // A4 from the print options is Chrome's 596 x 842 pt paper, written at 300 dpi
+    assert engine_test_bytes_contains_ascii(res_p.pdf_bytes.view_of(), "/MediaBox [0 0 595.92 841.92]")
 
     let opts_l = RenderOptions.default()
     opts_l.landscape = true
     opts_l.compress = false
     let res_l = render_html_to_pdf(html, opts_l)
-    assert engine_test_bytes_contains_ascii(res_l.pdf_bytes.view_of(), "/MediaBox [0 0 841.89 595.28]")
+    assert engine_test_bytes_contains_ascii(res_l.pdf_bytes.view_of(), "/MediaBox [0 0 841.92 595.92]")
 
     let html_css_land = "<!doctype html><html><head><style>@page { size: A4 landscape; }</style></head><body><p>CSS Land</p></body></html>"
     let res_cl = render_html_to_pdf(html_css_land, opts_p)
@@ -545,14 +546,26 @@ test "engine custom RenderOptions margins are applied and overridden by @page" {
     let html_no_at = "<!doctype html><html><head><style>body { margin: 0; } #box { width: 50pt; height: 20pt; background: #111111; }</style></head><body><div id=\"box\"></div></body></html>"
     let r_opt = render_html_to_pdf(html_no_at, opts)
     // Blink ToPixelSnappedRect snaps margins & box edges to integer CSS px:
-    // x=100pt->133px (99.75pt), x+w=149.75pt->200px (150pt, w=50.25pt); y=99.75pt, y+h=119.75pt->160px (120pt, h=20.25pt); PDF y = 841.89 - 120 = 721.89
-    assert engine_test_bytes_contains_ascii(r_opt.pdf_bytes.view_of(), "99.75 721.89 50.25 20.25 re")
+    // x=100pt->133px (99.75pt), x+w=149.75pt->200px (150pt, w=50.25pt); y=99.75pt, y+h=119.75pt->160px (120pt, h=20.25pt); PDF y = 841.92 - 120 = 721.92
+    assert engine_test_bytes_contains_ascii(r_opt.pdf_bytes.view_of(), "99.75 721.92 50.25 20.25 re")
 
     // 2. With @page { margin: 20pt; }, @page overrides custom RenderOptions margins (300-DPI A4 H=841.92pt)!
     let html_with_at = "<!doctype html><html><head><style>@page { margin: 20pt; } body { margin: 0; } #box { width: 50pt; height: 20pt; background: #111111; }</style></head><body><div id=\"box\"></div></body></html>"
     let r_at = render_html_to_pdf(html_with_at, opts)
     // Blink snaps 20pt->27px (20.25pt), x+w=70.25pt->94px (70.5pt, w=50.25pt), y+h=40.25pt->54px (40.5pt, h=20.25pt); PDF y = 841.92 - 40.5 = 801.42
     assert engine_test_bytes_contains_ascii(r_at.pdf_bytes.view_of(), "20.25 801.42 50.25 20.25 re")
+}
+
+test "engine lays out an A4 print-option page at Chrome's 596pt paper width" {
+    // Chrome holds the print paper in whole points (A4: 596 x 842). With 37px
+    // margins the page area is ceil(794.67 - 74) = 721px (540.75pt), not the
+    // 720px that the ISO 595.28pt width would give.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><head><style>@page { margin: 37px } body { margin: 0 }</style></head><body><div style=\"height:10px;background:#111\"></div></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "27.75 806.67 540.75 7.5 re")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/MediaBox [0 0 595.92 841.92]")
 }
 
 test "engine strict byte-for-byte determinism across 3 complex multi-page runs" {
@@ -1152,9 +1165,10 @@ test "engine small-caps keeps the source letters in the text layer and text-shad
 }
 
 test "engine shrinks a document wider than the page to fit, like Chrome printing" {
-    // Default page: A4, 42.52pt margins, page area 681px (510.75pt) wide. A
-    // 1000px box after the 8px body margin makes the document 1008px wide:
-    // Chrome lays it out again 1008/681 times wider and draws it at 68%.
+    // Default page: A4 (Chrome's 596pt paper), 42.52pt margins, page area
+    // 682px (511.5pt) wide. A 1000px box after the 8px body margin makes the
+    // document 1008px wide: Chrome lays it out again 1008/682 times wider and
+    // draws it at 68%.
     let html = "<html><body><div style=\"width:1000px;height:20px;background:#ccc;text-align:right\"><a href=\"https://x.test/\">link</a></div><p>Hello</p></body></html>"
     let opts = RenderOptions.default()
     opts.compress = false
@@ -1162,11 +1176,11 @@ test "engine shrinks a document wider than the page to fit, like Chrome printing
     assert res.page_count == 1u32
     assert res.warnings.len() == 1u64
     assert res.warnings[0] == "content wider than page: shrunk to 68%"
-    // The page content is drawn scaled (0.675595 = 510.75 / 756) and clipped to the page area.
-    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "q\n0.675595 0 0 0.675595 ")
+    // The page content is drawn scaled (0.676587 = 511.5 / 756) and clipped to the page area.
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "q\n0.676587 0 0 0.676587 ")
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " re\nW n\n")
     // The link at the box's right end is moved with the content, onto the page.
-    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/Rect [541.339 ")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/Rect [542.071 ")
 
     // Content that fits is not touched.
     let fits = render_html_to_pdf("<html><body><div style=\"width:600px;height:20px\"></div><p>Hello</p></body></html>", opts)

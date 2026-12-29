@@ -4119,3 +4119,129 @@ test "layout width 100 percent table rows stay inside the table with border-spac
     assert lt_approx(lt_must_id(lo2, "t2").rect.w, 400.0, 0.01)
     assert lt_approx(lt_must_id(lo2, "t3").rect.w, 112.0, 0.01)
 }
+
+test "layout list markers use the font's tabular digits like Chrome's ::marker" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: TnumSynth; font-size: 10pt; }
+      .c li::marker { content: counter(list-item) ") "; }
+    </style></head><body>
+      <ol><li id="a">2</li><li id="b">2</li></ol>
+      <ol class="c"><li id="c">2</li><li id="d">2</li></ol>
+    </body></html>
+    """
+    let dom = parse_html(html)
+    let (sh, _ord) = parse_stylesheet_with_order_vp(dom.styles[0], 1000u32, 400.0, 600.0)
+    let sheets: Vec<Stylesheet> = [move sh]
+    let styled = compute_styles(dom, merge_stylesheets(sheets), 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: "TnumSynth", weight: 400, style: FontStyle.Normal, data: font_test_build_tnum_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let lo = layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+    // '1' is 300/1000 em wide and '2' 600/1000, but the tabular '1' is 600/1000: "1. " and "2. "
+    // (and "1) " / "2) ") are as wide, so the markers start at the same x
+    for pair in [("a", "b"), ("c", "d")] {
+        let ra = lt_runs(lt_must_id(lo, pair.0), lo)
+        let rb = lt_runs(lt_must_id(lo, pair.1), lo)
+        assert !ra.is_empty() && !rb.is_empty()
+        let ma = ra[ra.len() - 1u64]
+        let mb = rb[rb.len() - 1u64]
+        assert lt_approx(ma.width, mb.width, 0.01)
+        assert lt_approx(ma.x, mb.x, 0.01)
+    }
+}
+
+test "layout counter-increment without counter-reset counts on following siblings like Chrome" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      h3 { counter-increment: s; }
+      h3::before { content: counter(s, lower-alpha) ") "; }
+      .r { counter-reset: s 10; }
+      li { display: block; counter-increment: it; }
+      li::before { content: counters(it, ".") " "; }
+      h2 { counter-reset: h3c; counter-increment: h2c; }
+      h4 { counter-increment: h3c; }
+      h4::before { content: counter(h2c) "." counter(h3c) " "; }
+    </style></head><body>
+      <div><h3 id="c">x</h3><h3 id="d">x</h3></div>
+      <h3 id="a">x</h3><h3 id="b">x</h3>
+      <p class="r">reset</p><h3 id="f">x</h3>
+      <ul><li id="l1">x</li><li>x<ul><li id="l2">x</li></ul></li><li id="l3">x</li></ul>
+      <h2>A</h2><h4 id="m1">x</h4><h4 id="m2">x</h4>
+      <section><h2>B</h2><h4 id="m3">x</h4></section>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    // The first h3 instantiates `s` for itself and its following siblings; the counter of the
+    // h3s inside the div ends with the div
+    assert lt_text_of(lo, "c").starts_with("a) ")
+    assert lt_text_of(lo, "d").starts_with("b) ")
+    assert lt_text_of(lo, "a").starts_with("a) ")
+    assert lt_text_of(lo, "b").starts_with("b) ")
+    // A later sibling's counter-reset replaces the siblings' counter
+    assert lt_text_of(lo, "f").starts_with("k) ")
+    // counters() without counter-reset: one flat counter (Chrome: 1, 2, 3, 4, 5)
+    assert lt_text_of(lo, "l1").starts_with("1 ")
+    assert lt_text_of(lo, "l2").starts_with("3 ")
+    assert lt_text_of(lo, "l3").starts_with("4 ")
+    // A counter-reset when an outer counter of that name exists stays inside its element: the
+    // h4 after the nested h2 keeps counting the outer h3c (Chrome: 1.1, 1.2, 2.3)
+    assert lt_text_of(lo, "m1").starts_with("1.1 ")
+    assert lt_text_of(lo, "m2").starts_with("1.2 ")
+    assert lt_text_of(lo, "m3").starts_with("2.3 ")
+}
+
+test "layout float after inline text sits on that line when it fits like Chrome" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      p { width: 300pt; margin: 0 0 20pt 0; }
+      .l { float: left; width: 50pt; height: 20pt; }
+      .r { float: right; width: 40pt; height: 20pt; }
+      .w { float: left; width: 280pt; height: 20pt; }
+      .s { float: left; width: 60pt; height: 30pt; }
+    </style></head><body>
+      <p id="p1">Some text <span id="f1" class="l"></span> more text</p>
+      <p id="p2">Some text <span id="f2" class="r"></span> more text</p>
+      <p id="p3">Some words here <span id="f3" class="w"></span> more text</p>
+      <p id="p4">Some text more text</p>
+      <p id="p5">Some text <span> more</span> text</p>
+      <p id="p6">Words<span class="s"></span><span class="s"></span><span class="s"></span><span class="s"></span><span id="f6" class="s"></span> rest of the words wrap here</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    // CSS 2.1 §9.5.1: a float met after "Some text " goes to the top of that line when it fits beside
+    // it, and the line's text moves aside
+    let p1 = lt_must_id(lo, "p1")
+    let f1 = lt_must_id(lo, "f1")
+    assert lt_approx(f1.rect.y, p1.rect.y, 0.01)
+    assert lt_approx(f1.rect.x, p1.rect.x, 0.01)
+    let .Some(x1) = lt_run_x_with(p1, lo, "Some") else {
+        assert false
+        return
+    }
+    assert lt_approx(x1, p1.rect.x + 50.0, 0.01)
+    let p2 = lt_must_id(lo, "p2")
+    let f2 = lt_must_id(lo, "f2")
+    assert lt_approx(f2.rect.y, p2.rect.y, 0.01)
+    assert lt_approx(f2.rect.x, p2.rect.x + 260.0, 0.01)
+    // A float that does not fit beside the line's content goes below that line
+    let p3 = lt_must_id(lo, "p3")
+    let f3 = lt_must_id(lo, "f3")
+    assert f3.rect.y > p3.rect.y + 10.0
+    assert lt_approx(f3.rect.x, p3.rect.x, 0.01)
+    // The space before and the space after an inline boundary collapse into one
+    assert lt_approx(lt_runs_width(lt_must_id(lo, "p5"), lo), lt_runs_width(lt_must_id(lo, "p4"), lo), 0.01)
+    // Four floats fit beside "Words"; the fifth goes below that line, at the right; the next line
+    // then finds no room until it is below all of them
+    let p6 = lt_must_id(lo, "p6")
+    let f6 = lt_must_id(lo, "f6")
+    assert f6.rect.y > p6.rect.y + 5.0
+    assert lt_approx(f6.rect.x, p6.rect.x + 240.0, 0.01)
+    let lines6: Vec<Rect> = []
+    lt_collect_lines(p6, mut lines6)
+    assert lines6.len() >= 2u64
+    assert lines6[lines6.len() - 1u64].y >= f6.rect.y + f6.rect.h - 0.01
+}

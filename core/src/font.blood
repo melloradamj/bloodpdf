@@ -2670,6 +2670,13 @@ priv struct RegisteredTtf {
     multi_strs: Vec<str>
     multi_idx: Map<str, u32>
     used: bool
+    // OpenType 'tnum' digits (FontRegistry.set_tabular_nums): 0 = not looked up yet, 1 = the font
+    // has none, 2 = tnum_swap holds them; tnum_swap is 30 u16 for '0'..'9' (glyph ids, advances
+    // per 1000 em, subset glyph ids) and trades places with the ASCII caches while tnum_on
+    tnum_state: u8 = 0u8
+    tnum_on: bool = false
+    tnum_swap: Vec<u16> = []
+    tnum_kern_stash: Vec<i16> = []
 }
 
 pub struct FontRegistry {
@@ -2855,6 +2862,107 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
     id
 }
 
+// The glyphs the font's OpenType 'tnum' feature (GSUB single substitution, LookupType 1 or an
+// Extension to it) gives the ASCII digits '0'..'9', or [] when it changes none of them.
+priv fn font_tnum_digit_gids(ttf: ParsedTrueType) -> Vec<u16> {
+    let none: Vec<u16> = []
+    let b = ttf.raw_bytes.view_of()
+    let g_off = ttf.gsub_offset.to_u64()
+    let g_end = g_off + ttf.gsub_length.to_u64()
+    if g_off == 0 || g_off + 10 > g_end || g_end > b.len() || ttf.ascii_gid.len() < 58 { return none }
+    let fl = g_off + font_u16_be(b, g_off + 6).to_u64()
+    let ll = g_off + font_u16_be(b, g_off + 8).to_u64()
+    if ll + 2 > g_end { return none }
+    let total_l = font_u16_be(b, ll).to_u64()
+    let tnum_tag: [u32; 1] = [font_tag(116, 110, 117, 109)] // 'tnum'
+    let lookups = font_collect_ot_lookups(b, fl, g_end, tnum_tag)
+    if lookups.is_empty() { return none }
+    let gids: Vec<u16> = []
+    for d in 48u64..58u64 { gids.push(ttf.ascii_gid[d]) }
+    let changed = false
+    for k in 0..lookups.len() {
+        let lidx = lookups[k].0.to_u64()
+        if lidx >= total_l || ll + 4 + lidx * 2 > g_end { continue }
+        let lo = ll + font_u16_be(b, ll + 2 + lidx * 2).to_u64()
+        if lo + 6 > g_end { continue }
+        let ltype = font_u16_be(b, lo)
+        let sc = font_u16_be(b, lo + 4).to_u64()
+        if lo + 6 + sc * 2 > g_end { continue }
+        for d in 0u64..10u64 {
+            let g = gids[d]
+            if g == 0u16 { continue }
+            for si in 0..sc {
+                let (eff, so) = ot_unwrap_ext(b, g_end, 7u16, ltype, lo + font_u16_be(b, lo + 6 + si * 2).to_u64())
+                if eff != 1 || so + 6 > g_end { continue }
+                let fmt = font_u16_be(b, so)
+                if gpos_raw_coverage_index(b, so + font_u16_be(b, so + 2).to_u64(), g_end, g) is .Some(ci) {
+                    let ng: u16 = if fmt == 1 {
+                        ((g.to_i32() + font_i16_be(b, so + 4).to_i32()) & 0xFFFF).to_u16()
+                    } else if fmt == 2 && ci.to_u64() < font_u16_be(b, so + 4).to_u64() && so + 8 + ci.to_u64() * 2 <= g_end {
+                        font_u16_be(b, so + 6 + ci.to_u64() * 2)
+                    } else {
+                        g
+                    }
+                    if ng != g && ng < ttf.num_glyphs {
+                        gids[d] = ng
+                        changed = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if changed { gids } else { none }
+}
+
+// font-variant-numeric: tabular-nums (Chrome's UA style gives it to ::marker): while on, the TrueType
+// font's ASCII digits measure and shape as its OpenType 'tnum' glyphs. It swaps the digits' entries of
+// the ASCII caches with the tabular ones (and parks the ASCII pair-kerning cache, so kerning is looked
+// up by glyph), so measure_text and shape_run_into need no extra argument. Returns whether the state
+// changed: a font without 'tnum' glyphs (or a standard 14 font) keeps its digits and returns false.
+pub fn FontRegistry.set_tabular_nums(mut reg: FontRegistry, font_id: u32, on: bool) -> bool {
+    if font_id < 14 || (font_id - 14).to_u64() >= reg.ttfs.len() {
+        return false
+    }
+    let idx = (font_id - 14).to_u64()
+    if reg.ttfs[idx].tnum_on == on {
+        return false
+    }
+    if reg.ttfs[idx].tnum_state == 0u8 {
+        let gids = font_tnum_digit_gids(reg.ttfs[idx].ttf)
+        if gids.is_empty() {
+            reg.ttfs[idx].tnum_state = 1u8
+        } else {
+            let sw: Vec<u16> = Vec.with_capacity<u16>(30)
+            for d in 0u64..10u64 { sw.push(gids[d]) }
+            for d in 0u64..10u64 { sw.push(ttf_glyph_advance_1000(reg.ttfs[idx].ttf, gids[d])) }
+            for _ in 0u64..10u64 { sw.push(0u16) }
+            reg.ttfs[idx].tnum_swap = move sw
+            reg.ttfs[idx].tnum_state = 2u8
+        }
+    }
+    if reg.ttfs[idx].tnum_state != 2u8 {
+        return false
+    }
+    for d in 0u64..10u64 {
+        let c = 48u64 + d
+        let g = reg.ttfs[idx].ttf.ascii_gid[c]
+        reg.ttfs[idx].ttf.ascii_gid[c] = reg.ttfs[idx].tnum_swap[d]
+        reg.ttfs[idx].tnum_swap[d] = g
+        let a = reg.ttfs[idx].ttf.ascii_adv[c]
+        reg.ttfs[idx].ttf.ascii_adv[c] = reg.ttfs[idx].tnum_swap[10u64 + d]
+        reg.ttfs[idx].tnum_swap[10u64 + d] = a
+        let sg = reg.ttfs[idx].ascii_subset_gid[c]
+        reg.ttfs[idx].ascii_subset_gid[c] = reg.ttfs[idx].tnum_swap[20u64 + d]
+        reg.ttfs[idx].tnum_swap[20u64 + d] = sg
+    }
+    let kc = std.mem.take(mut reg.ttfs[idx].ascii_kern)
+    reg.ttfs[idx].ascii_kern = std.mem.take(mut reg.ttfs[idx].tnum_kern_stash)
+    reg.ttfs[idx].tnum_kern_stash = move kc
+    reg.ttfs[idx].tnum_on = on
+    true
+}
+
 pub fn FontRegistry.register_ttf_owned(mut reg: FontRegistry, move input: FontInput) -> u32 fails { PdfError } {
     font_register_ttf_internal(mut reg, move input, false)?
 }
@@ -2892,6 +3000,9 @@ pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
             reg.ttfs[i].multi_idx = Map.new<str, u32>()
             for ai in 0u64..128u64 {
                 reg.ttfs[i].ascii_subset_gid[ai] = 0u16
+            }
+            for ti in 20u64..reg.ttfs[i].tnum_swap.len() {
+                reg.ttfs[i].tnum_swap[ti] = 0u16
             }
             for oi in 0..reg.ttfs[i].orig_to_subset.len() {
                 reg.ttfs[i].orig_to_subset[oi] = 0u16

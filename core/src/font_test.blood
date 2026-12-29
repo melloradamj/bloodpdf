@@ -2265,3 +2265,103 @@ test "font text_run_outline places simple and composite glyph outlines like the 
     // Standard-14 runs have no outlines
     assert reg.text_run_outline(reg.shape_run(0u32, "A", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)) is .None
 }
+
+// Synthetic TTF with an OpenType 'tnum' feature: GIDs 0=.notdef, 1='1' (adv 300), 2='2' (adv 600),
+// 3='.' (250), 4=' ' (250), 5='1' tabular (600). 'tnum' is one SingleSubst Fmt2 lookup 1 -> 5.
+priv fn font_test_build_tnum_ttf() -> Vec<u8> {
+    let num_glyphs: u16 = 6
+    let advs: [u16; 6] = [500, 300, 600, 250, 250, 600]
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0u32)
+    head.push_u32_be(0x5F0F_3CF5u32)
+    head.push_u16_be(0u16)
+    head.push_u16_be(1000u16)
+    for _ in 0..16 { head.push_byte(0) }
+    head.push_u16_be(0u16); head.push_u16_be(0u16); head.push_u16_be(1000u16); head.push_u16_be(1000u16)
+    head.push_u16_be(0u16); head.push_u16_be(8u16); head.push_u16_be(2u16)
+    head.push_u16_be(1u16)
+    head.push_u16_be(0u16)
+    let hhea = std.bytes.Bytes.new()
+    hhea.push_u32_be(0x0001_0000u32)
+    hhea.push_u16_be(800u16); hhea.push_u16_be(65336u16); hhea.push_u16_be(0u16)
+    hhea.push_u16_be(700u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16); hhea.push_u16_be(700u16)
+    hhea.push_u16_be(1u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16)
+    for _ in 0..5 { hhea.push_u16_be(0u16) }
+    hhea.push_u16_be(num_glyphs)
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0000_5000u32)
+    maxp.push_u16_be(num_glyphs)
+    let hmtx = std.bytes.Bytes.new()
+    for i in 0u64..6u64 {
+        hmtx.push_u16_be(advs[i])
+        hmtx.push_u16_be(0u16)
+    }
+    let loca = std.bytes.Bytes.new()
+    for _ in 0u64..7u64 { loca.push_u32_be(0u32) }
+    let glyf = std.bytes.Bytes.new()
+    glyf.push_u32_be(0u32)
+    let entries: Vec<GlyphUnicodeEntry> = [
+        GlyphUnicodeEntry { gid: 4, codepoint: 0x20 },
+        GlyphUnicodeEntry { gid: 3, codepoint: 0x2E },
+        GlyphUnicodeEntry { gid: 1, codepoint: 0x31 },
+        GlyphUnicodeEntry { gid: 2, codepoint: 0x32 },
+    ]
+    let cmap_bytes = font_build_subset_cmap(entries.view_of())
+    // GSUB: Header(10), ScriptList(4) at 10, FeatureList at 14 (count 1 + record 6 -> Feature at +8),
+    // LookupList at 28 (count 1, Lookup at +4), Lookup at 32 (SingleSubst, subtable at +8),
+    // Subtable at 40 (Fmt2, coverage at +8, 1 glyph -> 5), Coverage at 48 (Fmt1, glyph 1)
+    let gsub = std.bytes.Bytes.new()
+    gsub.push_u32_be(0x0001_0000u32)
+    gsub.push_u16_be(10u16); gsub.push_u16_be(14u16); gsub.push_u16_be(28u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u32_be(font_tag(116, 110, 117, 109)); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(4u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(8u16); gsub.push_u16_be(1u16); gsub.push_u16_be(5u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    let tables: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(71, 83, 85, 66), data: gsub.into_vec() },
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap_bytes },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.into_vec() },
+    ]
+    font_assemble_sfnt(mut tables)
+}
+
+test "font set_tabular_nums swaps ASCII digits to the font's tnum glyphs and back" {
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput { family: "TnumSynth", weight: 400, style: FontStyle.Normal, data: font_test_build_tnum_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let eff = font_blink_effective_size(10.0)
+    let prop = reg.measure_text(fid, "12", 10.0, 0.0)
+    assert std.f64.abs(prop - 0.9 * eff) < 0.001
+    let plain = reg.shape_run(fid, "1", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert reg.set_tabular_nums(fid, true)
+    // already on: no change
+    assert !reg.set_tabular_nums(fid, true)
+    assert std.f64.abs(reg.measure_text(fid, "12", 10.0, 0.0) - 1.2 * eff) < 0.001
+    let tab = reg.shape_run(fid, "1", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert std.f64.abs(tab.width - 0.6 * eff) < 0.001
+    // a different glyph in the subset, still "1" in the text layer
+    assert tab.gids.len() == 1u64 && plain.gids.len() == 1u64 && tab.gids[0] != plain.gids[0]
+    assert tab.text == "1"
+    assert reg.set_tabular_nums(fid, false)
+    assert std.f64.abs(reg.measure_text(fid, "12", 10.0, 0.0) - prop) < 0.001
+    let again = reg.shape_run(fid, "1", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert again.gids[0] == plain.gids[0]
+    // a font without 'tnum' (and a standard 14 font) keeps its digits
+    let syn = try {
+        reg.register_ttf_owned(FontInput { family: "NoTnum", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    assert !reg.set_tabular_nums(syn, true)
+    assert !reg.set_tabular_nums(0u32, true)
+}

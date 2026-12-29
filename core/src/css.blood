@@ -3821,11 +3821,56 @@ priv fn css_parse_list_style_type(raw: str) -> Option<ListStyleType> {
     }
 }
 
+priv fn css_parse_justify_content_kw(v: str, cur: JustifyContent) -> JustifyContent {
+    match packed_str_idx(";flex-start;start;flex-end;end;center;space-between;space-around;space-evenly;normal;stretch;left;right;", v) {
+        0 | 1 | 10 => JustifyContent.FlexStart, 2 | 3 | 11 => JustifyContent.FlexEnd, 4 => JustifyContent.Center
+        5 => JustifyContent.SpaceBetween, 6 => JustifyContent.SpaceAround, 7 => JustifyContent.SpaceEvenly
+        8 | 9 => JustifyContent.Normal
+        _ => cur
+    }
+}
+
+priv fn css_parse_align_content_kw(v: str, cur: AlignContent) -> AlignContent {
+    match packed_str_idx(";stretch;flex-start;start;flex-end;end;center;space-between;space-around;space-evenly;normal;", v) {
+        0 | 9 => AlignContent.Stretch, 1 | 2 => AlignContent.FlexStart, 3 | 4 => AlignContent.FlexEnd
+        5 => AlignContent.Center, 6 => AlignContent.SpaceBetween
+        7 => AlignContent.SpaceAround, 8 => AlignContent.SpaceEvenly
+        _ => cur
+    }
+}
+
+priv fn css_grid_track_kw(lower: str) -> u8 {
+    match packed_str_idx(";auto;min-content;max-content;", lower) {
+        0 => GRID_KW_AUTO
+        1 => GRID_KW_MIN_CONTENT
+        2 => GRID_KW_MAX_CONTENT
+        _ => GRID_KW_LENGTH
+    }
+}
+
 priv fn css_parse_single_grid_track(raw: str, ctx: CssEvalCtx) -> Option<GridTrackSize> {
     let t = raw.trim()
     let lower = std.text.ascii_lower_str(t)
-    if lower == "auto" || lower == "min-content" || lower == "max-content" {
+    if lower == "auto" {
         return .Some(GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false })
+    }
+    if lower == "min-content" {
+        return .Some(GridTrackSize { kind: TrackSizeKind.MinContent, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false })
+    }
+    if lower == "max-content" {
+        return .Some(GridTrackSize { kind: TrackSizeKind.MaxContent, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false })
+    }
+    if lower.starts_with("fit-content(") && lower.ends_with(")") {
+        let arg = css_slice(t, 12, t.len() - 1)
+        if parse_length_value(arg, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(fl) {
+            if fl.kind == LengthKind.Pt {
+                return .Some(GridTrackSize { kind: TrackSizeKind.FitContent, value: fl.value, min_pt: 0.0, max_val: 0.0, max_is_fr: false })
+            }
+            if fl.kind == LengthKind.Percent {
+                return .Some(GridTrackSize { kind: TrackSizeKind.FitContent, value: fl.pct, min_pt: 0.0, max_val: 0.0, max_is_fr: false, max_is_pct: true })
+            }
+        }
+        return .None
     }
     if lower.starts_with("minmax(") && lower.ends_with(")") {
         let inner = css_slice(t, 7, t.len() - 1)
@@ -3833,28 +3878,35 @@ priv fn css_parse_single_grid_track(raw: str, ctx: CssEvalCtx) -> Option<GridTra
         if args.len() >= 2 {
             let min_pt: f64 = 0.0
             let min_is_pct = false
-            if parse_length_value(args[0], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(ml) {
-                if ml.kind == LengthKind.Pt {
-                    min_pt = ml.value
-                } else if ml.kind == LengthKind.Percent {
-                    min_pt = ml.pct
-                    min_is_pct = true
+            let min_kw = css_grid_track_kw(std.text.ascii_lower_str(args[0].trim()))
+            if min_kw == GRID_KW_LENGTH {
+                if parse_length_value(args[0], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(ml) {
+                    if ml.kind == LengthKind.Pt {
+                        min_pt = ml.value
+                    } else if ml.kind == LengthKind.Percent {
+                        min_pt = ml.pct
+                        min_is_pct = true
+                    }
                 }
             }
             let max_s = std.text.ascii_lower_str(args[1].trim())
+            let max_kw = css_grid_track_kw(max_s)
+            if max_kw != GRID_KW_LENGTH {
+                return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: 0.0, max_is_fr: false, min_is_pct, min_kw, max_kw })
+            }
             if max_s.ends_with("fr") {
                 if css_parse_f64(css_slice(max_s, 0, max_s.len() - 2)) is .Some(fr) {
-                    return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: fr, max_is_fr: true, min_is_pct })
+                    return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: fr, max_is_fr: true, min_is_pct, min_kw })
                 }
             } else if parse_length_value(max_s, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(xl) {
                 if xl.kind == LengthKind.Pt {
-                    return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: xl.value, max_is_fr: false, min_is_pct })
+                    return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: xl.value, max_is_fr: false, min_is_pct, min_kw })
                 }
                 if xl.kind == LengthKind.Percent {
-                    return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: xl.pct, max_is_fr: false, min_is_pct, max_is_pct: true })
+                    return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: xl.pct, max_is_fr: false, min_is_pct, max_is_pct: true, min_kw })
                 }
             }
-            return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: 1.0, max_is_fr: true, min_is_pct })
+            return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: 1.0, max_is_fr: true, min_is_pct, min_kw })
         }
     }
     if lower.ends_with("fr") {
@@ -3908,6 +3960,8 @@ priv fn css_parse_grid_tracks(raw: str, ctx: CssEvalCtx) -> Vec<GridTrackSize> {
                             repeat_auto_fit: !is_fill
                             min_is_pct: gt.min_is_pct
                             max_is_pct: gt.max_is_pct
+                            min_kw: gt.min_kw
+                            max_kw: gt.max_kw
                         })
                     }
                 } else {
@@ -4806,7 +4860,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -5074,11 +5128,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             }
         }
         79 => {
-            style.justify_content = match packed_str_idx(";flex-start;start;flex-end;end;center;space-between;space-around;space-evenly;", v_lower) {
-                0 | 1 => JustifyContent.FlexStart, 2 | 3 => JustifyContent.FlexEnd, 4 => JustifyContent.Center
-                5 => JustifyContent.SpaceBetween, 6 => JustifyContent.SpaceAround, 7 => JustifyContent.SpaceEvenly
-                _ => style.justify_content
-            }
+            style.justify_content = css_parse_justify_content_kw(v_lower, style.justify_content)
         }
         80 => style.align_items = css_parse_align_items_kw(v_lower, style.align_items)
         81 => style.align_self = css_parse_align_self_kw(v_lower, style.align_self)
@@ -5154,12 +5204,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         104 => style.grid_auto_rows = css_parse_grid_tracks(val, ctx)
         105 => style.grid_auto_columns = css_parse_grid_tracks(val, ctx)
         106 => {
-            style.align_content = match packed_str_idx(";stretch;flex-start;start;flex-end;end;center;space-between;space-around;space-evenly;", v_lower) {
-                0 => AlignContent.Stretch, 1 | 2 => AlignContent.FlexStart, 3 | 4 => AlignContent.FlexEnd
-                5 => AlignContent.Center, 6 => AlignContent.SpaceBetween
-                7 => AlignContent.SpaceAround, 8 => AlignContent.SpaceEvenly
-                _ => style.align_content
-            }
+            style.align_content = css_parse_align_content_kw(v_lower, style.align_content)
         }
         107 => { if css_parse_justify_items(v_lower) is .Some(ji) { style.justify_items = ji } }
         108 => { if css_parse_justify_items(v_lower) is .Some(js) { style.justify_self = js } }
@@ -5261,6 +5306,15 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             else { css_apply_2len_pair(mut style.padding_left, mut style.padding_right, val, ctx) }
         }
         149 => css_apply_2len_pair(mut style.padding_top, mut style.padding_bottom, val, ctx)
+        150 => {
+            // place-content: <align-content> [<justify-content>]
+            let toks = css_split_ws_tokens(v_lower)
+            if !toks.is_empty() {
+                style.align_content = css_parse_align_content_kw(toks[0], style.align_content)
+                let j = if toks.len() >= 2 { toks[1] } else { toks[0] }
+                style.justify_content = css_parse_justify_content_kw(j, style.justify_content)
+            }
+        }
         _ => {}
     }
 }

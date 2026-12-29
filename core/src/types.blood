@@ -962,6 +962,9 @@ pub enum FlexWrap {
 
 @derive(Copy, Eq, Show)
 pub enum JustifyContent {
+    // `normal` (the initial value) or `stretch`: packs like flex-start in
+    // flexbox; in grid it stretches `auto` tracks into the free space.
+    Normal
     FlexStart
     FlexEnd
     Center
@@ -1005,7 +1008,17 @@ pub enum TrackSizeKind {
     Percent
     Fr
     MinMax
+    MinContent
+    MaxContent
+    // fit-content(limit): the limit is `value` (a percentage when max_is_pct).
+    FitContent
 }
+
+// GridTrackSize.min_kw / max_kw: a keyword argument of minmax().
+pub const GRID_KW_LENGTH: u8 = 0u8
+pub const GRID_KW_AUTO: u8 = 1u8
+pub const GRID_KW_MIN_CONTENT: u8 = 2u8
+pub const GRID_KW_MAX_CONTENT: u8 = 3u8
 
 @derive(Copy)
 pub struct GridTrackSize {
@@ -1018,6 +1031,10 @@ pub struct GridTrackSize {
     pub repeat_auto_fit: bool = false
     pub min_is_pct: bool = false
     pub max_is_pct: bool = false
+    // minmax() keyword arguments (GRID_KW_*): 0 = the length / percentage
+    // (or fr for the max) above, 1 = auto, 2 = min-content, 3 = max-content.
+    pub min_kw: u8 = 0
+    pub max_kw: u8 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -1418,7 +1435,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
 
         flex_direction: FlexDirection.Row
         flex_wrap: FlexWrap.Nowrap
-        justify_content: JustifyContent.FlexStart
+        justify_content: JustifyContent.Normal
         align_items: AlignItems.Stretch
         align_self: AlignSelf.Auto
         flex_grow: 0.0
@@ -1670,6 +1687,7 @@ priv fn grid_tracks_eq(a: [GridTrackSize], b: [GridTrackSize]) -> bool {
             || a[i].repeat_auto_fill != b[i].repeat_auto_fill
             || a[i].repeat_auto_fit != b[i].repeat_auto_fit
             || a[i].min_is_pct != b[i].min_is_pct || a[i].max_is_pct != b[i].max_is_pct
+            || a[i].min_kw != b[i].min_kw || a[i].max_kw != b[i].max_kw
         {
             return false
         }

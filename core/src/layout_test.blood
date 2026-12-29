@@ -4885,3 +4885,58 @@ test "layout shrink-to-fit width counts text-indent and floats among the inline 
     assert lt_approx(wa, wb + 30.0, 0.2)
     assert lt_approx(lt_must_id(lo, "d").rect.w, wb + 40.0, 0.2)
 }
+
+priv fn lt_layout_with_font(html: str, family: str, data: Vec<u8>) -> LayoutOutput {
+    let dom = parse_html(html)
+    let (sh, _ord) = parse_stylesheet_with_order_vp(dom.styles[0], 1000u32, 400.0, 600.0)
+    let sheets: Vec<Stylesheet> = [move sh]
+    let styled = compute_styles(dom, merge_stylesheets(sheets), 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: family.clone(), weight: 400, style: FontStyle.Normal, data: data.clone() })?
+    } catch { PdfError { .. } => { assert false } }
+    layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+}
+
+// The glyph count of a box's text, line by line (runs on one baseline added up)
+priv fn lt_line_glyphs_into(b: LayoutBox, lo: LayoutOutput, mut ys: Vec<f64>, mut out: Vec<u64>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        let r = lo.run_pool.materialize(rs + ri)
+        let found: Option<u64> = for i in 0..ys.len() {
+            if std.f64.abs(ys[i] - r.y) < 0.5 { break Option.Some(i) }
+        } else { Option.None }
+        match found {
+            .Some(i) => out[i] = out[i] + r.gids.len()
+            .None => {
+                ys.push(r.y)
+                out.push(r.gids.len())
+            }
+        }
+    }
+    for i in 0..b.children.len() {
+        lt_line_glyphs_into(b.children[i], lo, mut ys, mut out)
+    }
+}
+
+priv fn lt_line_glyphs(lo: LayoutOutput, id: str) -> Vec<u64> {
+    let ys: Vec<f64> = []
+    let out: Vec<u64> = []
+    lt_line_glyphs_into(lt_must_id(lo, id), lo, mut ys, mut out)
+    out
+}
+
+test "layout line fits when its width rounded up to 1/64 px is within the room plus 1/64 px like Blink" {
+    // "VV VV" is 5 x 1024 units of a 2048-unit em at 16px: exactly 40px. Blink fits it in a
+    // 39.984375px box (AvailableWidthToFit adds one LayoutUnit), 0.0117pt short of its width
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Upem2048; font-size: 12pt; }
+      #d { width: 39.984375px; }
+      #e { width: 39.96875px; }
+    </style></head><body><div id="d">VV VV</div><div id="e">VV VV</div></body></html>
+    """
+    let lo = lt_layout_with_font(html, "Upem2048", font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8))
+    assert lt_line_glyphs(lo, "d").len() == 1u64
+    assert lt_line_glyphs(lo, "e").len() == 2u64
+}

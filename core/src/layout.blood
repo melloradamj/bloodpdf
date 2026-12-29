@@ -4337,7 +4337,7 @@ priv fn layout_inline_atoms_floats_ex(
                     break
                 }
                 if a.kind is InlineAtomKind.SoftBreak {
-                    if atoms.len() > line_start && (a.width == 0.0 || cur_w + a.width <= line_limit + 0.01 || last_break_pos == line_start) {
+                    if atoms.len() > line_start && (a.width == 0.0 || text_line_fits(cur_w + a.width, line_limit) || last_break_pos == line_start) {
                         last_break_pos = atoms.len()
                         last_break_src_pos = src_pos + 1u64
                         last_break_hyphen_idx = if a.width > 0.0 { src_pos } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
@@ -4431,7 +4431,7 @@ priv fn layout_inline_atoms_floats_ex(
             let is_break_all = a.props.word_break_all || bs_word_break_all
             let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap
 
-            if can_wrap_here && cur_w + item_w > line_limit + 0.01 {
+            if can_wrap_here && !text_line_fits(cur_w + item_w, line_limit) {
                 if cur_len > line_start
                     && (a.kind is InlineAtomKind.Space { collapsible, .. }
                         && (collapsible || a.props.white_space == WhiteSpace.PreWrap))

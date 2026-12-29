@@ -2898,3 +2898,53 @@ test "layout span with dir attribute isolates its rtl content inside an ltr para
     assert num_x > heb_x
     assert ok_x > num_x
 }
+
+test "layout rtl inline box padding sits on its visual ends and inner fragment sides stay open" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      .k { padding: 0 10pt 0 2pt; border: 1pt solid #c90; background: #ff0; }
+    </style></head><body>
+      <p id="p" dir="rtl"><span class="k">abc שלום עולם</span> x</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let p = lt_must_id(lo, "p")
+    assert !p.children.is_empty()
+    let line = p.children[0]
+    // The span's fragments (one per run) in visual order
+    let xs: Vec<f64> = []
+    let lefts: Vec<f64> = []
+    let rights: Vec<f64> = []
+    let minx = 1.0e9
+    let maxx = -1.0e9
+    for i in 0..line.children.len() {
+        let c = line.children[i]
+        if c.kind != BoxKind.Inline { continue }
+        let e = lo.edge_pool.edges[c.edges_id.to_u64()]
+        xs.push(c.rect.x)
+        lefts.push(e.padding.left + e.border.left)
+        rights.push(e.padding.right + e.border.right)
+        minx = std.f64.min(minx, c.rect.x)
+        maxx = std.f64.max(maxx, c.rect.x + c.rect.w)
+    }
+    assert xs.len() >= 2u64
+    // Exactly one fragment owns the left side (2pt + border) and one the right side (10pt + border)
+    let n_l: u64 = 0
+    let n_r: u64 = 0
+    for i in 0..xs.len() {
+        if lefts[i] > 0.0 {
+            n_l = n_l + 1u64
+            assert lt_approx(lefts[i], 2.75, 0.3)
+            assert lt_approx(xs[i], minx, 0.05)
+        }
+        if rights[i] > 0.0 {
+            n_r = n_r + 1u64
+            assert lt_approx(rights[i], 10.75, 0.3)
+        }
+    }
+    assert n_l == 1u64
+    assert n_r == 1u64
+    // The span's right end touches the line's right edge (text-align start in RTL, then " x")
+    assert maxx < 400.0
+}

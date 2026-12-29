@@ -1339,6 +1339,18 @@ priv fn children_have_forced_break(b: LayoutBox, style_pool: StylePool, cur_page
     false
 }
 
+// For an inline box fragment: is its left / right side open (the style has padding or a border there,
+// but layout gave this fragment no room for it)?
+priv fn inline_fragment_open_sides(b: LayoutBox, edge_pool: EdgePool, st: ComputedStyle) -> (bool, bool) {
+    if b.kind != BoxKind.Inline || b.edges_id.to_u64() >= edge_pool.edges.len() {
+        return (false, false)
+    }
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    let has_l = (st.border_left.style != BorderStyle.None && st.border_left.width > 0.0) || st.padding_left.resolve(0.0) > 0.0
+    let has_r = (st.border_right.style != BorderStyle.None && st.border_right.width > 0.0) || st.padding_right.resolve(0.0) > 0.0
+    (has_l && e.border.left == 0.0 && e.padding.left == 0.0, has_r && e.border.right == 0.0 && e.padding.right == 0.0)
+}
+
 priv fn is_table_box(kind: BoxKind) -> bool {
     kind == BoxKind.Table
 }
@@ -4460,6 +4472,22 @@ priv fn run_paint_stack(
                 }
 
                 let radii = clamp_radii_to_rect(style_pool.styles[sid].border_radius, paint_r)
+                // An inline box fragment that layout left open on a side (no padding/border room there:
+                // the box continues on another line or in another run) draws no border and no rounded
+                // corners on that side (CSS 2.1 §8.6, box-decoration-break: slice)
+                let (frag_open_l, frag_open_r) = inline_fragment_open_sides(b, edge_pool, style_pool.styles[sid])
+                if frag_open_l {
+                    radii.tl = 0.0
+                    radii.bl = 0.0
+                    radii.tl_y = -1.0f32
+                    radii.bl_y = -1.0f32
+                }
+                if frag_open_r {
+                    radii.tr = 0.0
+                    radii.br = 0.0
+                    radii.tr_y = -1.0f32
+                    radii.br_y = -1.0f32
+                }
                 let has_extra = b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len()
 
                 if visible && paint_r.w > 0.0 && paint_r.h > 0.0 {
@@ -4648,9 +4676,9 @@ priv fn run_paint_stack(
                     is_collapsed_cell
                     is_table_box
                     border_top: style_pool.styles[sid].border_top
-                    border_right: style_pool.styles[sid].border_right
+                    border_right: if frag_open_r { BorderSide.none() } else { style_pool.styles[sid].border_right }
                     border_bottom: style_pool.styles[sid].border_bottom
-                    border_left: style_pool.styles[sid].border_left
+                    border_left: if frag_open_l { BorderSide.none() } else { style_pool.styles[sid].border_left }
                     outline: style_pool.styles[sid].outline
                     outline_offset: style_pool.styles[sid].outline_offset
                 })

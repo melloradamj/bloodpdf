@@ -4122,10 +4122,25 @@ priv fn push_inline_span_box(
 ) -> () {
     let span_sid = if run_span_sid != STYLE_NONE { run_span_sid } else { state.styled.pool.minimal_line_style_id }
     let span_st = state.styled.pool.styles[span_sid.to_u64()]
+    // A fragment of an inline box (split by a line break, a font fallback run or bidi reordering)
+    // only has the left/right padding and border on the side where the layout gave it room for
+    // them (CSS 2.1 §8.6, box-decoration-break: slice); the inner sides stay open
+    let sp_pad = resolve_padding(span_st, max_width)
+    let sp_bdr = resolve_border(span_st)
+    let room_l = text_x - span_x
+    let room_r = span_w - content_w - room_l
+    if room_l < 0.001 {
+        sp_pad.left = 0.0
+        sp_bdr.left = 0.0
+    }
+    if room_r < 0.001 {
+        sp_pad.right = 0.0
+        sp_bdr.right = 0.0
+    }
     let sp_eid = state.edges.intern(BoxEdges {
         margin: EdgeValues.zero()
-        padding: resolve_padding(span_st, max_width)
-        border: resolve_border(span_st)
+        padding: sp_pad
+        border: sp_bdr
     })
     let span_box = make_layout_box(
         BoxKind.Inline,
@@ -4210,9 +4225,22 @@ priv fn emit_inline_text_run(
 
     if geom.has_chrome || !run_href.is_empty() || has_deco {
         let span_w = shaped_w + (if geom.has_chrome { geom.pad_l + geom.pad_r } else { 0.0 })
+        // The inline box's content area comes from the element's own (first available) font, so a
+        // run drawn with a fallback font (Noto for Hebrew under Roboto) keeps the span's height
+        let (box_asc, box_desc) = if geom.has_chrome && run_span_sid != STYLE_NONE {
+            let sst = state.styled.pool.styles[run_span_sid.to_u64()]
+            let pf = fonts.resolve(sst.font_family, sst.font_weight, sst.font_style)
+            if pf != run_font {
+                (fonts.ascent_pt(pf, run_props.font_size), -fonts.descent_pt(pf, run_props.font_size))
+            } else {
+                (span_ascent, span_descent)
+            }
+        } else {
+            (span_ascent, span_descent)
+        }
         push_inline_span_box(
             mut state, run_span_sid, run_href, run_start_x, text_x, text_y,
-            span_ascent, span_descent, geom.pad_t, geom.pad_b,
+            box_asc, box_desc, geom.pad_t, geom.pad_b,
             span_w, shaped_w, r_idx, 1u16, ctx.max_width, mut line_children,
         )
         run_start_x + span_w
@@ -4262,6 +4290,14 @@ priv fn reverse_and_mirror_rtl_neutral(s: str) -> str {
 }
 
 // Full paragraph-level UAX #9 BiDi (§3.4) + per-line L1/L2 across mixed fonts, spans & atomic boxes
+// The span style id of a reordered text run that paints inline-box chrome, else STYLE_NONE
+priv fn bidi_vis_chrome_sid(item: BidiVisItem) -> u32 {
+    if item.kind is BidiVisItemKind.Run { span_style_id, geom, .. } {
+        if geom.has_chrome { return span_style_id }
+    }
+    STYLE_NONE
+}
+
 priv fn emit_bidi_line_atoms(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -4351,6 +4387,8 @@ priv fn emit_bidi_line_atoms(
 
     // Coalesce contiguous logical same-level, same-style segments into runs
     let vis_items: Vec<BidiVisItem> = Vec.with_capacity<BidiVisItem>(segs.len())
+    // Per item: does it hold the first / last atom of its span (the atoms that carry its side padding)?
+    let vis_owns: Vec<(bool, bool)> = Vec.with_capacity<(bool, bool)>(segs.len())
     let si: u64 = 0
     let sn = segs.len()
     while si < sn {
@@ -4358,11 +4396,13 @@ priv fn emit_bidi_line_atoms(
         let a = atoms[sg.atom_idx]
         if a.kind is InlineAtomKind.AtomicBox { .. } {
             vis_items.push(BidiVisItem { level: sg.level, kind: BidiVisItemKind.Atomic { atom_idx: sg.atom_idx } })
+            vis_owns.push((false, false))
             si = si + 1u64
             continue
         }
         if extra_space_w > 0.0 && (a.kind is InlineAtomKind.Space { .. }) && !a.has_span_chrome {
             vis_items.push(BidiVisItem { level: sg.level, kind: BidiVisItemKind.Gap { width: a.width + extra_space_w } })
+            vis_owns.push((false, false))
             si = si + 1u64
             continue
         }
@@ -4379,6 +4419,8 @@ priv fn emit_bidi_line_atoms(
         let run_lh = a.line_height
         let txt = ""
         let est_w = 0.0
+        let own_s = run_pad_l > 0.0
+        let own_e = false
 
         while si < sn {
             let cs = segs[si]
@@ -4407,6 +4449,7 @@ priv fn emit_bidi_line_atoms(
                     let seg_pr = if cs.byte_end == text.len() { cur.span_pad_right } else { 0.0 }
                     if seg_pr > 0.0 {
                         run_pad_r = seg_pr
+                        own_e = true
                     }
                     si = si + 1u64
                     if run_chrome && seg_pr > 0.0 {
@@ -4436,6 +4479,7 @@ priv fn emit_bidi_line_atoms(
                     }
                 }
             })
+            vis_owns.push((own_s, own_e))
         }
     }
 
@@ -4470,10 +4514,43 @@ priv fn emit_bidi_line_atoms(
         lv = lv - 1u8
     }
 
+    // Side padding/border of inline boxes after reordering (CSS 2.1 §8.6): each visually contiguous
+    // fragment of a span gets its padding-left on its left end and padding-right on its right end,
+    // when it holds the span's start (LTR) / end (RTL) for the left side, and the end (LTR) / start
+    // (RTL) for the right side. Logical order alone would put an RTL span's padding inside the box.
+    let adj_pl: Vec<f64> = Vec.filled<f64>(vn, 0.0)
+    let adj_pr: Vec<f64> = Vec.filled<f64>(vn, 0.0)
+    let gi: u64 = 0
+    while gi < vn {
+        let g_sid = bidi_vis_chrome_sid(vis_items[order[gi]])
+        if g_sid == STYLE_NONE {
+            gi = gi + 1u64
+            continue
+        }
+        let gj = gi
+        while gj + 1u64 < vn && bidi_vis_chrome_sid(vis_items[order[gj + 1u64]]) == g_sid { gj = gj + 1u64 }
+        let has_s = false
+        let has_e = false
+        for gk in gi..(gj + 1u64) {
+            let (os, oe) = vis_owns[order[gk]]
+            if os { has_s = true }
+            if oe { has_e = true }
+        }
+        let sst = state.styled.pool.styles[g_sid.to_u64()]
+        let span_rtl = sst.direction == Direction.Rtl
+        let lval = sst.padding_left.resolve(0.0) + border_side_w(sst.border_left)
+        let rval = sst.padding_right.resolve(0.0) + border_side_w(sst.border_right)
+        if (if span_rtl { has_e } else { has_s }) { adj_pl[order[gi]] = lval }
+        if (if span_rtl { has_s } else { has_e }) { adj_pr[order[gj]] = rval }
+        gi = gj + 1u64
+    }
+
     // Emit items in visual L->R order
     let pen_x = start_x
     for oi in 0..vn {
         let item = vis_items[order[oi]]
+        let item_pl = adj_pl[order[oi]]
+        let item_pr = adj_pr[order[oi]]
         match item.kind {
             BidiVisItemKind.Atomic { atom_idx } => {
                 pen_x = emit_atomic_inline_atom(mut state, atoms[atom_idx], pen_x, ctx, mut line_children)
@@ -4509,9 +4586,14 @@ priv fn emit_bidi_line_atoms(
                 } else {
                     text.clone()
                 }
+                let vis_geom = geom
+                if geom.has_chrome {
+                    vis_geom.pad_l = item_pl
+                    vis_geom.pad_r = item_pr
+                }
                 pen_x = emit_inline_text_run(
                     mut state, mut fonts, font_id, eff_txt, props, span_style_id, link_href,
-                    geom, pen_x, ctx, mut line_children, mut line_run_indices,
+                    vis_geom, pen_x, ctx, mut line_children, mut line_run_indices,
                 )
             }
         }

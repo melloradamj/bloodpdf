@@ -5751,6 +5751,10 @@ priv fn css_collect_html_presentational_decls(
                         if dl == "rtl" { base.direction = Direction.Rtl; base.dir_auto = false; has_explicit_dir = true }
                         else if dl == "ltr" { base.direction = Direction.Ltr; base.dir_auto = false; has_explicit_dir = true }
                         else if dl == "auto" { base.dir_auto = true; has_explicit_dir = true }
+                        // HTML §15.3.5 (Chromium html.css): an element with a valid dir attribute is a bidi
+                        // isolate, so `<span dir="rtl">` lays its content out RTL apart from the text around it.
+                        // UA and author `unicode-bidi` rules (bdo's override) still win in the cascade.
+                        if dl == "rtl" || dl == "ltr" || dl == "auto" { base.unicode_bidi = UnicodeBidi.Isolate }
                     }
                     2 => if tag == "ol" {
                         match packed_str_idx(";a;A;i;I;1;", aval.trim()) {

@@ -2857,3 +2857,44 @@ test "layout rtl flex column cross axis and grid track origin start from the rig
     assert lt_approx(lt_must_id(lo, "j1").rect.x, 250.0, 0.2)
     assert lt_approx(lt_must_id(lo, "j2").rect.x, 100.0, 0.2)
 }
+
+// x of the first run (in a box subtree) whose text contains `needle`
+priv fn lt_run_x_with(b: LayoutBox, lo: LayoutOutput, needle: str) -> Option<f64> {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        if lo.run_pool.run_text_at(rs + ri).contains(needle) {
+            return .Some(lo.run_pool.materialize(rs + ri).x)
+        }
+    }
+    for i in 0..b.children.len() {
+        if lt_run_x_with(b.children[i], lo, needle) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+test "layout span with dir attribute isolates its rtl content inside an ltr paragraph" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+    </style></head><body>
+      <p id="p">Date: <span dir="rtl">2026 תאריך</span> ok</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let p = lt_must_id(lo, "p")
+    let .Some(num_x) = lt_run_x_with(p, lo, "2026") else {
+        assert false
+        return
+    }
+    let .Some(ok_x) = lt_run_x_with(p, lo, "ok") else {
+        assert false
+        return
+    }
+    let .Some(heb_x) = lt_run_x_with(p, lo, "ת") else {
+        assert false
+        return
+    }
+    // RTL isolate: the number (logically first) is drawn right of the Hebrew word, both before "ok"
+    assert num_x > heb_x
+    assert ok_x > num_x
+}

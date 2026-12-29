@@ -1042,10 +1042,21 @@ pub fn BorderSide.none() -> BorderSide {
     BorderSide { width: 0.0, style: BorderStyle.None, color: Color.transparent() }
 }
 
+pub const GRADIENT_STOP_FRACTION: u8 = 0u8 // `offset` is a fraction of the gradient line (0..1)
+pub const GRADIENT_STOP_LENGTH: u8 = 1u8 // `offset` is a length in pt along the gradient line
+pub const GRADIENT_STOP_AUTO: u8 = 2u8 // no position written: spread evenly (CSS Images 4)
+
+// One colour stop, or a colour hint. CSS stops keep their position as written (a fraction or a
+// length) and are resolved at paint time, when the gradient line length is known.
 @derive(Copy)
 pub struct GradientStop {
     pub offset: f64
     pub color: Color
+    pub unit: u8 = 0u8
+    // A colour hint (`red, 30%, blue`): only the position is used.
+    pub hint: bool = false
+    // pt added to a fraction position: `calc(100% - 20px)` = fraction 1, extra_pt -15.
+    pub extra_pt: f64 = 0.0
 }
 
 pub struct LinearGradient {
@@ -1054,6 +1065,12 @@ pub struct LinearGradient {
     pub repeating: bool = false
     pub corner_dir: u8 = 0u8
 }
+
+pub const RADIAL_SIZE_EXPLICIT: u8 = 0u8
+pub const RADIAL_SIZE_CLOSEST_SIDE: u8 = 1u8
+pub const RADIAL_SIZE_FARTHEST_SIDE: u8 = 2u8
+pub const RADIAL_SIZE_CLOSEST_CORNER: u8 = 3u8
+pub const RADIAL_SIZE_FARTHEST_CORNER: u8 = 4u8
 
 pub struct RadialGradient {
     pub cx: f64 = 0.5
@@ -1064,6 +1081,25 @@ pub struct RadialGradient {
     pub fy: f64 = 0.5
     pub r0: f64 = 0.0
     pub is_pct: bool = true
+    pub repeating: bool = false
+    pub stops: Vec<GradientStop>
+    // CSS ending shape: RADIAL_SIZE_* keyword resolved against the box at paint time (EXPLICIT
+    // uses rx/ry), circle or ellipse, and pt offsets added to the fractional centre and radii.
+    pub size_kw: u8 = 0u8
+    pub circle: bool = false
+    pub cx_off: f64 = 0.0
+    pub cy_off: f64 = 0.0
+    pub rx_off: f64 = 0.0
+    pub ry_off: f64 = 0.0
+}
+
+// CSS conic-gradient(): angles clockwise from the top; stop offsets are fractions of a turn.
+pub struct ConicGradient {
+    pub from_deg: f64 = 0.0
+    pub cx: f64 = 0.5
+    pub cy: f64 = 0.5
+    pub cx_off: f64 = 0.0
+    pub cy_off: f64 = 0.0
     pub repeating: bool = false
     pub stops: Vec<GradientStop>
 }
@@ -1338,6 +1374,7 @@ pub struct ComputedStyle {
     pub counter_reset: Vec<CounterOp>
     pub counter_increment: Vec<CounterOp>
     pub background_radial_gradient: Option<RadialGradient>
+    pub background_conic_gradient: Option<ConicGradient>
     pub background_image_url: str
     pub background_size: BackgroundSize
     pub background_position: BackgroundPosition
@@ -1483,6 +1520,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         counter_reset: []
         counter_increment: []
         background_radial_gradient: .None
+        background_conic_gradient: .None
         background_image_url: ""
         background_size: BackgroundSize.auto()
         background_position: BackgroundPosition.zero()
@@ -1568,7 +1606,7 @@ priv fn corner_radii_eq(a: CornerRadii, b: CornerRadii) -> bool {
 priv fn stops_eq(a: [GradientStop], b: [GradientStop]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        if a[i].offset != b[i].offset || a[i].color != b[i].color {
+        if a[i].offset != b[i].offset || a[i].color != b[i].color || a[i].unit != b[i].unit || a[i].hint != b[i].hint || a[i].extra_pt != b[i].extra_pt {
             return false
         }
     }
@@ -1596,6 +1634,21 @@ priv fn opt_rad_grad_eq(a: Option<RadialGradient>, b: Option<RadialGradient>) ->
             .Some(gb) => ga.cx == gb.cx && ga.cy == gb.cy && ga.rx == gb.rx && ga.ry == gb.ry
                 && ga.fx == gb.fx && ga.fy == gb.fy && ga.r0 == gb.r0
                 && ga.is_pct == gb.is_pct && ga.repeating == gb.repeating
+                && ga.size_kw == gb.size_kw && ga.circle == gb.circle
+                && ga.cx_off == gb.cx_off && ga.cy_off == gb.cy_off
+                && ga.rx_off == gb.rx_off && ga.ry_off == gb.ry_off
+                && stops_eq(ga.stops.view_of(), gb.stops.view_of())
+        }
+    }
+}
+
+priv fn opt_conic_grad_eq(a: Option<ConicGradient>, b: Option<ConicGradient>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(ga) => match b {
+            .None => false
+            .Some(gb) => ga.from_deg == gb.from_deg && ga.cx == gb.cx && ga.cy == gb.cy
+                && ga.cx_off == gb.cx_off && ga.cy_off == gb.cy_off && ga.repeating == gb.repeating
                 && stops_eq(ga.stops.view_of(), gb.stops.view_of())
         }
     }
@@ -1868,6 +1921,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     str_vec_eq(a.font_family.view_of(), b.font_family.view_of())
         && opt_lin_grad_eq(a.background_gradient, b.background_gradient)
         && opt_rad_grad_eq(a.background_radial_gradient, b.background_radial_gradient)
+        && opt_conic_grad_eq(a.background_conic_gradient, b.background_conic_gradient)
         && shadows_eq(a.box_shadows.view_of(), b.box_shadows.view_of())
         && transforms_eq(a.transforms.view_of(), b.transforms.view_of())
         && grid_tracks_eq(a.grid_template_columns.view_of(), b.grid_template_columns.view_of())
@@ -2299,6 +2353,7 @@ pub enum DrawCommand {
     StrokeRect { rect: Rect, radii: CornerRadii, color: Color, width: f64, style: BorderStyle }
     FillLinearGradient { rect: Rect, radii: CornerRadii, gradient: LinearGradient }
     FillRadialGradient { rect: Rect, radii: CornerRadii, gradient: RadialGradient }
+    FillConicGradient { rect: Rect, radii: CornerRadii, gradient: ConicGradient }
     DrawLine { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: BorderStyle }
     DrawTextDecoration { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: TextDecorationStyle }
     DrawPath { path: VectorPath }

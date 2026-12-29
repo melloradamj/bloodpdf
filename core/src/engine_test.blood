@@ -1040,3 +1040,18 @@ test "engine text clipped away by overflow or outside the page area is not emitt
     assert !engine_test_bytes_contains_ascii(b, "ClipGone")
     assert !engine_test_bytes_contains_ascii(b, "OffPageLeft")
 }
+
+test "engine conic gradients are drawn and two-position repeating stops keep their size" {
+    let html = "<!doctype html><html><head><style>body { margin: 0; } div { width: 300pt; height: 75pt; }</style></head><body><div style=\"background: conic-gradient(from 90deg, red, blue)\"></div><div style=\"background: repeating-linear-gradient(90deg, #000 0 10px, #fff 10px 20px)\"></div><div style=\"background: repeating-radial-gradient(circle, #000 0 10px, #fff 10px 20px)\"></div></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    // Conic: a function-based shading driven by atan, starting at 90deg.
+    assert engine_test_bytes_contains_ascii(b, "/ShadingType 1")
+    assert engine_test_bytes_contains_ascii(b, "atan 90 sub 360 div")
+    // 20px period on a 300pt (400px) line: 0.05 of the line, not twice that.
+    assert engine_test_bytes_contains_ascii(b, "0 sub 20 mul dup floor sub 0.05 mul 0 add")
+    // Radial rings: 20px = 15pt period measured along the ray (here: the farthest corner).
+    assert engine_test_count_ascii(b, "/FunctionType 4") >= 3u32
+}

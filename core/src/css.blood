@@ -498,108 +498,118 @@ priv fn css_extract_func_inner(raw: str, prefix: str) -> Option<str> {
     .Some(css_slice(t, paren_start, i))
 }
 
-priv fn css_parse_gradient_stops(args: [str], stop_start: u64, current: Color) -> Vec<GradientStop> {
-    let raw_colors: Vec<Color> = []
-    let raw_offsets: Vec<Option<f64>> = []
-    let length_pts: Vec<Option<f64>> = []
-    let max_len_pt: f64 = 0.0
+// Context for gradients parsed outside a cascade (public parse_* helpers, tests).
+priv fn css_default_eval_ctx() -> CssEvalCtx {
+    CssEvalCtx { em_pt: 12.0, rem_pt: 12.0, parent_font_size: 12.0, vw_pt: PAGE_A4_WIDTH, vh_pt: PAGE_A4_HEIGHT }
+}
 
+// Length -> (fraction of the reference box, pt offset).
+priv fn css_len_frac_pt(l: Length, default_frac: f64) -> (f64, f64) {
+    if l.kind == LengthKind.Pt {
+        (0.0, l.value)
+    } else if l.kind == LengthKind.Percent {
+        (l.pct / 100.0, 0.0)
+    } else if l.kind == LengthKind.Calc {
+        (l.pct / 100.0, l.value)
+    } else {
+        (default_frac, 0.0)
+    }
+}
+
+// One colour-stop position: a percentage (fraction), an angle (conic: fraction of a turn) or
+// a length in pt (resolved against the gradient line at paint time).
+// Returns (offset, unit, extra_pt); see GradientStop.
+priv fn css_gradient_stop_pos(tok: str, ctx: CssEvalCtx, angular: bool) -> Option<(f64, u8, f64)> {
+    let t = std.text.ascii_lower_str(tok.trim())
+    if t.ends_with("%") {
+        if css_parse_f64(css_slice(t, 0, t.len() - 1)) is .Some(p) {
+            return .Some((p / 100.0, GRADIENT_STOP_FRACTION, 0.0))
+        }
+        return .None
+    }
+    if angular {
+        if t == "0" {
+            return .Some((0.0, GRADIENT_STOP_FRACTION, 0.0))
+        }
+        if css_parse_angle_deg(t) is .Some(d) {
+            return .Some((d / 360.0, GRADIENT_STOP_FRACTION, 0.0))
+        }
+        return .None
+    }
+    if css_len(t, ctx) is .Some(l) {
+        if l.kind == LengthKind.Pt {
+            return .Some((l.value, GRADIENT_STOP_LENGTH, 0.0))
+        }
+        if l.kind == LengthKind.Percent {
+            return .Some((l.pct / 100.0, GRADIENT_STOP_FRACTION, 0.0))
+        }
+        if l.kind == LengthKind.Calc {
+            if l.pct == 0.0 {
+                return .Some((l.value, GRADIENT_STOP_LENGTH, 0.0))
+            }
+            return .Some((l.pct / 100.0, GRADIENT_STOP_FRACTION, l.value))
+        }
+    }
+    .None
+}
+
+// CSS Images 4 colour-stop list: `<color> && <position>{0,2}` stops and `<position>` hints.
+// Positions are kept as written (fraction, pt length or none) and resolved at paint time
+// against the gradient line; lists without lengths are resolved here already.
+priv fn css_parse_gradient_stops(args: [str], stop_start: u64, current: Color, ctx: CssEvalCtx, angular: bool) -> Vec<GradientStop> {
+    let out: Vec<GradientStop> = []
+    let colors: u64 = 0
+    let has_len = false
     for idx in stop_start..args.len() {
         let toks = css_split_ws_tokens(args[idx])
         if toks.is_empty() {
             continue
         }
-        let .Some(col) = css_parse_color_with_current(toks[0], current) else { continue }
-        // Support 0, 1, or 2 (double-position) stop offsets per CSS Images 4
-        let pos_count: u64 = if toks.len() >= 3 { 2 } else if toks.len() == 2 { 1 } else { 0 }
-        if pos_count == 0 {
-            raw_colors.push(col)
-            raw_offsets.push(.None)
-            length_pts.push(.None)
+        let n = toks.len()
+        let col_at: u64 = if css_parse_color_with_current(toks[0], current) is .Some(_) {
+            0u64
+        } else if n > 1 && css_parse_color_with_current(toks[n - 1u64], current) is .Some(_) {
+            n - 1u64
         } else {
-            for pk in 0..pos_count {
-                let os = toks[1 + pk].trim()
-                if os.ends_with("%") {
-                    let off: Option<f64> = if css_parse_f64(css_slice(os, 0, os.len() - 1)) is .Some(p) {
-                        .Some(std.f64.clamp(p / 100.0, 0.0, 1.0))
-                    } else {
-                        .None
-                    }
-                    raw_colors.push(col)
-                    raw_offsets.push(off)
-                    length_pts.push(.None)
-                } else if parse_length_value(os, 12.0, 12.0, PAGE_A4_WIDTH, PAGE_A4_HEIGHT) is .Some(l) {
-                    if l.kind == LengthKind.Pt {
-                        if l.value > max_len_pt {
-                            max_len_pt = l.value
-                        }
-                        raw_colors.push(col)
-                        raw_offsets.push(.None)
-                        length_pts.push(.Some(l.value))
-                    } else {
-                        raw_colors.push(col)
-                        raw_offsets.push(.None)
-                        length_pts.push(.None)
-                    }
-                } else {
-                    raw_colors.push(col)
-                    raw_offsets.push(.None)
-                    length_pts.push(.None)
+            n
+        }
+        if col_at == n {
+            // Colour hint: a lone position between two colour stops.
+            if n == 1 {
+                if css_gradient_stop_pos(toks[0], ctx, angular) is .Some((off, unit, extra_pt)) {
+                    if unit == GRADIENT_STOP_LENGTH || extra_pt != 0.0 { has_len = true }
+                    out.push(GradientStop { offset: off, color: Color.transparent(), unit, hint: true, extra_pt })
                 }
             }
+            continue
+        }
+        let .Some(col) = css_parse_color_with_current(toks[col_at], current) else { continue }
+        colors += 1u64
+        let pushed: u64 = 0
+        for k in 0..n {
+            if k == col_at || pushed >= 2u64 {
+                continue
+            }
+            if css_gradient_stop_pos(toks[k], ctx, angular) is .Some((off, unit, extra_pt)) {
+                if unit == GRADIENT_STOP_LENGTH || extra_pt != 0.0 { has_len = true }
+                out.push(GradientStop { offset: off, color: col, unit, extra_pt })
+                pushed += 1u64
+            }
+        }
+        if pushed == 0u64 {
+            out.push(GradientStop { offset: 0.0, color: col, unit: GRADIENT_STOP_AUTO })
         }
     }
-
-    let count = raw_colors.len()
-    if count < 2 {
+    if colors < 2u64 {
         return []
     }
-
-    // Normalize any length stops against a reference span (max_len_pt or 100pt)
-    let ref_span = if max_len_pt > 100.0 { max_len_pt } else if max_len_pt > 0.0 { 100.0 } else { 100.0 }
-    let resolved_offsets: Vec<f64> = Vec.filled(count, -1.0)
-    for idx in 0..count {
-        if raw_offsets[idx] is .Some(v) {
-            resolved_offsets[idx] = v
-        } else if length_pts[idx] is .Some(pt_v) {
-            resolved_offsets[idx] = std.f64.clamp(pt_v / ref_span, 0.0, 1.0)
-        }
+    if has_len {
+        return out
     }
-    if resolved_offsets[0] < 0.0 {
-        resolved_offsets[0] = 0.0
-    }
-    if resolved_offsets[count - 1] < 0.0 {
-        resolved_offsets[count - 1] = 1.0
-    }
-    let idx: u64 = 0
-    while idx < count {
-        if resolved_offsets[idx] < 0.0 {
-            let prev_idx = idx - 1
-            let next_idx = idx + 1
-            while next_idx < count && resolved_offsets[next_idx] < 0.0 {
-                next_idx += 1
-            }
-            let start_v = resolved_offsets[prev_idx]
-            let end_v = resolved_offsets[next_idx]
-            let span = (next_idx - prev_idx).to_f64()
-            for k in (prev_idx + 1)..next_idx {
-                let frac = (k - prev_idx).to_f64() / span
-                resolved_offsets[k] = start_v + (end_v - start_v) * frac
-            }
-            idx = next_idx
-        } else {
-            idx += 1
-        }
-    }
-
-    let stops: Vec<GradientStop> = []
-    for k in 0..count {
-        stops.push(GradientStop { offset: resolved_offsets[k], color: raw_colors[k] })
-    }
-    stops
+    resolve_gradient_stops(out.view_of(), 1.0, true)
 }
 
-priv fn css_parse_linear_gradient_with_current(raw: str, current: Color) -> Option<LinearGradient> {
+priv fn css_parse_linear_gradient_with_current(raw: str, current: Color, ctx: CssEvalCtx) -> Option<LinearGradient> {
     let t = raw.trim()
     let lower = std.text.ascii_lower_str(t)
     let repeating = lower.contains("repeating-linear-gradient(")
@@ -639,7 +649,7 @@ priv fn css_parse_linear_gradient_with_current(raw: str, current: Color) -> Opti
         }
     }
 
-    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current)
+    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current, ctx, false)
     if stops.len() < 2 {
         return .None
     }
@@ -647,7 +657,7 @@ priv fn css_parse_linear_gradient_with_current(raw: str, current: Color) -> Opti
 }
 
 pub fn parse_linear_gradient(raw: str) -> Option<LinearGradient> {
-    css_parse_linear_gradient_with_current(raw, Color.black())
+    css_parse_linear_gradient_with_current(raw, Color.black(), css_default_eval_ctx())
 }
 
 priv fn css_parse_pos_axis_pct(tok: str) -> Option<f64> {
@@ -666,7 +676,34 @@ priv fn css_parse_pos_axis_pct(tok: str) -> Option<f64> {
     .None
 }
 
-priv fn css_parse_radial_gradient_with_current(raw: str, current: Color) -> Option<RadialGradient> {
+// True when no token of a gradient's first argument is a colour (it configures the shape).
+priv fn css_gradient_arg_is_config(arg: str, current: Color) -> bool {
+    let toks = css_split_ws_tokens(arg)
+    if toks.is_empty() {
+        return false
+    }
+    for t in toks {
+        if css_parse_color_with_current(t, current) is .Some(_) {
+            return false
+        }
+    }
+    true
+}
+
+// `at <position>` of radial and conic gradients: (frac_x, pt_x, frac_y, pt_y).
+priv fn css_gradient_at_position(toks: [str], from: u64, ctx: CssEvalCtx) -> (f64, f64, f64, f64) {
+    let pos_s = ""
+    for k in from..toks.len() {
+        if !pos_s.is_empty() { pos_s.push(" ") }
+        pos_s.push(toks[k])
+    }
+    let (lx, ly) = css_parse_position_2d(pos_s, ctx, 50.0)
+    let (fx, px) = css_len_frac_pt(lx, 0.5)
+    let (fy, py) = css_len_frac_pt(ly, 0.5)
+    (fx, px, fy, py)
+}
+
+priv fn css_parse_radial_gradient_with_current(raw: str, current: Color, ctx: CssEvalCtx) -> Option<RadialGradient> {
     let t = raw.trim()
     let lower = std.text.ascii_lower_str(t)
     let repeating = lower.contains("repeating-radial-gradient(")
@@ -683,47 +720,67 @@ priv fn css_parse_radial_gradient_with_current(raw: str, current: Color) -> Opti
 
     let cx: f64 = 0.5
     let cy: f64 = 0.5
-    let rx: f64 = 0.5
-    let ry: f64 = 0.5
+    let cx_off: f64 = 0.0
+    let cy_off: f64 = 0.0
+    let rx: f64 = 0.0
+    let ry: f64 = 0.0
+    let rx_off: f64 = 0.0
+    let ry_off: f64 = 0.0
+    // CSS default: ellipse farthest-corner.
+    let size_kw = RADIAL_SIZE_FARTHEST_CORNER
+    let shape: u8 = 0u8 // 0 = unspecified, 1 = circle, 2 = ellipse
     let stop_start: u64 = 0
 
-    let first_toks = css_split_ws_tokens(args[0])
-    let first_is_color = !first_toks.is_empty() && css_parse_color_with_current(first_toks[0], current) is .Some(_)
-    if !first_is_color && !first_toks.is_empty() {
+    if css_gradient_arg_is_config(args[0], current) {
         stop_start = 1
-        let is_circle = false
-        let at_idx: Option<u64> = .None
-        for fi in 0..first_toks.len() {
-            match packed_str_idx(";circle;at;closest-side;farthest-corner;closest-corner;farthest-side;", std.text.ascii_lower_str(first_toks[fi])) {
-                0 => is_circle = true
-                1 => at_idx = .Some(fi)
-                2 | 4 | 5 => { rx = 0.5; ry = 0.5 }
-                3 => { rx = 0.7071; ry = 0.7071 }
-                _ => {}
-            }
-        }
-        if at_idx is .Some(ai) {
-            if ai + 1 < first_toks.len() {
-                let t1 = std.text.ascii_lower_str(first_toks[ai + 1])
-                if t1 == "top" || t1 == "bottom" {
-                    cy = if t1 == "top" { 0.0 } else { 1.0 }
-                    if ai + 2 < first_toks.len() {
-                        if css_parse_pos_axis_pct(first_toks[ai + 2]) is .Some(v) { cx = v }
-                    }
-                } else {
-                    if css_parse_pos_axis_pct(first_toks[ai + 1]) is .Some(v) { cx = v }
-                    if ai + 2 < first_toks.len() {
-                        if css_parse_pos_axis_pct(first_toks[ai + 2]) is .Some(v) { cy = v }
+        let toks = css_split_ws_tokens(args[0])
+        let lens: Vec<Length> = []
+        let at_idx = toks.len()
+        for fi in 0..toks.len() {
+            let tl = std.text.ascii_lower_str(toks[fi])
+            match packed_str_idx(";circle;ellipse;at;closest-side;farthest-side;closest-corner;farthest-corner;", tl) {
+                0 => shape = 1u8
+                1 => shape = 2u8
+                2 => { at_idx = fi; break }
+                3 => size_kw = RADIAL_SIZE_CLOSEST_SIDE
+                4 => size_kw = RADIAL_SIZE_FARTHEST_SIDE
+                5 => size_kw = RADIAL_SIZE_CLOSEST_CORNER
+                6 => size_kw = RADIAL_SIZE_FARTHEST_CORNER
+                _ => {
+                    if css_len(toks[fi], ctx) is .Some(l) {
+                        lens.push(l)
                     }
                 }
             }
         }
-        if is_circle {
-            ry = rx
+        if lens.len() == 1u64 {
+            let (f, p) = css_len_frac_pt(lens[0], 0.5)
+            rx = f
+            rx_off = p
+            ry = f
+            ry_off = p
+            size_kw = RADIAL_SIZE_EXPLICIT
+            if shape == 0u8 { shape = 1u8 }
+        } else if lens.len() >= 2u64 {
+            let (f0, p0) = css_len_frac_pt(lens[0], 0.5)
+            let (f1, p1) = css_len_frac_pt(lens[1], 0.5)
+            rx = f0
+            rx_off = p0
+            ry = f1
+            ry_off = p1
+            size_kw = RADIAL_SIZE_EXPLICIT
+            if shape == 0u8 { shape = 2u8 }
+        }
+        if at_idx + 1u64 < toks.len() {
+            let (fx, px, fy, py) = css_gradient_at_position(toks.view_of(), at_idx + 1u64, ctx)
+            cx = fx
+            cx_off = px
+            cy = fy
+            cy_off = py
         }
     }
 
-    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current)
+    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current, ctx, false)
     if stops.len() < 2 {
         return .None
     }
@@ -738,11 +795,76 @@ priv fn css_parse_radial_gradient_with_current(raw: str, current: Color) -> Opti
         is_pct: true
         repeating
         stops
+        size_kw
+        circle: shape == 1u8
+        cx_off
+        cy_off
+        rx_off
+        ry_off
     })
 }
 
 pub fn parse_radial_gradient(raw: str) -> Option<RadialGradient> {
-    css_parse_radial_gradient_with_current(raw, Color.black())
+    css_parse_radial_gradient_with_current(raw, Color.black(), css_default_eval_ctx())
+}
+
+priv fn css_parse_conic_gradient_with_current(raw: str, current: Color, ctx: CssEvalCtx) -> Option<ConicGradient> {
+    let t = raw.trim()
+    let lower = std.text.ascii_lower_str(t)
+    let repeating = lower.contains("repeating-conic-gradient(")
+    let inner_opt = if repeating {
+        css_extract_func_inner(t, "repeating-conic-gradient(")
+    } else {
+        css_extract_func_inner(t, "conic-gradient(")
+    }
+    let .Some(inner) = inner_opt else { return .None }
+    let args = css_split_top_level(inner, ',')
+    if args.len() < 2 {
+        return .None
+    }
+    let from_deg: f64 = 0.0
+    let cx: f64 = 0.5
+    let cy: f64 = 0.5
+    let cx_off: f64 = 0.0
+    let cy_off: f64 = 0.0
+    let stop_start: u64 = 0
+    if css_gradient_arg_is_config(args[0], current) {
+        stop_start = 1
+        let toks = css_split_ws_tokens(args[0])
+        let fi: u64 = 0
+        while fi < toks.len() {
+            let tl = std.text.ascii_lower_str(toks[fi])
+            if tl == "from" && fi + 1u64 < toks.len() {
+                if css_parse_angle_deg(toks[fi + 1u64]) is .Some(d) {
+                    from_deg = d
+                } else if toks[fi + 1u64].trim() == "0" {
+                    from_deg = 0.0
+                } else {
+                    return .None
+                }
+                fi += 2u64
+            } else if tl == "at" {
+                let (fx, px, fy, py) = css_gradient_at_position(toks.view_of(), fi + 1u64, ctx)
+                cx = fx
+                cx_off = px
+                cy = fy
+                cy_off = py
+                break
+            } else {
+                // `in <colorspace>` and other unsupported syntax: skip the token.
+                fi += 1u64
+            }
+        }
+    }
+    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current, ctx, true)
+    if stops.len() < 2 {
+        return .None
+    }
+    .Some(ConicGradient { from_deg, cx, cy, cx_off, cy_off, repeating, stops })
+}
+
+pub fn parse_conic_gradient(raw: str) -> Option<ConicGradient> {
+    css_parse_conic_gradient_with_current(raw, Color.black(), css_default_eval_ctx())
 }
 
 // ============================================================================
@@ -4542,7 +4664,7 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         21 => { dst.border_top = src.border_top; dst.border_right = src.border_right; dst.border_bottom = src.border_bottom; dst.border_left = src.border_left }
         22 => dst.border_radius = src.border_radius
         23 => dst.background_color = src.background_color
-        24 => { dst.background_color = src.background_color; dst.background_gradient = src.background_gradient.clone(); dst.background_radial_gradient = src.background_radial_gradient.clone(); dst.background_image_url = src.background_image_url.clone() }
+        24 => { dst.background_color = src.background_color; dst.background_gradient = src.background_gradient.clone(); dst.background_radial_gradient = src.background_radial_gradient.clone(); dst.background_conic_gradient = src.background_conic_gradient.clone(); dst.background_image_url = src.background_image_url.clone() }
         25 => dst.color = src.color
         26 => dst.font_family = src.font_family.clone()
         27 => dst.font_size = src.font_size
@@ -4640,13 +4762,19 @@ priv fn css_apply_corner_radius(mut cr: CornerRadii, val: str, ctx: CssEvalCtx, 
     }
 }
 
-priv fn css_apply_bg_image_source(mut style: ComputedStyle, val: str) {
-    if css_parse_radial_gradient_with_current(val, style.color) is .Some(rg) {
+priv fn css_apply_bg_image_source(mut style: ComputedStyle, val: str, ctx: CssEvalCtx) {
+    if css_parse_conic_gradient_with_current(val, style.color, ctx) is .Some(cg) {
+        style.background_conic_gradient = .Some(cg)
+        style.background_radial_gradient = .None
+        style.background_gradient = .None
+    } else if css_parse_radial_gradient_with_current(val, style.color, ctx) is .Some(rg) {
         style.background_radial_gradient = .Some(rg)
         style.background_gradient = .None
-    } else if css_parse_linear_gradient_with_current(val, style.color) is .Some(lg) {
+        style.background_conic_gradient = .None
+    } else if css_parse_linear_gradient_with_current(val, style.color, ctx) is .Some(lg) {
         style.background_gradient = .Some(lg)
         style.background_radial_gradient = .None
+        style.background_conic_gradient = .None
     } else {
         let uri = css_extract_url_data_uri(val)
         if !uri.is_empty() { style.background_image_url = uri }
@@ -4898,9 +5026,9 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         34 => { if css_parse_color_with_current(val, style.color) is .Some(c) { style.background_color = c } }
         35 => {
             if v_lower == "none" {
-                style.background_gradient = .None; style.background_radial_gradient = .None; style.background_image_url = ""
+                style.background_gradient = .None; style.background_radial_gradient = .None; style.background_conic_gradient = .None; style.background_image_url = ""
             } else {
-                css_apply_bg_image_source(mut style, val)
+                css_apply_bg_image_source(mut style, val, ctx)
             }
         }
         36 => style.background_size = css_parse_background_size(val, ctx)
@@ -4912,12 +5040,16 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             }
         }
         39 => {
-            style.background_gradient = .None; style.background_radial_gradient = .None; style.background_image_url = ""
+            style.background_gradient = .None; style.background_radial_gradient = .None; style.background_conic_gradient = .None; style.background_image_url = ""
             if packed_str_has(";none;transparent;", v_lower) {
                 style.background_color = Color.transparent()
             } else {
-                css_apply_bg_image_source(mut style, val)
-                for tok in css_split_ws_tokens(val) {
+                css_apply_bg_image_source(mut style, val, ctx)
+                // Layered backgrounds: a colour is only allowed in (and taken from) the
+                // final layer, e.g. `repeating-linear-gradient(...), #fd0`.
+                let layers = css_split_top_level(val, ',')
+                let last_layer = if layers.is_empty() { val } else { layers[layers.len() - 1u64] }
+                for tok in css_split_ws_tokens(last_layer) {
                     let tl = std.text.ascii_lower_str(tok)
                     let ri = packed_str_idx(";repeat;repeat-x;repeat-y;no-repeat;", tl)
                     if ri >= 0 {

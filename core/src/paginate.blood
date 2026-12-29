@@ -578,6 +578,7 @@ priv fn is_plain_table_style(st: ComputedStyle) -> bool {
         && st.border_radius.is_zero()
         && st.background_gradient.is_none()
         && st.background_radial_gradient.is_none()
+        && st.background_conic_gradient.is_none()
         && st.overflow == Overflow.Visible
         && st.outline.width <= 0.0
 }
@@ -1531,6 +1532,7 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     !style_pool.styles[sid].background_color.is_transparent()
         || style_pool.styles[sid].background_gradient.is_some()
         || style_pool.styles[sid].background_radial_gradient.is_some()
+        || style_pool.styles[sid].background_conic_gradient.is_some()
         || extra_chrome
         || !style_pool.styles[sid].box_shadows.is_empty()
         || bdr.top > 0.0
@@ -4687,6 +4689,13 @@ priv fn run_paint_stack(
                             gradient: rgrad.clone()
                         })
                     }
+                    if style_pool.styles[sid].background_conic_gradient is .Some(cgrad) {
+                        cmds.push(DrawCommand.FillConicGradient {
+                            rect: bg_r
+                            radii: bg_rad
+                            gradient: cgrad.clone()
+                        })
+                    }
                     if has_extra {
                         if extras[b.extra_id.to_u64()].background_image_id is .Some(bg_img_id) {
                             paint_background_image(mut cmds, bg_img_id, paint_r, radii, style_pool.styles[sid], images)
@@ -5411,6 +5420,7 @@ priv fn box_tree_needs_writer_objects(
         if style_pool.styles[sid].opacity < 0.999
             || style_pool.styles[sid].background_gradient.is_some()
             || style_pool.styles[sid].background_radial_gradient.is_some()
+            || style_pool.styles[sid].background_conic_gradient.is_some()
         {
             return true
         }

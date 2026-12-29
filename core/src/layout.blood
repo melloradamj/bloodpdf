@@ -6902,7 +6902,13 @@ priv struct FlexItemInfo {
     style_id: u32
     order: i32
     dom_index: u64
+    // Flex base size (CSS Flexbox §9.2.3), not clamped by min/max.
     base_main: f64
+    // Hypothetical main size: the base size clamped by min/max sizes.
+    hyp_main: f64
+    // Padding and border on the main axis: shrinking is weighted by the
+    // inner (content-box) flex base size (CSS Flexbox §9.7 step 4c).
+    main_chrome: f64
     target_main: f64
     min_main: f64
     max_main: f64
@@ -7126,6 +7132,31 @@ priv fn flex_cross_offset(
     }
 }
 
+// Gives `node_id` a style whose size on one axis (preferred, min and max) is
+// auto, so measuring or laying it out yields its content size, as the flex
+// automatic minimum size needs (CSS Flexbox §4.5). Returns the style to put
+// back with restore_node_style.
+priv fn swap_in_auto_size_style(mut state: LayoutState, node_id: u32, horizontal: bool) -> u32 {
+    let old = state.styled.node_style_id(node_id)
+    let ms = state.styled.pool.get(old)
+    if horizontal {
+        ms.width = Length.auto()
+        ms.min_width = Length.auto()
+        ms.max_width = Length.none()
+    } else {
+        ms.height = Length.auto()
+        ms.min_height = Length.auto()
+        ms.max_height = Length.none()
+    }
+    let nsid = state.styled.pool.intern(move ms)
+    state.styled.node_style[node_id.to_u64()] = nsid
+    old
+}
+
+priv fn restore_node_style(mut state: LayoutState, node_id: u32, sid: u32) -> () {
+    state.styled.node_style[node_id.to_u64()] = sid
+}
+
 priv fn layout_flex_box_impl(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -7188,6 +7219,8 @@ priv fn layout_flex_box_impl(
             let iw = measure_text_intrinsic(fonts, ctxt, st_now)
             let tfid = fonts.resolve(st_now.font_family, st_now.font_weight, st_now.font_style)
             let base = if is_row { iw.max_w } else { resolve_line_height_for_font(fonts, tfid, st_now) }
+            // min-width: auto of an anonymous item is its min-content width.
+            let anon_min = if is_row { std.f64.min(iw.min_w, base) } else { 0.0 }
             items.push(FlexItemInfo {
                 node_id: cid
                 is_anon_text: true
@@ -7196,8 +7229,10 @@ priv fn layout_flex_box_impl(
                 order: 0
                 dom_index: dom_idx
                 base_main: base
+                hyp_main: std.f64.max(base, anon_min)
+                main_chrome: 0.0
                 target_main: base
-                min_main: 0.0
+                min_main: anon_min
                 max_main: 1.0e9
                 margin_main_start: 0.0
                 margin_main_end: 0.0
@@ -7268,52 +7303,97 @@ priv fn layout_flex_box_impl(
                 measure_node_intrinsic(state, fonts, cid, 0u32)
             }
             let intrinsic_outer = std.f64.max(0.0, iw.max_w - std.f64.max(0.0, cm.left) - std.f64.max(0.0, cm.right))
+            let specified_w: Option<f64> = if cs.width.resolve_opt(cw) is .Some(w_v) {
+                .Some(if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(w_v, h_ch) } else { w_v + h_ch })
+            } else {
+                .None
+            }
             if cs.flex_basis.resolve_opt(cw) is .Some(fb_v) {
                 base_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(fb_v, h_ch) } else { fb_v + h_ch }
-            } else if cs.width.resolve_opt(cw) is .Some(w_v) {
-                base_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(w_v, h_ch) } else { w_v + h_ch }
+            } else if specified_w is .Some(sw) {
+                base_main = sw
             } else {
-                base_main = std.f64.min(intrinsic_outer, cw)
+                // flex-basis: content sizes the item at its max-content width,
+                // even when that is wider than the container.
+                base_main = intrinsic_outer
+            }
+            if cs.max_width.resolve_opt(cw) is .Some(mx) {
+                max_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(mx, h_ch) } else { mx + h_ch }
             }
             if cs.min_width.resolve_opt(cw) is .Some(mn) {
                 min_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(mn, h_ch) } else { mn + h_ch }
             } else if cs.overflow != Overflow.Visible || is_svg_tag(ctag, cn.is_svg) {
                 min_main = h_ch
             } else {
-                min_main = std.f64.max(h_ch, std.f64.min(std.f64.max(0.0, iw.min_w - std.f64.max(0.0, cm.left) - std.f64.max(0.0, cm.right)), base_main))
+                // min-width: auto (CSS Flexbox §4.5): the content size suggestion
+                // (min-content width), or the specified width if smaller, never
+                // above the max-width.
+                // An item's own width would stand in for its content's width.
+                let content_iw = if specified_w.is_some() && !state.dom.node_tag_is(cid, "img") {
+                    let saved_sid = swap_in_auto_size_style(mut state, cid, true)
+                    let ciw = measure_node_intrinsic(state, fonts, cid, 0u32)
+                    restore_node_style(mut state, cid, saved_sid)
+                    ciw
+                } else {
+                    iw
+                }
+                let content_min = std.f64.max(0.0, content_iw.min_w - std.f64.max(0.0, cm.left) - std.f64.max(0.0, cm.right))
+                let sugg = if specified_w is .Some(sw) { std.f64.min(content_min, sw) } else { content_min }
+                min_main = std.f64.max(h_ch, std.f64.min(sugg, max_main))
             }
-            if cs.max_width.resolve_opt(cw) is .Some(mx) {
-                max_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(mx, h_ch) } else { mx + h_ch }
-            }
-            base_main = std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
         } else {
             let cs_box_sizing = cs.box_sizing
             let cs_fb_opt = cs.flex_basis.resolve_opt(child_avail_h)
             let cs_h_opt = cs.height.resolve_opt(child_avail_h)
             let cs_min_h_opt = cs.min_height.resolve_opt(child_avail_h)
             let cs_max_h_opt = cs.max_height.resolve_opt(child_avail_h)
+            let cs_overflow = cs.overflow
+            // min-height: auto raises a flex-basis below the content height
+            // (the hypothetical size), and stops shrinking when the container's
+            // height is definite; a set height alone is never below it.
+            let needs_auto_min = cs_min_h_opt.is_none()
+                && cs_overflow == Overflow.Visible
+                && (cs_fb_opt.is_some() || definite_ch.is_some() || cs_h_opt.is_none())
+            let content_h = -1.0
             if cs_fb_opt is .Some(fb_v) {
                 base_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(fb_v, v_ch) } else { fb_v + v_ch }
             } else if cs_h_opt is .Some(h_v) {
                 base_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(h_v, v_ch) } else { h_v + v_ch }
-            } else {
-                // Measure-only pass: restore CSS counters after it, or the real
-                // layout below counts every counter-increment a second time.
+            }
+            if (cs_fb_opt.is_none() && cs_h_opt.is_none()) || needs_auto_min {
+                // Measure-only pass (with height auto: the content height):
+                // restore CSS counters after it, or the real layout below
+                // counts every counter-increment a second time.
                 let saved_counters = state.counters.clone()
                 let saved_cdepth = state.counter_depth
+                let saved_sid = swap_in_auto_size_style(mut state, cid, false)
                 let probe = layout_element(mut state, mut fonts, cid, cw, child_avail_h, href, .None)
+                restore_node_style(mut state, cid, saved_sid)
                 state.counters = move saved_counters
                 state.counter_depth = saved_cdepth
-                base_main = probe.rect.h
-            }
-            if cs_min_h_opt is .Some(mn) {
-                min_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mn, v_ch) } else { mn + v_ch }
+                content_h = probe.rect.h
+                if cs_fb_opt.is_none() && cs_h_opt.is_none() {
+                    // With no height, min/max-height clamp it below (hyp_main).
+                    base_main = probe.rect.h
+                }
             }
             if cs_max_h_opt is .Some(mx) {
                 max_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mx, v_ch) } else { mx + v_ch }
             }
-            base_main = std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
+            if cs_min_h_opt is .Some(mn) {
+                min_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mn, v_ch) } else { mn + v_ch }
+            } else if needs_auto_min && content_h >= 0.0 {
+                // min-height: auto: the content height, or the specified height
+                // if smaller, never above the max-height.
+                let spec_h = if cs_h_opt is .Some(h_v) {
+                    if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(h_v, v_ch) } else { h_v + v_ch }
+                } else {
+                    content_h
+                }
+                min_main = std.f64.max(v_ch, std.f64.min(std.f64.min(content_h, spec_h), max_main))
+            }
         }
+        let hyp_main = std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
 
         items.push(FlexItemInfo {
             node_id: cid
@@ -7323,7 +7403,9 @@ priv fn layout_flex_box_impl(
             order: cs_order
             dom_index: dom_idx
             base_main
-            target_main: base_main
+            hyp_main
+            main_chrome: if is_row { h_ch } else { v_ch }
+            target_main: hyp_main
             min_main
             max_main
             margin_main_start: m_start
@@ -7360,7 +7442,7 @@ priv fn layout_flex_box_impl(
             let ls: u64 = 0
             let used = 0.0
             for i in 0..n_items {
-                let item_outer = items[i].base_main + items[i].margin_main_start + items[i].margin_main_end
+                let item_outer = items[i].hyp_main + items[i].margin_main_start + items[i].margin_main_end
                 let gap = if i > ls { main_gap } else { 0.0 }
                 if i > ls && used + gap + item_outer > main_avail + 0.5 {
                     flex_lines.push((ls, i))
@@ -7400,16 +7482,21 @@ priv fn layout_flex_box_impl(
         let count = le - ls
         let total_gaps = if count > 1u64 { main_gap * (count - 1u64).to_f64() } else { 0.0 }
 
+        // CSS Flexbox §9.7: grow or shrink from the hypothetical main sizes;
+        // items with a zero factor, or whose base size is already past their
+        // hypothetical size in that direction, are frozen at it.
         let init_sum = total_gaps
         for i in ls..le {
-            items[i].target_main = items[i].base_main
+            items[i].target_main = items[i].hyp_main
             items[i].frozen = false
-            init_sum = init_sum + items[i].base_main + items[i].margin_main_start + items[i].margin_main_end
+            init_sum = init_sum + items[i].hyp_main + items[i].margin_main_start + items[i].margin_main_end
         }
         let growing = (main_avail - init_sum) > 0.01
 
         for i in ls..le {
-            if (growing && items[i].flex_grow <= 0.0) || (!growing && items[i].flex_shrink <= 0.0) {
+            if (growing && (items[i].flex_grow <= 0.0 || items[i].base_main > items[i].hyp_main + 0.001))
+                || (!growing && (items[i].flex_shrink <= 0.0 || items[i].base_main < items[i].hyp_main - 0.001))
+            {
                 items[i].frozen = true
             }
         }
@@ -7431,7 +7518,7 @@ priv fn layout_flex_box_impl(
                         sum_unfrozen_base = sum_unfrozen_base + items[i].base_main + m_sum
                         sum_grow = sum_grow + items[i].flex_grow
                         sum_shrink = sum_shrink + items[i].flex_shrink
-                        sum_scaled_shrink = sum_scaled_shrink + items[i].flex_shrink * std.f64.max(items[i].base_main, 1.0)
+                        sum_scaled_shrink = sum_scaled_shrink + items[i].flex_shrink * std.f64.max(items[i].base_main - items[i].main_chrome, 1.0)
                     }
                 }
                 if unfrozen_cnt == 0u64 {
@@ -7457,7 +7544,7 @@ priv fn layout_flex_box_impl(
                     let eff_def = if sum_shrink < 1.0 { (-rem_free) * sum_shrink } else { -rem_free }
                     for i in ls..le {
                         if !items[i].frozen {
-                            let weight = items[i].flex_shrink * std.f64.max(items[i].base_main, 1.0)
+                            let weight = items[i].flex_shrink * std.f64.max(items[i].base_main - items[i].main_chrome, 1.0)
                             let raw = items[i].base_main - eff_def * (weight / sum_scaled_shrink)
                             let clamped = std.f64.clamp(raw, items[i].min_main, std.f64.max(items[i].min_main, items[i].max_main))
                             items[i].target_main = clamped

@@ -2796,3 +2796,98 @@ test "layout sticky inside a scroll container uses its content box and bottom" {
     // pulled up from 150 so its bottom is 10pt above the scrollport's bottom
     assert lt_approx(lt_must_id(lo, "b").rect.y, sc2.rect.y + 100.0 - 10.0 - 20.0, 0.1)
 }
+
+// ============================================================================
+// Flexbox sizing (CSS Flexbox §4.5, §9.2, §9.7)
+// ============================================================================
+
+test "layout flex item min-width auto keeps its min-content width" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .r { display: flex; width: 200pt; }
+      .w { display: inline-block; width: 150pt; height: 10pt; }
+    </style></head><body>
+      <div class="r"><div id="a"><span class="w"></span></div><div id="b" style="width: 150pt"></div></div>
+      <div class="r"><div id="c" style="min-width: 0"><span class="w"></span></div><div id="d" style="width: 150pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // a cannot go below its 150pt content, b (empty) takes all the shrinking
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 50.0, 0.1)
+    // min-width: 0 lets c shrink with b in proportion to their base sizes
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, 100.0, 0.1)
+}
+
+test "layout flex shrink is scaled by flex base size and a set width is not a minimum" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .r { display: flex; width: 200pt; }
+      .w { display: inline-block; width: 150pt; height: 10pt; }
+    </style></head><body>
+      <div class="r"><div id="a" style="width: 300pt"></div><div id="b" style="width: 100pt"></div></div>
+      <div class="r"><div id="c" style="width: 100pt; flex-shrink: 3"></div><div id="d" style="width: 200pt"></div></div>
+      <div class="r"><div id="e"><span class="w"></span> <span class="w"></span></div><div id="g" style="min-width: 0"><span class="w" style="width: 100pt"></span></div></div>
+      <div class="r"><div id="h" style="width: 100pt; padding-left: 100pt"></div><div id="k" style="width: 200pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // 200pt too much: 300 * 200/400 and 100 * 200/400 come off
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 50.0, 0.1)
+    // weights 3 * 100 and 1 * 200: c loses 60, d loses 40
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 40.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, 160.0, 0.1)
+    // e's base size is its max-content width (300pt and a space), wider than
+    // the container, not the container width: e ~150, g ~50 (was 133 / 67)
+    let e = lt_must_id(lo, "e")
+    let g = lt_must_id(lo, "g")
+    assert e.rect.w > 148.0 && e.rect.w < 153.0
+    assert lt_approx(e.rect.w + g.rect.w, 200.0, 0.1)
+    // shrinking is weighted by the inner (content-box) base size: 100 vs 200,
+    // so h loses 66.7 and k 133.3 (padding does not count)
+    assert lt_approx(lt_must_id(lo, "h").rect.w, 133.33, 0.1)
+    assert lt_approx(lt_must_id(lo, "k").rect.w, 66.67, 0.1)
+}
+
+test "layout flex 1 grows from a zero basis but not below min-content" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .r { display: flex; width: 300pt; }
+      .r > div { flex: 1; }
+      .w { display: inline-block; width: 150pt; height: 10pt; }
+    </style></head><body>
+      <div class="r"><div id="a"></div><div id="b"></div><div id="c"></div></div>
+      <div class="r"><div id="d"></div><div id="e"><span class="w"></span></div><div id="f"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e").rect.w, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, 75.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f").rect.w, 75.0, 0.1)
+}
+
+test "layout column flex item min-height auto keeps its content height" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .col { display: flex; flex-direction: column; width: 100pt; height: 100pt; }
+      .tall { display: block; height: 60pt; }
+    </style></head><body>
+      <div class="col"><div id="a"><span class="tall"></span></div><div id="b" style="height: 80pt"></div></div>
+      <div style="display: flex; flex-direction: column; width: 100pt"><div id="c" style="flex: 1"><span class="tall"></span></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // a cannot shrink below its 60pt content; b has no content and takes the rest
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 60.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.h, 40.0, 0.1)
+    // flex: 1 (basis 0) in an auto-height column is still as tall as its content
+    assert lt_approx(lt_must_id(lo, "c").rect.h, 60.0, 0.1)
+}

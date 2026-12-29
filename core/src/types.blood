@@ -1364,9 +1364,10 @@ pub fn ComputedStyle.default() -> ComputedStyle {
 
         width: Length.auto()
         height: Length.auto()
-        min_width: Length.pt(0.0)
+        // `auto`: 0 except for flex items (CSS Flexbox §4.5).
+        min_width: Length.auto()
         max_width: Length.none()
-        min_height: Length.pt(0.0)
+        min_height: Length.auto()
         max_height: Length.none()
 
         margin_top: Length.pt(0.0)

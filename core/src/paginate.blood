@@ -4676,16 +4676,21 @@ priv fn run_paint_stack(
                 if clip_overflow {
                     cmds.push(DrawCommand.RestoreState)
                 }
-                if visible && rect.w > 0.0 && rect.h > 0.0 {
+                if rect.w > 0.0 && rect.h > 0.0 {
                     if is_collapsed_cell {
+                        // Collapsed borders belong to the table, not the cell: Chrome draws
+                        // them even around a `visibility: hidden` cell (but not when the table
+                        // itself is hidden, checked when the table exits below).
                         deferred_collapsed.push((rect, border_top, border_right, border_bottom, border_left))
-                    } else {
+                    } else if visible {
                         paint_borders_sides(mut cmds, rect, radii, border_top, border_right, border_bottom, border_left)
                     }
                 }
                 if is_table_box && !deferred_collapsed.is_empty() {
-                    for dcb in move deferred_collapsed {
-                        paint_collapsed_cell_borders(mut cmds, dcb.0, dcb.1, dcb.2, dcb.3, dcb.4)
+                    if visible {
+                        for dcb in move deferred_collapsed {
+                            paint_collapsed_cell_borders(mut cmds, dcb.0, dcb.1, dcb.2, dcb.3, dcb.4)
+                        }
                     }
                     deferred_collapsed = []
                 }

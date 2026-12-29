@@ -2298,7 +2298,11 @@ priv struct InlineTextProps {
 priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
     InlineTextProps {
         font_size: s.font_size
-        color: s.color
+        // `visibility: hidden` text keeps its place in the line but paints nothing; Chrome
+        // emits no glyphs for it. Runs live on line boxes (not on the hidden element's own
+        // box), so the painter's per-box visibility check cannot see them: give hidden text
+        // a fully transparent colour, which every text emitter already skips.
+        color: if s.visibility == Visibility.Hidden { Color.transparent() } else { s.color }
         letter_spacing: s.letter_spacing
         word_spacing: s.word_spacing
         white_space: s.white_space

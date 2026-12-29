@@ -1515,6 +1515,11 @@ pub struct ComputedStyle {
     pub text_decoration_style: TextDecorationStyle
     pub text_decoration_thickness: f64
     pub font_variant: FontVariant
+    // font-variant-numeric as NUM_* bits ('tnum', 'lnum', 'onum'); font-feature-settings turns
+    // those features on / off over it (layout: style_numeric_set)
+    pub font_numeric: u8
+    pub font_feat_on: u8
+    pub font_feat_off: u8
     pub direction: Direction
     pub dir_auto: bool
     pub unicode_bidi: UnicodeBidi
@@ -1674,6 +1679,9 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         text_decoration_style: TextDecorationStyle.Solid
         text_decoration_thickness: 0.0
         font_variant: FontVariant.Normal
+        font_numeric: 0u8
+        font_feat_on: 0u8
+        font_feat_off: 0u8
         direction: Direction.Ltr
         dir_auto: false
         unicode_bidi: UnicodeBidi.Normal
@@ -2086,6 +2094,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.text_decoration_style != b.text_decoration_style
         || a.text_decoration_thickness != b.text_decoration_thickness
         || a.font_variant != b.font_variant || a.direction != b.direction
+        || a.font_numeric != b.font_numeric || a.font_feat_on != b.font_feat_on
+        || a.font_feat_off != b.font_feat_off
         || a.dir_auto != b.dir_auto || a.unicode_bidi != b.unicode_bidi
         || a.background_size.kind != b.background_size.kind
         || !len_eq(a.background_size.width, b.background_size.width)

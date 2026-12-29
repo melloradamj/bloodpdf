@@ -1428,6 +1428,10 @@ priv fn measure_text_with_fallback(
         if s.font_variant != FontVariant.Normal {
             return measure_small_caps_text(fonts, primary_fid, s, text) + ws_extra
         }
+        let num_set = style_numeric_set(s)
+        if num_set != 0u8 {
+            return fonts.measure_text_numeric(primary_fid, text, s.font_size, s.letter_spacing, num_set) + ws_extra
+        }
         return fonts.measure_text(primary_fid, text, s.font_size, s.letter_spacing) + ws_extra
     }
     let total = ws_extra
@@ -2624,6 +2628,14 @@ priv struct InlineTextProps {
     overflow_wrap_break: bool
     // style whose text-shadow list the text draws (STYLE_NONE: no shadow)
     shadow_sid: u32
+    // numeric feature set of its digits (style_numeric_set)
+    num_set: u8 = 0u8
+}
+
+// The OpenType numeric features ('tnum', 'lnum', 'onum' as NUM_* bits) a style's digits use:
+// font-variant-numeric, with font-feature-settings turning features on or off over it.
+priv fn style_numeric_set(s: ComputedStyle) -> u8 {
+    (s.font_numeric & (s.font_feat_off ^ 0xFFu8)) | s.font_feat_on
 }
 
 priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
@@ -2645,6 +2657,7 @@ priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
         word_break_all: s.word_break_all
         overflow_wrap_break: s.overflow_wrap_break
         shadow_sid: STYLE_NONE
+        num_set: style_numeric_set(s)
     }
 }
 
@@ -2654,6 +2667,10 @@ priv enum InlineAtomKind {
     HardBreak
     SoftBreak
     AtomicBox { box: LayoutBox, baseline_offset: f64 }
+    // An inline box with no content (push_empty_inline_strut): no width of its own, but its strut
+    // (font metrics and line-height) counts in its line's height. `empty`: no inline-start/end
+    // padding, border (or, in standards mode, margin), so on its own it leaves the line empty.
+    Strut { empty: bool }
 }
 
 priv struct InlineAtom {
@@ -2947,7 +2964,7 @@ priv fn inline_atoms_tail_text(atoms: [InlineAtom]) -> str {
     while i > 0u64 {
         i = i - 1u64
         match atoms[i].kind {
-            InlineAtomKind.SoftBreak => continue
+            InlineAtomKind.SoftBreak | InlineAtomKind.Strut { .. } => continue
             InlineAtomKind.Word { text } => return text.clone()
             _ => return ""
         }
@@ -2977,6 +2994,9 @@ priv fn push_text_atoms_impl(
         return
     }
     let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+    // tabular / lining / old-style digits: the words measure with them (put back at the end)
+    let num_set = style_numeric_set(s)
+    let num_prev = fonts.set_numeric_variant(font_id, num_set)
     let ascent = fonts.ascent_pt(font_id, s.font_size)
     let descent = -fonts.descent_pt(font_id, s.font_size)
     let lh = resolve_line_height_for_font(fonts, font_id, s)
@@ -3036,8 +3056,9 @@ priv fn push_text_atoms_impl(
                 }
                 // CSS Text 3 §4.1.1: a collapsible space right after another one collapses away, also
                 // across inline element boundaries and floats ("text <span> more</span>" has one space)
-                if !span_chrome && !atoms.is_empty()
-                    && (atoms[atoms.len() - 1u64].kind is InlineAtomKind.Space { collapsible: prev_coll, .. })
+                let prev_i = atom_before_struts(atoms.view_of(), atoms.len())
+                if !span_chrome && prev_i < atoms.len()
+                    && (atoms[prev_i].kind is InlineAtomKind.Space { collapsible: prev_coll, .. })
                     && prev_coll
                 {
                     continue
@@ -3183,6 +3204,9 @@ priv fn push_text_atoms_impl(
             last_a = last_a - 1u64
         }
         atoms[last_a].span_pad_right = pad_r
+    }
+    if num_prev != num_set {
+        let _ = fonts.set_numeric_variant(font_id, num_prev)
     }
 }
 
@@ -3547,11 +3571,71 @@ priv fn collect_inline_atoms_inner(
     if state.styled.after_style_id(node_id).is_some() {
         push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, false, avail_w, avail_h, href)
     }
+    if atoms.len() == first_atom {
+        push_empty_inline_strut(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], sid, href, state.dom.quirks, avail_w)
+    }
     add_inline_box_margins(mut atoms, first_atom, state.styled.pool.styles[sid.to_u64()], avail_w)
     if !bidi_close.is_empty() {
         push_bidi_ctrl_atom(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], bidi_close)
     }
     counters_exit_node(mut state, prev_cdepth)
+}
+
+// An inline box with no content still opens a box on its line (Blink InlineLayoutAlgorithm::
+// HandleOpenTag): in standards mode its strut (font metrics and line-height) counts in the line's
+// height. Inline-start/end padding or border, and in standards mode margin, make it content (Blink
+// IsInlineBoxStartEmpty / IsInlineBoxEndEmpty): its line is not empty, and its padding and border
+// are drawn. In quirks mode (the line height quirk) only a box with padding or border has metrics.
+priv fn push_empty_inline_strut(
+    mut atoms: Vec<InlineAtom>,
+    fonts: FontRegistry,
+    s: ComputedStyle,
+    sid: u32,
+    href: str,
+    quirks: bool,
+    cb_w: f64,
+) -> () {
+    let pad_l = s.padding_left.resolve(0.0) + border_side_w(s.border_left)
+    let pad_r = s.padding_right.resolve(0.0) + border_side_w(s.border_right)
+    let edged = pad_l > 0.0 || pad_r > 0.0
+    let has_margin = (!s.margin_left.is_auto() && s.margin_left.resolve(cb_w) != 0.0)
+        || (!s.margin_right.is_auto() && s.margin_right.resolve(cb_w) != 0.0)
+    if quirks && !edged && !has_margin {
+        return
+    }
+    // in quirks mode a box with only a margin still takes its room, but stays empty and adds
+    // no metrics (layout_inline_atoms_floats_ex skips them)
+    let empty = !edged && (quirks || !has_margin)
+    let chrome = inline_has_chrome(s)
+    let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+    atoms.push(InlineAtom {
+        kind: InlineAtomKind.Strut { empty }
+        props: extract_inline_props(s)
+        span_style_id: if chrome { sid } else { STYLE_NONE }
+        font_id
+        width: 0.0
+        ascent: fonts.ascent_pt(font_id, s.font_size)
+        descent: -fonts.descent_pt(font_id, s.font_size)
+        line_height: resolve_line_height_for_font(fonts, font_id, s)
+        link_href: href.clone()
+        has_span_chrome: chrome
+        span_pad_left: if chrome { pad_l } else { 0.0 }
+        span_pad_right: if chrome { pad_r } else { 0.0 }
+        span_pad_top: if chrome { s.padding_top.resolve(0.0) + border_side_w(s.border_top) } else { 0.0 }
+        span_pad_bottom: if chrome { s.padding_bottom.resolve(0.0) + border_side_w(s.border_bottom) } else { 0.0 }
+    })
+}
+
+// Index of the atom before `i` that is not an empty-box strut (atoms.len() when there is none).
+priv fn atom_before_struts(atoms: [InlineAtom], i: u64) -> u64 {
+    let k = i
+    while k > 0u64 {
+        k = k - 1u64
+        if !(atoms[k].kind is InlineAtomKind.Strut { .. }) {
+            return k
+        }
+    }
+    atoms.len()
 }
 
 // An inline element's left and right margins (auto is 0) go on the first and last atoms of its
@@ -3773,6 +3857,11 @@ priv fn quirks_line_has_strut(atoms: [InlineAtom], ls: u64, le: u64, hard_brk: b
                 any_content = true
             }
             InlineAtomKind.AtomicBox { .. } => { any_content = true }
+            InlineAtomKind.Strut { empty } => {
+                if !empty {
+                    any_content = true
+                }
+            }
             _ => ()
         }
     }
@@ -3875,6 +3964,7 @@ priv fn layout_inline_atoms_floats_ex(
     // box starts without the block's strut; it gets it only from text of the block itself or from
     // a <br> on a line with nothing else. A list item keeps the strut on every line.
     let quirks_lines = state.dom.quirks && block_style.display != Display.ListItem
+    let doc_quirks = state.dom.quirks
     let bs_word_break_all = block_style.word_break_all
     let bs_overflow_wrap = block_style.overflow_wrap_break
     let bs_text_overflow = block_style.text_overflow
@@ -3909,6 +3999,25 @@ priv fn layout_inline_atoms_floats_ex(
                         break
                     }
                     InlineAtomKind.SoftBreak => {
+                        src_pos = src_pos + 1u64
+                        continue
+                    }
+                    InlineAtomKind.Strut { .. } => {
+                        // A space after empty boxes at the line start collapses away too: move it
+                        // before them (they stay on the line for their struts)
+                        let j = src_pos + 1u64
+                        while j < n && (src_atoms[j].kind is InlineAtomKind.Strut { .. }) {
+                            j = j + 1u64
+                        }
+                        let skippable = j < n && match src_atoms[j].kind {
+                            InlineAtomKind.Space { collapsible, .. } => collapsible
+                            InlineAtomKind.SoftBreak => true
+                            _ => false
+                        }
+                        if !skippable {
+                            break
+                        }
+                        rotate_atom_back(mut src_atoms, j, src_pos)
                         src_pos = src_pos + 1u64
                         continue
                     }
@@ -4048,6 +4157,8 @@ priv fn layout_inline_atoms_floats_ex(
                         }
                     }
                     InlineAtomKind.HardBreak => true
+                    // an inline box boundary is no break opportunity
+                    InlineAtomKind.Strut { .. } => false
                 }
                 let cur_is_space = a.kind is InlineAtomKind.Space { .. }
                 prev_is_break_after || cur_is_space
@@ -4192,8 +4303,38 @@ priv fn layout_inline_atoms_floats_ex(
                 InlineAtomKind.SoftBreak => {
                     line_end = line_end - 1u64
                 }
+                InlineAtomKind.Strut { .. } => {
+                    // A trailing space before empty boxes at the line end goes too: move it after them
+                    let p = line_end - 1u64
+                    while p > line_start && (atoms[p - 1u64].kind is InlineAtomKind.Strut { .. }) {
+                        p = p - 1u64
+                    }
+                    let trim = p > line_start && match atoms[p - 1u64].kind {
+                        InlineAtomKind.Space { collapsible, .. } => {
+                            collapsible || (!hard_brk && atoms[p - 1u64].props.white_space == WhiteSpace.PreWrap)
+                        }
+                        InlineAtomKind.SoftBreak => true
+                        _ => false
+                    }
+                    if !trim {
+                        break
+                    }
+                    rotate_atom_fwd(mut atoms, p - 1u64, line_end - 1u64)
+                    line_end = line_end - 1u64
+                }
                 _ => break
             }
+        }
+        // A line of nothing but empty inline boxes is no line (CSS 2.1 §9.4.2: zero height)
+        let only_empty_boxes = line_end > line_start && for k in line_start..line_end {
+            if !(atoms[k].kind is InlineAtomKind.Strut { empty: true }) {
+                break false
+            }
+        } else {
+            true
+        }
+        if only_empty_boxes && !hard_brk {
+            line_end = line_start
         }
 
         if line_end > line_start || hard_brk {
@@ -4328,6 +4469,8 @@ priv fn layout_inline_atoms_floats_ex(
             if a.kind is InlineAtomKind.SoftBreak { continue }
             let pad_h = if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 }
             line_w = line_w + a.width + pad_h + a.span_margin_left + a.span_margin_right
+            // an empty inline box has no metrics in quirks mode (Blink: no ComputeTextMetrics)
+            if doc_quirks && (a.kind is InlineAtomKind.Strut { empty: true }) { continue }
             let a_is_atomic = a.kind is InlineAtomKind.AtomicBox { .. }
             let (a_asc_lead, a_desc_lead) = if a_is_atomic {
                 let half = (a.line_height - (a.ascent + a.descent)) * 0.5
@@ -4467,6 +4610,11 @@ priv fn layout_inline_atoms_floats_ex(
                     InlineAtomKind.HardBreak | InlineAtomKind.SoftBreak => {
                         k = k + 1u64
                     }
+                    InlineAtomKind.Strut { .. } => {
+                        pen_x = emit_empty_inline_box(mut state, fonts, a, pen_x, emit_ctx, mut line_children)
+                            + a.span_margin_right
+                        k = k + 1u64
+                    }
                     InlineAtomKind.Word { .. } | InlineAtomKind.Space { .. } => {
                         let run_start_x = pen_x
                         let run_props = a.props
@@ -4580,6 +4728,7 @@ priv fn layout_inline_atoms_floats_ex(
                             )
                             let sp_r_start = state.runs.len().to_u32()
                             let sp_r_len: u16 = 0u16
+                            let seg_num_prev = fonts.set_numeric_variant(run_font, run_props.num_set)
                             for seg in move justified_chrome_segs {
                                 let (sx, stxt, sact) = move seg
                                 let seg_idx = fonts.shape_run_into(
@@ -4599,6 +4748,9 @@ priv fn layout_inline_atoms_floats_ex(
                                 }
                                 apply_run_text_shadow(mut state, seg_idx, run_props.shadow_sid)
                                 sp_r_len = sp_r_len + 1u16
+                            }
+                            if seg_num_prev != run_props.num_set {
+                                let _ = fonts.set_numeric_variant(run_font, seg_num_prev)
                             }
                             let span_w = run_w + run_pad_l + run_pad_r
                             push_inline_span_box(
@@ -4773,6 +4925,7 @@ priv fn same_inline_atom_group(
         && cur.props.text_line_through == run_props.text_line_through
         && cur.props.shadow_sid == run_props.shadow_sid
         && cur.props.text_overline == run_props.text_overline
+        && cur.props.num_set == run_props.num_set
 }
 
 priv fn emit_atomic_inline_atom(
@@ -4826,6 +4979,52 @@ priv fn compute_span_y_offset(
         y_off = y_off - run_props.vertical_align_offset.resolve(run_lh)
     }
     y_off
+}
+
+// The padding, border and background of an inline box with no content (an Strut atom): a box as
+// tall as its font's content area, as wide as its inline padding and border. Returns the pen after it.
+priv fn emit_empty_inline_box(
+    mut state: LayoutState,
+    fonts: FontRegistry,
+    a: InlineAtom,
+    pen_x: f64,
+    ctx: LineEmitCtx,
+    mut line_children: Vec<LayoutBox>,
+) -> f64 {
+    if !a.has_span_chrome {
+        return pen_x
+    }
+    let span_ascent = fonts.ascent_pt(a.font_id, a.props.font_size)
+    let span_descent = -fonts.descent_pt(a.font_id, a.props.font_size)
+    let text_y = ctx.baseline_y + compute_span_y_offset(fonts.is_truetype(a.font_id), a.props, span_ascent, span_descent, a.line_height, ctx)
+    let span_w = a.span_pad_left + a.span_pad_right
+    push_inline_span_box(
+        mut state, a.span_style_id, a.link_href, pen_x, pen_x + a.span_pad_left, text_y, span_ascent, span_descent,
+        a.span_pad_top, a.span_pad_bottom, span_w, 0.0, state.runs.len().to_u32(), 0u16, ctx.max_width, mut line_children,
+    )
+    pen_x + span_w
+}
+
+// Moves atoms[from] back to index `to` (to < from), shifting the atoms between one place on.
+priv fn rotate_atom_back(mut atoms: Vec<InlineAtom>, from: u64, to: u64) -> () {
+    let i = from
+    while i > to {
+        let tmp = atoms[i - 1u64].clone()
+        atoms[i - 1u64] = atoms[i].clone()
+        atoms[i] = move tmp
+        i = i - 1u64
+    }
+}
+
+// Moves atoms[from] on to index `to` (to > from), shifting the atoms between one place back.
+priv fn rotate_atom_fwd(mut atoms: Vec<InlineAtom>, from: u64, to: u64) -> () {
+    let i = from
+    while i < to {
+        let tmp = atoms[i + 1u64].clone()
+        atoms[i + 1u64] = atoms[i].clone()
+        atoms[i] = move tmp
+        i = i + 1u64
+    }
 }
 
 priv fn push_inline_span_box(
@@ -4890,7 +5089,34 @@ priv fn push_inline_span_box(
     line_children.push(move span_box)
 }
 
+// Shapes and places one text run of a line, with its digits' numeric features (props.num_set).
 priv fn emit_inline_text_run(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    run_font: u32,
+    txt: str,
+    actual_txt: str,
+    run_props: InlineTextProps,
+    run_span_sid: u32,
+    run_href: str,
+    geom: InlineSpanGeom,
+    run_start_x: f64,
+    ctx: LineEmitCtx,
+    mut line_children: Vec<LayoutBox>,
+    mut line_run_indices: Vec<u32>,
+) -> f64 {
+    let num_prev = fonts.set_numeric_variant(run_font, run_props.num_set)
+    let x = emit_inline_text_run_shaped(
+        mut state, mut fonts, run_font, txt, actual_txt, run_props, run_span_sid, run_href, geom,
+        run_start_x, ctx, mut line_children, mut line_run_indices,
+    )
+    if num_prev != run_props.num_set {
+        let _ = fonts.set_numeric_variant(run_font, num_prev)
+    }
+    x
+}
+
+priv fn emit_inline_text_run_shaped(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     run_font: u32,
@@ -5113,6 +5339,7 @@ priv fn emit_bidi_line_atoms(
                 l1_tail_start = atom_cp_starts[lk]
             }
             InlineAtomKind.AtomicBox { .. } => break
+            InlineAtomKind.Strut { .. } => continue
         }
     }
 
@@ -7122,6 +7349,7 @@ priv fn compute_block_setup(
         && s.text_indent_pct == 0.0
         && s.word_spacing == 0.0
         && s.font_variant == FontVariant.Normal
+        && style_numeric_set(s) == 0u8
         && s.text_shadows.is_empty()
         && s.text_overflow == TextOverflow.Clip
         && s.direction == Direction.Ltr
@@ -8151,6 +8379,11 @@ priv fn has_meaningful_inline_atoms(atoms: [InlineAtom]) -> bool {
                 }
             }
             InlineAtomKind.SoftBreak => {}
+            InlineAtomKind.Strut { empty } => {
+                if !empty {
+                    return true
+                }
+            }
             _ => return true
         }
     }
@@ -10812,16 +11045,9 @@ priv fn layout_grid_box_impl(
         col_fns.view_of(), col_items.view_of(), s_col_gap, .Some(cw), 0.0, s_justify_content == JustifyContent.Normal,
     )
     let col_free = cw - grid_tracks_total(col_w.view_of(), s_col_gap)
-    if col_free < -0.5 {
-        // The tracks' minimum sizes do not fit (e.g. a long URL in a 1fr
-        // column): the grid overflows, where Chrome would shrink the page.
-        let msg = "grid columns are wider than their container (content overflows; Chrome would shrink the page to fit)"
-        let seen = false
-        for wi in 0..state.warnings.len() {
-            if state.warnings[wi] == msg { seen = true }
-        }
-        if !seen { state.warnings.push(msg) }
-    }
+    // Tracks whose minimum sizes do not fit (a long URL in a 1fr column) overflow the grid, as in
+    // Chrome. That alone is no reason to warn: Chrome shrinks the page only when the document
+    // passes the page edge, which layout_document_fit_impl measures (and warns about) itself.
     let col_off = grid_track_offsets(col_w.view_of(), s_col_gap, grid_content_distribution(s_justify_content, col_free, num_cols))
     // Left edge of each column (RTL lays the columns out from the right edge).
     let col_x: Vec<f64> = Vec.with_capacity<f64>(num_cols)
@@ -12260,6 +12486,7 @@ priv fn try_layout_plain_table_cell(
         || s.text_indent_pct != 0.0
         || s.word_spacing != 0.0
         || s.font_variant != FontVariant.Normal
+        || style_numeric_set(s) != 0u8
         || !s.text_shadows.is_empty()
         || s.text_overflow != TextOverflow.Clip
         || s.direction != Direction.Ltr
@@ -14397,12 +14624,26 @@ priv fn layout_state_new(
     }
 }
 
+// Looks up the digits of every numeric feature set a style asks for (tabular-nums ...) ahead, so
+// the min/max-content measuring (which cannot change the font registry) has them.
+priv fn prepare_numeric_variants(state: LayoutState, mut fonts: FontRegistry) -> () {
+    let styles = state.styled.pool.styles.view_of()
+    for i in 0..styles.len() {
+        let set = style_numeric_set(styles[i])
+        if set != 0u8 {
+            let fid = fonts.resolve(styles[i].font_family, styles[i].font_weight, styles[i].font_style)
+            fonts.prepare_numeric_variant(fid, set)
+        }
+    }
+}
+
 priv fn layout_state_root(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     content_w: f64,
     content_h: f64,
 ) -> LayoutBox {
+    prepare_numeric_variants(state, mut fonts)
     let body_id = dom_find_body(state.dom)
     let root_box = layout_block_box_inner(
         mut state,
@@ -14417,7 +14658,8 @@ priv fn layout_state_root(
     // CSS Backgrounds 3 §2.11.2: propagate <html> background to root_box when <body> is transparent
     if state.styled.pool.styles[root_box.style_id.to_u64()].background_color.is_transparent() {
         if state.dom.node_parent(body_id) is .Some(hid) {
-            if state.dom.node_tag_is(hid, "html") {
+            // the document node stands in for a missing <html> (its `html` rules style it)
+            if state.dom.node_tag_is(hid, "html") || state.dom.nodes[hid.to_u64()].kind == NodeKind.Document {
                 let hbg = state.styled.pool.styles[state.styled.node_style_id(hid).to_u64()].background_color
                 if !hbg.is_transparent() {
                     let rs = state.styled.pool.get(root_box.style_id)

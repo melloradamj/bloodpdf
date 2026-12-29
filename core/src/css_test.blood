@@ -2411,3 +2411,37 @@ test "css legacy bordercolor body margins and caption align" {
     assert td.border_top.style == BorderStyle.Solid && td.border_top.color == Color.black()
     assert st.style_of(css_find_id(tree, "cap")).caption_side == CaptionSide.Bottom
 }
+
+test "html rules reach a body that has no html element" {
+    // As MintRender sends a page: a <body> tag but no <html> tag. Chrome implies the <html>
+    // element, so its `html` / `:root` rules and their inherited properties reach body.
+    let tree = parse_html("<!DOCTYPE html><style>x{}</style><body id=\"body\"><p id=\"p\">Hi <span id=\"s\">x</span></p></body>")
+    let st = compute_styles(tree, parse_stylesheet("html { color: #00aa00; font-size: 24px; line-height: 2; overflow-wrap: anywhere; letter-spacing: 2px } :root { word-break: break-all } p { font-size: 1rem }"), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let b = css_test_sty(st, tree, "body")
+    assert b.color == Color.rgb(0, 170, 0)
+    assert css_test_approx(b.font_size, 18.0)
+    assert css_test_sty(st, tree, "s").overflow_wrap_break
+    assert css_test_sty(st, tree, "s").word_break_all
+    assert css_test_approx(css_test_sty(st, tree, "s").letter_spacing, 1.5)
+    assert css_test_sty(st, tree, "s").line_height_is_mult && css_test_approx(css_test_sty(st, tree, "s").line_height, 2.0)
+    // rem is the root font size
+    assert css_test_approx(css_test_sty(st, tree, "p").font_size, 18.0)
+}
+
+test "css font-variant-numeric and font-feature-settings numeric features inherit and reset like Chrome" {
+    let tree = parse_html("<div id=\"a\"><span id=\"b\">1</span><span id=\"c\">2</span><span id=\"d\">3</span><span id=\"e\">4</span></div><p id=\"f\">5</p><p id=\"g\">6</p>")
+    let st = compute_styles(tree, parse_stylesheet("#a { font-variant-numeric: tabular-nums lining-nums slashed-zero } #c { font-feature-settings: \"tnum\" 0, \"onum\" } #d { font: 12px serif } #e { font-variant-numeric: proportional-nums oops } #f { font-variant: small-caps tabular-nums } #g { font-feature-settings: 'tnum' on; font-feature-settings: normal }"), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_sty(st, tree, "a").font_numeric == NUM_TNUM | NUM_LNUM
+    // inherited
+    assert css_test_sty(st, tree, "b").font_numeric == NUM_TNUM | NUM_LNUM
+    let c = css_test_sty(st, tree, "c")
+    assert c.font_feat_off == NUM_TNUM && c.font_feat_on == NUM_ONUM
+    // the font shorthand resets both
+    let d = css_test_sty(st, tree, "d")
+    assert d.font_numeric == 0u8 && d.font_feat_on == 0u8 && d.font_feat_off == 0u8
+    // an invalid value is dropped: the inherited value stays
+    assert css_test_sty(st, tree, "e").font_numeric == NUM_TNUM | NUM_LNUM
+    let f = css_test_sty(st, tree, "f")
+    assert f.font_numeric == NUM_TNUM && f.font_variant == FontVariant.SmallCaps
+    assert css_test_sty(st, tree, "g").font_feat_on == 0u8
+}

@@ -4653,6 +4653,79 @@ priv fn css_parse_font_variant_caps(v_lower: str) -> Option<FontVariant> {
     out
 }
 
+// font-variant-numeric (CSS Fonts 4 §6.7) as NUM_* bits: tabular-nums, lining-nums, oldstyle-nums;
+// the other keywords draw nothing different here. In the font-variant shorthand (`in_shorthand`)
+// keywords of its other parts are skipped. None for an invalid value.
+priv fn css_parse_font_variant_numeric(v_lower: str, in_shorthand: bool) -> Option<u8> {
+    let set: u8 = 0u8
+    for tok in css_split_ws_tokens(v_lower) {
+        match packed_str_idx(";normal;tabular-nums;proportional-nums;lining-nums;oldstyle-nums;diagonal-fractions;stacked-fractions;ordinal;slashed-zero;none;", tok) {
+            0 | 9 => {}
+            1 => set = set | NUM_TNUM
+            3 => set = set | NUM_LNUM
+            4 => set = set | NUM_ONUM
+            2 | 5 | 6 | 7 | 8 => {}
+            _ => {
+                if !in_shorthand { return .None }
+            }
+        }
+    }
+    .Some(set)
+}
+
+// font-feature-settings (CSS Fonts 4 §6.12): `normal` or a list of "tag" [on | off | <integer>];
+// keeps which of 'tnum', 'lnum', 'onum' it turns on and which off.
+priv fn css_apply_font_feature_settings(mut style: ComputedStyle, val: str) {
+    let v = val.trim()
+    if std.text.ascii_lower_str(v) == "normal" {
+        style.font_feat_on = 0u8
+        style.font_feat_off = 0u8
+        return
+    }
+    let on: u8 = 0u8
+    let off: u8 = 0u8
+    for item in css_split_top_level(v, ',') {
+        let toks = css_split_ws_tokens(item)
+        if toks.is_empty() || toks.len() > 2 {
+            return
+        }
+        let t0 = toks[0].clone()
+        if t0.len() != 6 || (t0.byte(0) != 34u8 && t0.byte(0) != 39u8) || t0.byte(5) != t0.byte(0) {
+            return
+        }
+        let tag = css_slice(t0, 1, 5)
+        let enable = if toks.len() == 2 {
+            let a = std.text.ascii_lower_str(toks[1])
+            if a == "on" {
+                true
+            } else if a == "off" {
+                false
+            } else if css_parse_f64(a) is .Some(n) {
+                n >= 1.0
+            } else {
+                return
+            }
+        } else {
+            true
+        }
+        let bit = match packed_str_idx(";tnum;lnum;onum;", tag) {
+            0 => NUM_TNUM
+            1 => NUM_LNUM
+            2 => NUM_ONUM
+            _ => 0u8
+        }
+        if enable {
+            on = on | bit
+            off = off & (bit ^ 0xFFu8)
+        } else {
+            off = off | bit
+            on = on & (bit ^ 0xFFu8)
+        }
+    }
+    style.font_feat_on = on
+    style.font_feat_off = off
+}
+
 priv fn css_apply_font_shorthand(mut style: ComputedStyle, raw: str, ctx: CssEvalCtx) {
     let toks = css_split_ws_tokens(raw)
     if toks.is_empty() {
@@ -4700,6 +4773,10 @@ priv fn css_apply_font_shorthand(mut style: ComputedStyle, raw: str, ctx: CssEva
     if size_idx is .Some(si) {
         // the shorthand resets font-variant (only `small-caps` is allowed in it)
         style.font_variant = if small_caps { FontVariant.SmallCaps } else { FontVariant.Normal }
+        // and font-variant-numeric and (in Chrome) font-feature-settings
+        style.font_numeric = 0u8
+        style.font_feat_on = 0u8
+        style.font_feat_off = 0u8
         if si + 1 < toks.len() {
             let fam_buf = std.bytes.Bytes.new()
             for j in (si + 1)..toks.len() {
@@ -5080,10 +5157,10 @@ priv fn css_parse_text_decoration_style(v_lower: str) -> Option<TextDecorationSt
 }
 
 priv fn css_prop_is_inherited(prop: str) -> bool {
-    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;", prop)
+    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;font-variant-numeric;font-feature-settings;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;"
 
 priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_parent: bool, prop: str) -> bool {
     let pid = packed_str_idx(CSS_COPY_PROPS, prop)
@@ -5149,6 +5226,8 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         56 => dst.list_style_inside = src.list_style_inside
         57 => dst.text_shadows = src.text_shadows.clone()
         58 => { dst.vertical_align = src.vertical_align; dst.vertical_align_offset = src.vertical_align_offset }
+        59 => dst.font_numeric = src.font_numeric
+        60 => { dst.font_feat_on = src.font_feat_on; dst.font_feat_off = src.font_feat_off }
         _ => return false
     }
     true
@@ -5387,7 +5466,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -5632,7 +5711,13 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 _ => style.text_align_last
             }
         }
-        65 | 66 => { if css_parse_font_variant_caps(v_lower) is .Some(fv) { style.font_variant = fv } }
+        65 | 66 => {
+            if css_parse_font_variant_caps(v_lower) is .Some(fv) { style.font_variant = fv }
+            // the font-variant shorthand sets (or resets) font-variant-numeric too
+            if pid == 65 {
+                if css_parse_font_variant_numeric(v_lower, true) is .Some(nm) { style.font_numeric = nm }
+            }
+        }
         67 => match packed_str_idx(";rtl;ltr;", v_lower) {
             0 => { style.direction = Direction.Rtl; style.dir_auto = false }
             1 => { style.direction = Direction.Ltr; style.dir_auto = false }
@@ -5887,6 +5972,8 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         }
         156 => css_apply_2len_pair(mut style.top, mut style.bottom, val, ctx)
         157 => css_apply_quotes(mut style, val)
+        158 => { if css_parse_font_variant_numeric(v_lower, false) is .Some(nm) { style.font_numeric = nm } }
+        159 => css_apply_font_feature_settings(mut style, val)
         _ => {}
     }
 }
@@ -6119,6 +6206,9 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.font_weight = parent.font_weight
     s.font_style = parent.font_style
     s.font_variant = parent.font_variant
+    s.font_numeric = parent.font_numeric
+    s.font_feat_on = parent.font_feat_on
+    s.font_feat_off = parent.font_feat_off
     s.line_height = parent.line_height
     s.line_height_is_mult = parent.line_height_is_mult
     s.line_height_is_normal = parent.line_height_is_normal
@@ -7468,35 +7558,40 @@ priv fn css_session_walk_subtree(
                     else if t == "body" || t == "BODY" { break true }
                 }
             } else { false }
-            if !has_body {
-                let doc_style = ComputedStyle.default()
-                doc_style.display = Display.Block
-                if !has_html {
-                    let h_matched: Vec<CssMatchedDecl> = []
-                    if s.index.by_tag.lookup("html") is .Some(bi) {
-                        for rid in s.index.buckets[bi.to_u64()] {
-                            let r = s.index.rules[rid.to_u64()]
-                            if !r.is_ua && r.sel.compounds.len() == 1 && css_compound_is_plain(r.sel.compounds[0]) {
-                                css_push_rule_decls(mut h_matched, r)
-                            }
-                        }
-                    }
-                    for rid in s.index.universal {
+            // With no <html> element the document node stands in for the root element: `html` and
+            // `:root` rules style it, and body (or the content) inherits from it, as from Chrome's
+            // implied <html>. A page with a <body> but no <html> tag needs this too.
+            let doc_style = ComputedStyle.default()
+            doc_style.display = Display.Block
+            let doc_styled = false
+            if !has_html {
+                let h_matched: Vec<CssMatchedDecl> = []
+                if s.index.by_tag.lookup("html") is .Some(bi) {
+                    for rid in s.index.buckets[bi.to_u64()] {
                         let r = s.index.rules[rid.to_u64()]
-                        if !r.is_ua && r.sel.compounds.len() == 1 && r.sel.compounds[0].pseudos.len() == 1
-                            && (r.sel.compounds[0].pseudos[0] is CssPseudoClass.Root)
-                            && r.sel.compounds[0].id.is_empty() && r.sel.compounds[0].classes.is_empty()
-                        {
+                        if !r.is_ua && r.sel.compounds.len() == 1 && css_compound_is_plain(r.sel.compounds[0]) {
                             css_push_rule_decls(mut h_matched, r)
                         }
                     }
-                    if !h_matched.is_empty() {
-                        if css_apply_matched_list(mut doc_style, ComputedStyle.default(), mut h_matched, tree, item.node_id, mut s.node_props, s.rem_pt, s.viewport_w, s.viewport_h) {
-                            next_cp_scope = item.node_id
-                        }
-                        s.rem_pt = doc_style.font_size
+                }
+                for rid in s.index.universal {
+                    let r = s.index.rules[rid.to_u64()]
+                    if !r.is_ua && r.sel.compounds.len() == 1 && r.sel.compounds[0].pseudos.len() == 1
+                        && (r.sel.compounds[0].pseudos[0] is CssPseudoClass.Root)
+                        && r.sel.compounds[0].id.is_empty() && r.sel.compounds[0].classes.is_empty()
+                    {
+                        css_push_rule_decls(mut h_matched, r)
                     }
                 }
+                if !h_matched.is_empty() {
+                    if css_apply_matched_list(mut doc_style, ComputedStyle.default(), mut h_matched, tree, item.node_id, mut s.node_props, s.rem_pt, s.viewport_w, s.viewport_h) {
+                        next_cp_scope = item.node_id
+                    }
+                    s.rem_pt = doc_style.font_size
+                    doc_styled = true
+                }
+            }
+            if !has_body {
                 let b_matched: Vec<CssMatchedDecl> = []
                 let has_author_body = false
                 if s.index.by_tag.lookup("body") is .Some(bi) {
@@ -7518,8 +7613,11 @@ priv fn css_session_walk_subtree(
                     }
                 }
                 if has_author_body || !has_html {
-                    s.node_style[idx] = pool.intern(move doc_style)
+                    doc_styled = true
                 }
+            }
+            if doc_styled {
+                s.node_style[idx] = pool.intern(move doc_style)
             }
             if item.depth < CSS_MAX_DEPTH {
                 s.child_tmp.truncate(0)

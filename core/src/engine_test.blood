@@ -1594,3 +1594,18 @@ test "engine quirks option lays out without the line strut also in streamed tabl
     assert q_res.page_count == 5u32
     assert std_res.page_count > 6u32
 }
+
+test "engine does not warn about a grid that overflows its container but not the page" {
+    // Chrome shrinks a page only when the document passes the page edge; a grid whose 1fr
+    // columns overflow a narrow wrapper (or a clipping one) prints as it is.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let narrow = render_html_to_pdf("<!DOCTYPE html><body><div style=\"width:200px\"><div style=\"display:grid;grid-template-columns:1fr 1fr\"><div>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</div><div>b</div></div></div></body>", opts)
+    assert narrow.warnings.is_empty()
+    let clipped = render_html_to_pdf("<!DOCTYPE html><body><div style=\"overflow:hidden\"><div style=\"display:grid;grid-template-columns:1fr 1fr 1fr\"><div>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</div><div>b</div><div>c</div></div></div></body>", opts)
+    assert clipped.warnings.is_empty()
+    // A grid that passes the page edge gives the page-level warning only.
+    let wide = render_html_to_pdf("<!DOCTYPE html><body><div style=\"display:grid;grid-template-columns:400px 400px\"><div>a</div><div>b</div></div></body>", opts)
+    assert wide.warnings.len() == 1u64
+    assert wide.warnings[0].starts_with("content wider than page: shrunk to ")
+}

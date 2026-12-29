@@ -850,6 +850,7 @@ priv fn flush_ready_pages(
         let pw = p.pages[pg_u].spec.width
         let ph = p.pages[pg_u].spec.height
         let boxes = std.mem.take(mut p.pages[pg_u].boxes)
+        order_floats_for_paint(mut boxes, p.style_pool)
         let needs_writer = !direct_sw
             && (p.stream_fixed_needs_writer
                 || box_tree_needs_writer_objects(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32))
@@ -4356,6 +4357,50 @@ priv fn box_z_index(b: LayoutBox, extras: [LayoutExtra]) -> i32 {
     0
 }
 
+// CSS 2.1 Appendix E: in-flow blocks paint their backgrounds before floats,
+// and floats before positioned boxes. Siblings are painted in that order
+// (keeping tree order inside each group) when there is a float among them,
+// so a float is not hidden under the background of a block next to it.
+priv fn order_floats_for_paint(mut boxes: Vec<LayoutBox>, style_pool: StylePool) -> () {
+    let n = boxes.len()
+    if n < 2u64 {
+        return
+    }
+    let any_float = for i in 0..n {
+        let st = style_pool.styles[boxes[i].style_id.to_u64()]
+        if st.float != FloatKind.None && st.position == Position.Static && boxes[i].kind != BoxKind.TextLine {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_float {
+        return
+    }
+    let groups: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let st = style_pool.styles[boxes[i].style_id.to_u64()]
+        let g: u8 = if st.position != Position.Static {
+            2u8
+        } else if st.float != FloatKind.None && boxes[i].kind != BoxKind.TextLine {
+            1u8
+        } else {
+            0u8
+        }
+        groups.push(g)
+    }
+    let slots = wrap_box_slots(std.mem.take(mut boxes))
+    for g in 0u8..3u8 {
+        for i in 0..n {
+            if groups[i] == g {
+                if std.mem.take(mut slots[i]) is .Some(b) {
+                    boxes.push(move b)
+                }
+            }
+        }
+    }
+}
+
 priv fn push_children_z_ordered_tasks(
     mut stack: Vec<PaintTask>,
     move children: Vec<LayoutBox>,
@@ -4663,6 +4708,7 @@ priv fn run_paint_stack(
                     outline: style_pool.styles[sid].outline
                     outline_offset: style_pool.styles[sid].outline_offset
                 })
+                order_floats_for_paint(mut kids, style_pool)
                 push_children_z_ordered_tasks(mut stack, move kids, extras.view_of(), depth + 1u32)
             }
             PaintTask.Exit {
@@ -4766,7 +4812,9 @@ priv fn paint_children_z_ordered(
     images: [DecodedImage],
 ) -> () {
     let stack: Vec<PaintTask> = []
-    push_children_z_ordered_tasks(mut stack, move children, extras.view_of(), 0u32)
+    let kids = move children
+    order_floats_for_paint(mut kids, style_pool)
+    push_children_z_ordered_tasks(mut stack, move kids, extras.view_of(), 0u32)
     run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
 }
 
@@ -5276,7 +5324,9 @@ priv fn paint_single_page_builder(
     paint_page_bg(mut cmds, pb, canvas_bg)
 
     // Paint page flow boxes in z-index order (moves boxes & text runs with 0 clones!)
-    paint_children_z_ordered(mut cmds, move pb.boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    let page_boxes = move pb.boxes
+    order_floats_for_paint(mut page_boxes, style_pool)
+    paint_children_z_ordered(mut cmds, move page_boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images)
 
     // Paint position: fixed elements on EVERY page, against its page area
     paint_fixed_boxes_into(

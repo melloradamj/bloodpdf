@@ -2639,6 +2639,119 @@ test "gh15 block-in-inline splitting exact repro, nesting, links, tables, chrome
 
 
 // ============================================================================
+// Floats, clearance and margins (CSS 2.1 §9.5.2), as Chrome prints them
+// ============================================================================
+
+test "layout cleared block border edge sits at the float bottom without its margin" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #f { float: left; width: 100pt; height: 80pt; }
+      p { margin: 0 0 12pt; height: 10pt; }
+      #c { clear: both; margin-top: 12pt; }
+    </style></head><body>
+      <div id="f"></div><p id="p1"></p><p id="c"></p><p id="d"></p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let f = lt_must_id(lo, "f")
+    let c = lt_must_id(lo, "c")
+    let d = lt_must_id(lo, "d")
+    assert lt_approx(f.rect.y, 0.0, 0.1)
+    // hypothetical position 10 + 12 = 22 is above the float: clearance puts
+    // the border edge at the float's bottom, 80, not 80 + 12.
+    assert lt_approx(c.rect.y, 80.0, 0.1)
+    assert lt_approx(d.rect.y, 102.0, 0.1)
+}
+
+test "layout clear with a top margin already past the float adds no clearance" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #a { height: 10pt; }
+      #f { float: left; width: 50pt; height: 20pt; }
+      #c { clear: left; margin-top: 40pt; height: 10pt; }
+    </style></head><body>
+      <div id="a"></div><div id="f"></div><div id="c"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // float bottom 30 is above the hypothetical position 10 + 40 = 50
+    assert lt_approx(lt_must_id(lo, "c").rect.y, 50.0, 0.1)
+}
+
+test "layout float sits below the previous block's bottom margin" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #a { height: 10pt; margin-bottom: 20pt; }
+      #f { float: left; width: 50pt; height: 10pt; }
+      #b { margin-top: 5pt; margin-left: 60pt; height: 10pt; }
+      #g { float: left; width: 50pt; height: 10pt; }
+      #e { margin-top: 30pt; height: 10pt; }
+    </style></head><body>
+      <div id="a"></div><div id="f"></div><div id="b"></div><div id="g"></div><div id="e"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "f").rect.y, 30.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.y, 30.0, 0.1)
+    // Chrome's margin strut: the float takes the margins before it (b's
+    // bottom margin is 0), not the 30pt top margin of the block after it.
+    assert lt_approx(lt_must_id(lo, "g").rect.y, 40.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e").rect.y, 70.0, 0.1)
+}
+
+test "layout leading float does not stop the parent and first child margins collapsing" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #pad { padding-top: 1pt; }
+      #w { margin-top: 10pt; }
+      #f { float: left; width: 20pt; height: 5pt; }
+      #i { margin-top: 30pt; height: 10pt; }
+    </style></head><body>
+      <div id="pad"><div id="w"><div id="f"></div><div id="i"></div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // w's 10pt and i's 30pt top margins collapse into one 30pt margin above w
+    assert lt_approx(lt_must_id(lo, "w").rect.y, 31.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "i").rect.y, 31.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f").rect.y, 31.0, 0.1)
+}
+
+test "layout float before body's first block sits level with that block" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #f { float: left; width: 20pt; height: 5pt; }
+      #p { margin-top: 12pt; height: 10pt; }
+    </style></head><body><div id="f"></div><div id="p"></div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "p").rect.y, 12.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f").rect.y, 12.0, 0.1)
+}
+
+test "layout clearfix after pseudo-element makes the parent contain its floats" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .cf::after { content: ""; display: table; clear: both; }
+      .fl { float: left; width: 50pt; height: 60pt; }
+      #after { height: 10pt; }
+    </style></head><body>
+      <div id="row" class="cf"><div class="fl"></div><div class="fl" style="height: 70pt"></div></div>
+      <div id="after"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "row").rect.h, 70.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "after").rect.y, 70.0, 0.1)
+}
+
+// ============================================================================
 // position: sticky (offsets as printed with every scroller at its start)
 // ============================================================================
 

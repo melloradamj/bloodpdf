@@ -5814,7 +5814,11 @@ priv struct BlockFrame {
     pending_prevent_top_collapse: bool
     pending_float_extra_x: f64
     pending_float_min_y: f64
+    pending_clear_y: f64
     escaped_floats: Vec<FloatExclusion>
+    // Float boxes in children_boxes: they do not separate a parent's top
+    // margin from its first in-flow child's (CSS 2.1 §8.3.1).
+    float_boxes: u64
 }
 
 priv fn is_plain_block_element(state: LayoutState, node_id: u32) -> bool {
@@ -5851,6 +5855,7 @@ priv fn finish_block_child(
     prevent_top_collapse: bool,
     float_extra_x: f64,
     float_min_y: f64,
+    clear_y: f64,
 ) -> () {
     if float_min_y > f.cursor_y {
         f.cursor_y = float_min_y
@@ -5885,7 +5890,30 @@ priv fn finish_block_child(
         && cs.height.is_auto()
         && cs.min_height.resolve(f.setup.child_avail_h) <= 0.0
 
-    if child_is_self_collapsing {
+    // CSS 2.1 §9.5.2: clearance is introduced only when the block's
+    // hypothetical top border edge (margins collapsed as if `clear: none`)
+    // is above the floats' bottom; the border edge then sits exactly at the
+    // floats' bottom, and the top margin no longer collapses with the
+    // previous sibling's bottom margin or the parent's top margin.
+    let hyp_mt = if child_is_self_collapsing { collapse_margins(mt, mb) } else { mt }
+    let hyp_adv = if f.has_prev_block {
+        collapse_margins(f.prev_margin_bottom, hyp_mt)
+    } else if prevent_top_collapse {
+        hyp_mt
+    } else {
+        0.0
+    }
+    let has_clearance = clear_y > f.cursor_y + hyp_adv + 0.001
+    if has_clearance {
+        let child_x = f.setup.content_x + float_extra_x + ml
+        let dx = child_x - f.children_boxes[last_idx].rect.x
+        let dy = clear_y - f.children_boxes[last_idx].rect.y
+        shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
+        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, f.setup.child_avail_h)
+        f.cursor_y = clear_y + f.children_boxes[last_idx].rect.h
+        f.has_prev_block = true
+        f.prev_margin_bottom = if child_is_self_collapsing { hyp_mt } else { mb }
+    } else if child_is_self_collapsing {
         let self_m = collapse_margins(mt, mb)
         let child_x = f.setup.content_x + float_extra_x + ml
         let dx = child_x - f.children_boxes[last_idx].rect.x
@@ -6080,7 +6108,9 @@ priv fn push_block_frame_or_leaf(
         pending_prevent_top_collapse: false
         pending_float_extra_x: 0.0
         pending_float_min_y: 0.0
+        pending_clear_y: NO_CLEARANCE
         escaped_floats: []
+        float_boxes: 0u64
     })
 }
 
@@ -6095,6 +6125,7 @@ priv fn prepare_block_child_floats(
     prev_margin_bottom: f64,
     prevent_top_collapse: bool,
     active_floats: [FloatExclusion],
+    clear_y: f64,
 ) -> (f64, f64, f64, Vec<FloatExclusion>) {
     let cn = state.dom.nodes[cid.to_u64()]
     let ctag = state.dom.node_tag(cid)
@@ -6120,7 +6151,7 @@ priv fn prepare_block_child_floats(
     } else {
         0.0
     }
-    let est_y = cursor_y + est_y_adv
+    let est_y = std.f64.max(cursor_y + est_y_adv, clear_y)
 
     if is_bfc_child {
         let (bl, br) = float_band_edges(active_floats, content_x, flow_w, est_y, est_y + 12.0)
@@ -6334,11 +6365,87 @@ priv fn split_inline_after_block(
     }
 }
 
-priv fn apply_block_clear_floats(mut frame: BlockFrame, cs_clear: ClearKind) -> () {
-    if cs_clear == ClearKind.None || frame.active_floats.is_empty() {
+priv const NO_CLEARANCE: f64 = -1.0e18
+
+// The clearfix pattern `::after { content: ""; display: table; clear: both }`:
+// a block-level ::after with `clear` moves below the floats before it, so
+// the parent's height takes them in (CSS 2.1 §9.5.2).
+priv fn apply_after_pseudo_clearance(mut state: LayoutState, mut fonts: FontRegistry, mut frame: BlockFrame, f_sid: u32) -> () {
+    let .Some(ps_sid) = get_after_style_id(state.styled, frame.node_id) else { return }
+    let ps = state.styled.pool.styles[ps_sid.to_u64()]
+    if !ps.has_content
+        || ps.clear == ClearKind.None
+        || ps.display == Display.None
+        || is_inline_level_display(ps.display)
+        || ps.float != FloatKind.None
+        || ps.position == Position.Absolute
+        || ps.position == Position.Fixed
+    {
         return
     }
-    let cleared_y = frame.cursor_y
+    let clear_kind = ps.clear
+    flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
+    let clear_y = block_clear_y(frame, clear_kind)
+    let hyp_y = if frame.has_prev_block { frame.cursor_y + frame.prev_margin_bottom } else { frame.cursor_y }
+    if clear_y > hyp_y + 0.001 {
+        frame.cursor_y = clear_y
+        frame.has_prev_block = false
+        frame.prev_margin_bottom = 0.0
+    }
+}
+
+// The top margin that the first in-flow block from `start_id` on (skipping
+// floats, out-of-flow boxes and white space) carries up through margin
+// collapsing (CSS 2.1 §8.3.1): its own top margin collapsed with that of its
+// own first child, while no border, padding or new formatting context stands
+// between them. 0 when inline content comes first.
+priv fn first_inflow_collapsed_margin_top(state: LayoutState, start_id: u32, cb_w: f64, depth: u32) -> f64 {
+    let cid = start_id
+    while cid != DOM_NONE && depth < 8u32 {
+        let n = state.dom.nodes[cid.to_u64()]
+        if n.kind == NodeKind.Text {
+            if !is_ascii_whitespace_only(state.dom.node_text(cid)) {
+                return 0.0
+            }
+            cid = state.dom.next_sibling(cid)
+            continue
+        }
+        if n.kind != NodeKind.Element || is_skipped_tag(state.dom.node_tag(cid)) {
+            cid = state.dom.next_sibling(cid)
+            continue
+        }
+        let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+        if cs.display == Display.None
+            || cs.position == Position.Absolute
+            || cs.position == Position.Fixed
+            || cs.float != FloatKind.None
+        {
+            cid = state.dom.next_sibling(cid)
+            continue
+        }
+        if is_inline_level_display(cs.display) {
+            return 0.0
+        }
+        let mt = if cs.margin_top.is_auto() { 0.0 } else { cs.margin_top.resolve(cb_w) }
+        let pad = resolve_padding(cs, cb_w)
+        let bdr = resolve_border(cs)
+        if cs.display != Display.Block || cs.overflow != Overflow.Visible || pad.top > 0.0 || bdr.top > 0.0 {
+            return mt
+        }
+        return collapse_margins(mt, first_inflow_collapsed_margin_top(state, state.dom.first_child(cid), cb_w, depth + 1u32))
+    }
+    0.0
+}
+
+// CSS 2.1 §9.5.2: the y the border edge of a block with `clear` must reach
+// (the bottom outer edge of the lowest float it clears), or NO_CLEARANCE.
+// Whether clearance is introduced depends on the block's hypothetical
+// position, known only once its collapsed top margin is (finish_block_child).
+priv fn block_clear_y(frame: BlockFrame, cs_clear: ClearKind) -> f64 {
+    let cleared_y = NO_CLEARANCE
+    if cs_clear == ClearKind.None {
+        return cleared_y
+    }
     for fi in 0..frame.active_floats.len() {
         let fl = frame.active_floats[fi]
         if cs_clear == ClearKind.Both
@@ -6348,11 +6455,7 @@ priv fn apply_block_clear_floats(mut frame: BlockFrame, cs_clear: ClearKind) -> 
             cleared_y = std.f64.max(cleared_y, fl.rect.y + fl.rect.h)
         }
     }
-    if cleared_y > frame.cursor_y {
-        frame.cursor_y = cleared_y
-        frame.has_prev_block = false
-        frame.prev_margin_bottom = 0.0
-    }
+    cleared_y
 }
 
 priv fn layout_block_handle_oof_or_float(
@@ -6376,11 +6479,26 @@ priv fn layout_block_handle_oof_or_float(
     }
     if cs_float != FloatKind.None {
         flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, false)
-        let cy_now = frame.cursor_y
+        // A float sits below the bottom margins collapsed so far (Chrome's
+        // margin strut); a later sibling's top margin does not move it.
+        let cy_now = if frame.has_prev_block { frame.cursor_y + frame.prev_margin_bottom } else { frame.cursor_y }
+        // <body> is laid out as the root here, so its first in-flow child's top
+        // margin stays inside it instead of collapsing through it as in Chrome
+        // (where the body box itself moves down). A float met before that child
+        // sits at the body's top, i.e. level with the child's top border edge.
+        if frame.children_boxes.len() == frame.float_boxes
+            && !frame.has_prev_block
+            && frame.setup.pad.top == 0.0
+            && frame.setup.border.top == 0.0
+            && state.dom.node_tag_is(frame.node_id, "body")
+        {
+            cy_now = cy_now + std.f64.max(0.0, first_inflow_collapsed_margin_top(state, state.dom.next_sibling(cid), frame.setup.flow_w, 0u32))
+        }
         layout_block_float_child(
             mut state, mut fonts, cid, cs_float, cs_clear, frame.setup.content_x, frame.setup.flow_w,
             frame.setup.child_avail_h, cy_now, href, mut frame.active_floats, mut frame.children_boxes,
         )
+        frame.float_boxes = frame.float_boxes + 1u64
         return true
     }
     false
@@ -6474,8 +6592,8 @@ priv fn layout_split_inline_node(
         flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, true)
         split_inline_after_block(mut state, sid, has_chrome, mut cur_sid, mut cur_chrome, mut seen_block)
 
-        apply_block_clear_floats(mut frame, cs_clear)
-        let prevent_top_collapse = !frame.children_boxes.is_empty() || frame.setup.has_top_collapse_barrier
+        let clear_y = block_clear_y(frame, cs_clear)
+        let prevent_top_collapse = frame.children_boxes.len() > frame.float_boxes || frame.setup.has_top_collapse_barrier
         let child_w = frame.setup.flow_w
         let float_extra_x = 0.0
         let float_min_y = frame.cursor_y
@@ -6484,7 +6602,7 @@ priv fn layout_split_inline_node(
             let (cw_f, fx, fy, fls) = prepare_block_child_floats(
                 state, cid, cs_disp, frame.setup.content_x, frame.setup.flow_w, frame.cursor_y,
                 frame.has_prev_block, frame.prev_margin_bottom, prevent_top_collapse,
-                frame.active_floats.view_of(),
+                frame.active_floats.view_of(), clear_y,
             )
             child_w = cw_f
             float_extra_x = fx
@@ -6494,7 +6612,7 @@ priv fn layout_split_inline_node(
         layout_element_into_floats(
             mut state, mut fonts, cid, child_w, frame.setup.child_avail_h, href, .None, move tr_fl, mut frame.children_boxes,
         )
-        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y)
+        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y, clear_y)
         seg_start = frame.pending_inline.len()
         cid = state.dom.next_sibling(cid)
     }
@@ -6599,8 +6717,8 @@ priv fn layout_block_step_children(
 
         flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
 
-        apply_block_clear_floats(mut frame, cs_clear)
-        let prevent_top_collapse = !frame.children_boxes.is_empty() || frame.setup.has_top_collapse_barrier
+        let clear_y = block_clear_y(frame, cs_clear)
+        let prevent_top_collapse = frame.children_boxes.len() > frame.float_boxes || frame.setup.has_top_collapse_barrier
         let child_w = frame.setup.flow_w
         let float_extra_x = 0.0
         let float_min_y = frame.cursor_y
@@ -6609,7 +6727,7 @@ priv fn layout_block_step_children(
             let (cw_f, fx, fy, tr_fl) = prepare_block_child_floats(
                 state, cid, cs_disp, frame.setup.content_x, frame.setup.flow_w, frame.cursor_y,
                 frame.has_prev_block, frame.prev_margin_bottom, prevent_top_collapse,
-                frame.active_floats.view_of(),
+                frame.active_floats.view_of(), clear_y,
             )
             child_w = cw_f
             float_extra_x = fx
@@ -6630,6 +6748,7 @@ priv fn layout_block_step_children(
             frame.pending_prevent_top_collapse = prevent_top_collapse
             frame.pending_float_extra_x = float_extra_x
             frame.pending_float_min_y = float_min_y
+            frame.pending_clear_y = clear_y
             return .Some((cid, eff_w, eff_h, frame.href.clone(), move child_floats))
         }
         let saved_d = state.layout_depth
@@ -6649,7 +6768,7 @@ priv fn layout_block_step_children(
             state.allow_lazy_table_here = saved_lazy
         }
         state.layout_depth = saved_d
-        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y)
+        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y, clear_y)
     }
     .None
 }
@@ -6686,7 +6805,8 @@ priv fn layout_block_push_into(
             let pprev = frame.pending_prevent_top_collapse
             let pfx = frame.pending_float_extra_x
             let pfy = frame.pending_float_min_y
-            finish_block_child(mut state, mut fonts, mut frame, pcid, pdisp, pprev, pfx, pfy)
+            let pcy = frame.pending_clear_y
+            finish_block_child(mut state, mut fonts, mut frame, pcid, pdisp, pprev, pfx, pfy, pcy)
             if !frame.escaped_floats.is_empty() {
                 let escaped = std.mem.take(mut frame.escaped_floats)
                 if !frame.children_boxes.is_empty() {
@@ -6715,6 +6835,7 @@ priv fn layout_block_push_into(
 
         // All children of `frame` are finished — finalize!
         if frame.setup.has_after {
+            apply_after_pseudo_clearance(mut state, mut fonts, mut frame, f_sid)
             layout_block_push_pseudo_by_id(
                 mut state, mut fonts, frame.node_id, false, frame.href, frame.setup.content_x, frame.setup.flow_w, frame.setup.child_avail_h,
                 mut frame.cursor_y, mut frame.pending_inline, mut frame.children_boxes, frame.active_floats.view_of(),

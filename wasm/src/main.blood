@@ -244,6 +244,8 @@ pub fn bloodpdf_register_font(
 /// `landscape` is a backwards-compatible flags bitmask:
 ///   - bit 0 (`1`): landscape page orientation
 ///   - bit 1 (`2`): disable Flate compression on page content streams (`compress = false`)
+///   - bit 2 (`4`): lay the document out in quirks mode (`quirks = true`), as Chrome does a page
+///     without `<!DOCTYPE html>`
 /// Returns 0 on success or < 0 on error.
 @export("bloodpdf_render")
 pub fn bloodpdf_render(
@@ -370,6 +372,7 @@ priv fn render_on_engine(
     }
     opts.landscape = (landscape & 1u32) != 0u32
     opts.compress = (landscape & 2u32) == 0u32
+    opts.quirks = (landscape & 4u32) != 0u32
     opts.extra_css = move css_str
 
     let res = bloodpdf.render_html_to_pdf_with_registries(

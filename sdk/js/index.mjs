@@ -1014,6 +1014,7 @@ export class BloodPdfEngine {
    *   pageSize?: 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5' | { width: number | string, height: number | string },
    *   landscape?: boolean,
    *   compress?: boolean,
+   *   quirks?: boolean,
    *   margin?: number | string | { top?: number | string, right?: number | string, bottom?: number | string, left?: number | string },
    * }} [options]
    * @returns {{ pdf: Uint8Array, pageCount: number, renderMs: number, bytes: number, warnings: string[] }}
@@ -1042,8 +1043,9 @@ export class BloodPdfEngine {
         : '';
     const { width: pageW, height: pageH } = resolvePageSize(options.pageSize);
     const margin = parseMargin(options.margin);
-    // Bit 0 = landscape, bit 1 = no_compress (backwards-compatible with 0/1 ABI).
-    const renderFlags = (options.landscape ? 1 : 0) | (options.compress === false ? 2 : 0);
+    // Bit 0 = landscape, bit 1 = no_compress, bit 2 = quirks (backwards-compatible with 0/1 ABI).
+    const renderFlags =
+      (options.landscape ? 1 : 0) | (options.compress === false ? 2 : 0) | (options.quirks === true ? 4 : 0);
 
     // If per-call `options.fonts` are passed, use a dedicated ephemeral handle so
     // persistent fonts registered via `engine.registerFont()` are never clobbered.

@@ -68,6 +68,11 @@ export interface RenderOptions {
   landscape?: boolean;
   /** Compress PDF page content streams with FlateDecode (default: true). Set false for fastest rendering. */
   compress?: boolean;
+  /**
+   * Lay the document out in quirks mode, as Chrome does a page without `<!DOCTYPE html>` (default: false).
+   * Applies Blink's line height quirk only; quirks-mode style rules are the caller's CSS.
+   */
+  quirks?: boolean;
   margin?: MarginOption;
   /** Optional per-render Wasm linear-memory budget override in bytes. */
   maxMemoryBytes?: number;

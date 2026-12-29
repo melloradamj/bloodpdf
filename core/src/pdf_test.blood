@@ -1876,3 +1876,106 @@ test "pdf image xobject emits png predictor 15 passthrough indexed palette and p
     assert bytes_contains_ascii(pdf.view_of(), "/Filter /FlateDecode")
 }
 
+
+test "pdf gradient stop resolution lengths hints transparent and fixup" {
+    // Lengths resolve against the gradient line (300pt): 7.5pt -> 0.025.
+    let px: [GradientStop; 4] = [
+        GradientStop { offset: 0.0, color: Color.black(), unit: GRADIENT_STOP_LENGTH }
+        GradientStop { offset: 7.5, color: Color.black(), unit: GRADIENT_STOP_LENGTH }
+        GradientStop { offset: 7.5, color: Color.white(), unit: GRADIENT_STOP_LENGTH }
+        GradientStop { offset: 15.0, color: Color.white(), unit: GRADIENT_STOP_LENGTH }
+    ]
+    let r = resolve_gradient_stops(px, 300.0, true)
+    assert r.len() == 4u64
+    assert std.f64.abs(r[1].offset - 0.025) < 1.0e-9 && std.f64.abs(r[3].offset - 0.05) < 1.0e-9
+    // Smaller later positions are raised; missing ones spread; missing last -> 100%.
+    let fx: [GradientStop; 4] = [
+        GradientStop { offset: 0.5, color: Color.rgb(255, 0, 0) }
+        GradientStop { offset: 0.2, color: Color.rgb(0, 255, 0) }
+        GradientStop { offset: 0.0, color: Color.rgb(0, 0, 255), unit: GRADIENT_STOP_AUTO }
+        GradientStop { offset: 0.0, color: Color.rgb(0, 0, 0), unit: GRADIENT_STOP_AUTO }
+    ]
+    let f = resolve_gradient_stops(fx, 100.0, true)
+    assert std.f64.abs(f[1].offset - 0.5) < 1.0e-9
+    assert std.f64.abs(f[2].offset - 0.75) < 1.0e-9
+    assert std.f64.abs(f[3].offset - 1.0) < 1.0e-9
+    // A hint at 30%: 9 stops, the colour is half way at the hint position.
+    let hx: [GradientStop; 3] = [
+        GradientStop { offset: 0.0, color: Color.rgb(0, 0, 0) }
+        GradientStop { offset: 0.3, color: Color.transparent(), hint: true }
+        GradientStop { offset: 1.0, color: Color.rgb(255, 255, 255) }
+    ]
+    let h = resolve_gradient_stops(hx, 100.0, true)
+    assert h.len() == 11u64
+    let found = false
+    for i in 0..h.len() {
+        if std.f64.abs(h[i].offset - 0.3) < 1.0e-9 {
+            found = true
+            assert h[i].color.r >= 127u8 && h[i].color.r <= 128u8
+        }
+    }
+    assert found
+    // `red, transparent`: the transparent end keeps red's colour (premultiplied look).
+    let tx: [GradientStop; 2] = [
+        GradientStop { offset: 0.0, color: Color.rgb(255, 0, 0) }
+        GradientStop { offset: 1.0, color: Color.transparent() }
+    ]
+    let t = resolve_gradient_stops(tx, 100.0, true)
+    assert t[1].color.r == 255u8 && t[1].color.a == 0u8
+    // Not for SVG stop lists (plain fractions, css = false).
+    let ts = resolve_gradient_stops(tx, 100.0, false)
+    assert ts[1].color.r == 0u8
+}
+
+test "pdf conic and repeating gradients use function shadings sized to the box" {
+    let conic = ConicGradient {
+        from_deg: 90.0
+        stops: [
+            GradientStop { offset: 0.0, color: Color.rgb(255, 0, 0) }
+            GradientStop { offset: 1.0, color: Color.rgb(0, 0, 255) }
+        ]
+    }
+    let rep = LinearGradient {
+        angle_deg: 90.0
+        repeating: true
+        stops: [
+            GradientStop { offset: 0.0, color: Color.black(), unit: GRADIENT_STOP_LENGTH }
+            GradientStop { offset: 7.5, color: Color.black(), unit: GRADIENT_STOP_LENGTH }
+            GradientStop { offset: 7.5, color: Color.white(), unit: GRADIENT_STOP_LENGTH }
+            GradientStop { offset: 15.0, color: Color.white(), unit: GRADIENT_STOP_LENGTH }
+        ]
+    }
+    let page = PageDisplayList {
+        width: PAGE_A4_WIDTH
+        height: PAGE_A4_HEIGHT
+        commands: [
+            DrawCommand.FillConicGradient {
+                rect: Rect { x: 30.0, y: 30.0, w: 300.0, h: 75.0 }
+                radii: CornerRadii.zero()
+                gradient: move conic
+            }
+            DrawCommand.FillLinearGradient {
+                rect: Rect { x: 30.0, y: 130.0, w: 300.0, h: 75.0 }
+                radii: CornerRadii.zero()
+                gradient: move rep
+            }
+        ]
+        links: []
+    }
+    let doc = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [move page]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf = write_pdf(doc)?
+    let b = pdf.view_of()
+    assert bytes_contains_ascii(b, "/ShadingType 1")
+    assert bytes_contains_ascii(b, "/FunctionType 4")
+    // Conic: angle from the top, minus `from`, as a turn fraction.
+    assert bytes_contains_ascii(b, "neg 0.000001 add atan 90 sub 360 div dup floor sub")
+    // Repeating stripes: period 15pt on a 300pt line = 0.05 of the line, wrapped exactly.
+    assert bytes_contains_ascii(b, "0 sub 20 mul dup floor sub 0.05 mul 0 add")
+}

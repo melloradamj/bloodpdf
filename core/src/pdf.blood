@@ -767,8 +767,212 @@ priv fn sample_stops_left(stops: [GradientStop], t: f64) -> Color {
     stops[n - 1].color
 }
 
+// ============================================================================
+// CSS colour stops (CSS Images 4 §3.5): positions, fixup, colour hints
+// ============================================================================
+
+// Colour-hint weight (CSS Images 4): position `p` and hint `h` as fractions of the segment.
+priv fn gradient_hint_weight(p: f64, h: f64) -> f64 {
+    if p <= 0.0 {
+        return 0.0
+    }
+    if p >= 1.0 {
+        return 1.0
+    }
+    std.f64.pow(p, std.f64.ln(0.5) / std.f64.ln(h))
+}
+
+// Resolves CSS colour stops to fractions of a gradient line `len_pt` long (length positions
+// in pt are divided by it). CSS fixup: a missing first/last position is 0%/100%; a position
+// smaller than an earlier one is raised to it; runs of stops without a position are spread
+// evenly between their positioned neighbours. Colour hints become 9 stops on the hint curve
+// (Blink's ReplaceColorHintsWithColorStops). A fully transparent stop takes its neighbours'
+// colour (Chrome interpolates CSS gradients premultiplied, so `red, transparent` fades red,
+// not to black): done for CSS lists (`css`, or stops still holding CSS-only positions/hints).
+// SVG and already resolved stops (fractions, no hints) pass through unchanged.
+priv fn resolve_gradient_stops(stops: [GradientStop], len_pt: f64, css: bool) -> Vec<GradientStop> {
+    let n = stops.len()
+    let premul = css || (for i in 0..n {
+        if stops[i].unit != GRADIENT_STOP_FRACTION || stops[i].hint || stops[i].extra_pt != 0.0 {
+            break true
+        }
+    } else {
+        false
+    })
+    let pos: Vec<f64> = Vec.filled(n, 0.0)
+    let has: Vec<bool> = Vec.filled(n, false)
+    let first_c: u64 = n
+    let last_c: u64 = n
+    for i in 0..n {
+        if stops[i].unit == GRADIENT_STOP_LENGTH {
+            pos[i] = if len_pt > 1.0e-9 { stops[i].offset / len_pt } else { 0.0 }
+            has[i] = true
+        } else if stops[i].unit == GRADIENT_STOP_FRACTION {
+            pos[i] = stops[i].offset
+            if stops[i].extra_pt != 0.0 && len_pt > 1.0e-9 {
+                pos[i] = pos[i] + stops[i].extra_pt / len_pt
+            }
+            has[i] = true
+        }
+        if !stops[i].hint {
+            if first_c == n { first_c = i }
+            last_c = i
+        }
+    }
+    if first_c == n {
+        return []
+    }
+    if !has[first_c] {
+        pos[first_c] = 0.0
+        has[first_c] = true
+    }
+    if !has[last_c] {
+        pos[last_c] = 1.0
+        has[last_c] = true
+    }
+    let seen = false
+    let max_seen: f64 = 0.0
+    for i in 0..n {
+        if has[i] {
+            if seen && pos[i] < max_seen {
+                pos[i] = max_seen
+            }
+            max_seen = pos[i]
+            seen = true
+        }
+    }
+    // Spread runs of colour stops without positions (hints never lack one).
+    let i: u64 = 0
+    while i < n {
+        if has[i] || stops[i].hint {
+            i += 1u64
+            continue
+        }
+        let prev = i - 1u64
+        while prev > 0u64 && (stops[prev].hint || !has[prev]) {
+            prev -= 1u64
+        }
+        let next = i
+        let missing: u64 = 0
+        while next < n && !(has[next] && !stops[next].hint) {
+            if !stops[next].hint { missing += 1u64 }
+            next += 1u64
+        }
+        if next >= n {
+            break
+        }
+        let p0 = pos[prev]
+        let p1 = pos[next]
+        let k: u64 = 0
+        for j in i..next {
+            if !stops[j].hint {
+                k += 1u64
+                pos[j] = p0 + (p1 - p0) * (k.to_f64() / (missing + 1u64).to_f64())
+                has[j] = true
+            }
+        }
+        i = next
+    }
+    // Colour list with hints replaced.
+    let out: Vec<GradientStop> = Vec.with_capacity<GradientStop>(n + 8u64)
+    for i in 0..n {
+        if !stops[i].hint {
+            out.push(GradientStop { offset: pos[i], color: stops[i].color })
+            continue
+        }
+        if out.is_empty() {
+            continue
+        }
+        let next = i + 1u64
+        if next >= n || stops[next].hint {
+            continue
+        }
+        let l = out[out.len() - 1u64].offset
+        let c0 = out[out.len() - 1u64].color
+        let r = std.f64.max(pos[next], l)
+        let c1 = stops[next].color
+        let total = r - l
+        if total <= 1.0e-9 {
+            continue
+        }
+        let h = std.f64.clamp(pos[i], l, r)
+        if std.f64.abs(h - (l + r) * 0.5) <= 1.0e-6 * std.f64.max(1.0, total) {
+            continue
+        }
+        if h <= l + 1.0e-9 {
+            out.push(GradientStop { offset: l, color: c1 })
+            continue
+        }
+        if h >= r - 1.0e-9 {
+            out.push(GradientStop { offset: r, color: c0 })
+            continue
+        }
+        let ld = h - l
+        let rd = r - h
+        let hh = ld / total
+        let offs: Vec<f64> = []
+        if ld > rd {
+            for y in 0..7u64 {
+                offs.push(l + ld * ((7u64 + y).to_f64() / 13.0))
+            }
+            offs.push(h + rd * (1.0 / 3.0))
+            offs.push(h + rd * (2.0 / 3.0))
+        } else {
+            offs.push(l + ld * (1.0 / 3.0))
+            offs.push(l + ld * (2.0 / 3.0))
+            for y in 0..7u64 {
+                offs.push(h + rd * (y.to_f64() / 13.0))
+            }
+        }
+        for o in offs {
+            let wgt = gradient_hint_weight((o - l) / total, hh)
+            out.push(GradientStop { offset: o, color: lerp_color(c0, c1, wgt) })
+        }
+    }
+    if !premul {
+        return out
+    }
+    // Fully transparent stops: borrow the neighbours' colour (split when they differ).
+    let m = out.len()
+    let res: Vec<GradientStop> = Vec.with_capacity<GradientStop>(m + 4u64)
+    for i in 0..m {
+        let st = out[i]
+        if st.color.a != 0u8 {
+            res.push(st)
+            continue
+        }
+        let has_prev = i > 0u64 && out[i - 1u64].color.a != 0u8
+        let has_next = i + 1u64 < m && out[i + 1u64].color.a != 0u8
+        if has_prev && has_next {
+            let pc = out[i - 1u64].color
+            let nc = out[i + 1u64].color
+            res.push(GradientStop { offset: st.offset, color: Color { r: pc.r, g: pc.g, b: pc.b, a: 0u8 } })
+            if pc.r != nc.r || pc.g != nc.g || pc.b != nc.b {
+                res.push(GradientStop { offset: st.offset, color: Color { r: nc.r, g: nc.g, b: nc.b, a: 0u8 } })
+            }
+        } else if has_prev {
+            let pc = out[i - 1u64].color
+            res.push(GradientStop { offset: st.offset, color: Color { r: pc.r, g: pc.g, b: pc.b, a: 0u8 } })
+        } else if has_next {
+            let nc = out[i + 1u64].color
+            res.push(GradientStop { offset: st.offset, color: Color { r: nc.r, g: nc.g, b: nc.b, a: 0u8 } })
+        } else {
+            res.push(st)
+        }
+    }
+    res
+}
+
 // Normalizes stops into [0, 1] and expands repeating gradients across [0, 1]
 priv fn expand_gradient_stops(stops: [GradientStop], repeating: bool) -> Vec<GradientStop> {
+    expand_gradient_stops_span(stops, repeating, 1.0)
+}
+
+// Same, for a shading that covers `span` gradient-line lengths (a repeating radial gradient
+// whose rings must reach the farthest corner): stops repeat across [0, span], then the
+// offsets are divided by `span`.
+priv fn expand_gradient_stops_span(stops: [GradientStop], repeating: bool, span_in: f64) -> Vec<GradientStop> {
+    let span = if span_in > 1.0 { span_in } else { 1.0 }
     let n = stops.len()
     let raw: Vec<GradientStop> = Vec.with_capacity<GradientStop>(n)
     if n < 2 {
@@ -791,23 +995,29 @@ priv fn expand_gradient_stops(stops: [GradientStop], repeating: bool) -> Vec<Gra
         let first_off = raw[0].offset
         let last_off = raw[n - 1].offset
         let period = last_off - first_off
-        if period > 0.0005 {
+        if period > 0.0005 * span {
             let k_start = floor_i64((0.0 - first_off) / period)
-            let k_end = floor_i64((1.0 - first_off) / period) + 1
-            // Cap tile count so malformed tiny periods never explode object count
-            let max_tiles: i64 = 48
+            let k_end = floor_i64((span - first_off) / period) + 1
+            // Cap the stop count so malformed tiny periods never explode object count
+            // (4096 stops: 1px stripes across a whole A4 page still fit).
+            let max_tiles: i64 = std.num.max(48i64, (4096u64 / n).to_i64())
             let k_limit = if k_end - k_start > max_tiles { k_start + max_tiles } else { k_end }
             let k = k_start
             while k <= k_limit {
                 let shift = k.to_f64() * period
                 for i in 0..n {
                     let pos = raw[i].offset + shift
-                    if pos >= -period && pos <= 1.0 + period {
-                        tiled.push(GradientStop { offset: pos, color: raw[i].color })
+                    if pos >= -period && pos <= span + period {
+                        tiled.push(GradientStop { offset: pos / span, color: raw[i].color })
                     }
                 }
                 k += 1
             }
+        }
+    }
+    if tiled.len() < 2 && span > 1.0 {
+        for i in 0..n {
+            raw[i] = GradientStop { offset: raw[i].offset / span, color: raw[i].color }
         }
     }
 
@@ -886,7 +1096,7 @@ priv fn emit_gradient_function(mut w: PdfWriter, stops: [GradientStop], is_alpha
     let b_idx: u64 = 1
     while b_idx + 1 < n {
         if b_idx > 1 { st.push_byte(32u8) }
-        push_num(mut st, std.f64.clamp(stops[b_idx].offset, 0.0, 1.0))
+        push_num_6(mut st, std.f64.clamp(stops[b_idx].offset, 0.0, 1.0))
         b_idx += 1
     }
     st.push_str("] /Encode [")
@@ -1007,12 +1217,6 @@ priv fn emit_linear_gradient_shading(
     if grad.stops.len() < 2 {
         return .None
     }
-    let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating)
-    if stops.len() < 2 {
-        return .None
-    }
-
-    let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
 
     // CSS Images L3 §3.2.1: corner keywords (`to bottom right`, etc.) are perpendicular to
     // the neighboring-corner diagonal; angle_deg: 0 = to top, 90 = to right, 180 = to bottom.
@@ -1032,6 +1236,28 @@ priv fn emit_linear_gradient_shading(
     let abs_dx = if dx < 0.0 { -dx } else { dx }
     let abs_dy = if dy < 0.0 { -dy } else { dy }
     let half_len = (rect.w * abs_dx + rect.h * abs_dy) * 0.5
+    let resolved = resolve_gradient_stops(grad.stops.view_of(), half_len * 2.0, false)
+    if grad.repeating && half_len > 1.0e-6 {
+        // Like Chrome (Skia): a function-based shading that wraps t, so any number of
+        // stripes stays exact and crisp. Origin = the start of the gradient line.
+        let sx = rect.x + rect.w * 0.5 - dx * half_len
+        let sy = rect.y + rect.h * 0.5 + dy * half_len
+        let code = std.bytes.Bytes.new()
+        // t = (x * dx + y * (-dy)) / len  with y down.
+        push_num_6(mut code, -dy)
+        code.push_str(" mul exch ")
+        push_num_6(mut code, dx)
+        code.push_str(" mul add ")
+        push_num_6(mut code, 1.0 / (half_len * 2.0))
+        code.push_str(" mul ")
+        let t_code = std.text.from_utf8_lossy(code.view_of())
+        return emit_ps_gradient_shading(mut w, mut tr, rect, page_h, resolved.view_of(), t_code, true, sx, sy)
+    }
+    let stops = expand_gradient_stops(resolved.view_of(), grad.repeating)
+    if stops.len() < 2 {
+        return .None
+    }
+    let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
     let pdf_bottom = page_h - rect.y - rect.h
     let cx = rect.x + rect.w * 0.5
     let cy = pdf_bottom + rect.h * 0.5
@@ -1045,6 +1271,53 @@ priv fn emit_linear_gradient_shading(
     )
 
     .Some(ShadingResult { sh_idx, gs_idx })
+}
+
+// CSS radial ending shape (radii in pt) for a gradient box and centre (CSS Images 3 §3.2.1).
+priv fn radial_ending_shape(grad: RadialGradient, rect: Rect, cx: f64, cy: f64) -> (f64, f64) {
+    let dl = std.f64.abs(cx - rect.x)
+    let dr = std.f64.abs(rect.x + rect.w - cx)
+    let dt = std.f64.abs(cy - rect.y)
+    let db = std.f64.abs(rect.y + rect.h - cy)
+    let near_x = std.f64.min(dl, dr)
+    let far_x = std.f64.max(dl, dr)
+    let near_y = std.f64.min(dt, db)
+    let far_y = std.f64.max(dt, db)
+    let root2: f64 = 1.4142135623730951
+    if grad.size_kw == RADIAL_SIZE_CLOSEST_SIDE {
+        if grad.circle {
+            let r = std.f64.min(near_x, near_y)
+            return (r, r)
+        }
+        return (near_x, near_y)
+    }
+    if grad.size_kw == RADIAL_SIZE_FARTHEST_SIDE {
+        if grad.circle {
+            let r = std.f64.max(far_x, far_y)
+            return (r, r)
+        }
+        return (far_x, far_y)
+    }
+    if grad.size_kw == RADIAL_SIZE_CLOSEST_CORNER {
+        if grad.circle {
+            let r = std.f64.sqrt(near_x * near_x + near_y * near_y)
+            return (r, r)
+        }
+        return (near_x * root2, near_y * root2)
+    }
+    if grad.size_kw == RADIAL_SIZE_FARTHEST_CORNER {
+        if grad.circle {
+            let r = std.f64.sqrt(far_x * far_x + far_y * far_y)
+            return (r, r)
+        }
+        return (far_x * root2, far_y * root2)
+    }
+    let rx = (if grad.is_pct { grad.rx * rect.w } else { grad.rx }) + grad.rx_off
+    let ry = (if grad.is_pct { grad.ry * rect.h } else { grad.ry }) + grad.ry_off
+    if grad.circle {
+        return (rx, rx)
+    }
+    (rx, ry)
 }
 
 @derive(Copy)
@@ -1066,22 +1339,50 @@ priv fn emit_radial_gradient_shading(
     if grad.stops.len() < 2 {
         return .None
     }
-    let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating)
+
+    let cx_td = rect.x + (if grad.is_pct { grad.cx * rect.w } else { grad.cx }) + grad.cx_off
+    let cy_td = rect.y + (if grad.is_pct { grad.cy * rect.h } else { grad.cy }) + grad.cy_off
+    let fx_td = rect.x + (if grad.is_pct { grad.fx * rect.w } else { grad.fx }) + grad.cx_off
+    let fy_td = rect.y + (if grad.is_pct { grad.fy * rect.h } else { grad.fy }) + grad.cy_off
+    let (rx_shape, ry) = radial_ending_shape(grad, rect, cx_td, cy_td)
+    let r0 = if grad.is_pct { grad.r0 * std.f64.max(rect.w, rect.h) } else { grad.r0 }
+
+    if rx_shape <= 0.0001 || ry <= 0.0001 {
+        return .None
+    }
+    // Stop lengths are measured along the horizontal gradient ray (CSS Images 3 §3.2.2).
+    let resolved = resolve_gradient_stops(grad.stops.view_of(), rx_shape, false)
+    if grad.repeating && fx_td == cx_td && fy_td == cy_td && r0 <= 0.0 {
+        // Like Chrome (Skia): function-based shading, t = ellipse distance / rx, wrapped.
+        let code = std.bytes.Bytes.new()
+        push_num_6(mut code, 1.0 / ry)
+        code.push_str(" mul dup mul exch ")
+        push_num_6(mut code, 1.0 / rx_shape)
+        code.push_str(" mul dup mul add sqrt ")
+        let t_code = std.text.from_utf8_lossy(code.view_of())
+        if emit_ps_gradient_shading(mut w, mut tr, rect, page_h, resolved.view_of(), t_code, true, cx_td, cy_td) is .Some(r) {
+            return .Some(RadialShadingResult { sh_idx: r.sh_idx, gs_idx: r.gs_idx, needs_scale: false, sy: 1.0, cy_pdf: page_h - cy_td })
+        }
+        return .None
+    }
+    // A repeating gradient repeats beyond its ending shape: stretch the shading to the
+    // farthest corner and repeat the stops across that span.
+    let span = if grad.repeating {
+        let dxl = (rect.x - cx_td) / rx_shape
+        let dxr = (rect.x + rect.w - cx_td) / rx_shape
+        let dyt = (rect.y - cy_td) / ry
+        let dyb = (rect.y + rect.h - cy_td) / ry
+        let far = std.f64.sqrt(std.f64.max(dxl * dxl, dxr * dxr) + std.f64.max(dyt * dyt, dyb * dyb))
+        std.f64.max(1.0, far * 1.01)
+    } else {
+        1.0
+    }
+    let stops = expand_gradient_stops_span(resolved.view_of(), grad.repeating, span)
     if stops.len() < 2 {
         return .None
     }
-
-    let cx_td = rect.x + (if grad.is_pct { grad.cx * rect.w } else { grad.cx })
-    let cy_td = rect.y + (if grad.is_pct { grad.cy * rect.h } else { grad.cy })
-    let fx_td = rect.x + (if grad.is_pct { grad.fx * rect.w } else { grad.fx })
-    let fy_td = rect.y + (if grad.is_pct { grad.fy * rect.h } else { grad.fy })
-    let rx = if grad.is_pct { grad.rx * rect.w } else { grad.rx }
-    let ry = if grad.is_pct { grad.ry * rect.h } else { grad.ry }
-    let r0 = if grad.is_pct { grad.r0 * std.f64.max(rect.w, rect.h) } else { grad.r0 }
-
-    if rx <= 0.0001 || ry <= 0.0001 {
-        return .None
-    }
+    let rx = rx_shape * span
+    let ry = ry * span
 
     let cy_pdf = page_h - cy_td
     let fy_pdf = page_h - fy_td
@@ -1104,6 +1405,207 @@ priv fn emit_radial_gradient_shading(
     )
 
     .Some(RadialShadingResult { sh_idx, gs_idx, needs_scale, sy, cy_pdf })
+}
+
+// ============================================================================
+// Conic gradients: PDF has no sweep shading, so (like Chrome's Skia PDF backend) a
+// function-based shading (ShadingType 1) evaluates a PostScript calculator function
+// (FunctionType 4) that turns the point into an angle with `atan` and then into a colour.
+// ============================================================================
+
+// Pushes PostScript that replaces t (on the stack) by the colour (1 or 3 components) of the
+// piecewise-linear stops over segments [a, b). Balanced `ifelse` tree, depth log2(n).
+priv fn push_ps_stop_segments(mut s: std.bytes.Bytes, stops: [GradientStop], a: u64, b: u64, alpha: bool) -> () {
+    if b - a <= 1u64 {
+        let s0 = stops[a]
+        let s1 = stops[a + 1u64]
+        let span = s1.offset - s0.offset
+        if span <= 1.0e-9 {
+            s.push_str("pop ")
+            push_ps_color(mut s, s1.color, alpha)
+            return
+        }
+        push_num_6(mut s, s0.offset)
+        s.push_str(" sub ")
+        push_num_6(mut s, 1.0 / span)
+        s.push_str(" mul ")
+        if alpha {
+            push_num_6(mut s, (s1.color.a.to_f64() - s0.color.a.to_f64()) / 255.0)
+            s.push_str(" mul ")
+            push_num_6(mut s, s0.color.a.to_f64() / 255.0)
+            s.push_str(" add ")
+        } else {
+            let dr = (s1.color.r.to_f64() - s0.color.r.to_f64()) / 255.0
+            let dg = (s1.color.g.to_f64() - s0.color.g.to_f64()) / 255.0
+            let db = (s1.color.b.to_f64() - s0.color.b.to_f64()) / 255.0
+            s.push_str("dup ")
+            push_num_6(mut s, dr)
+            s.push_str(" mul ")
+            push_num_6(mut s, s0.color.r.to_f64() / 255.0)
+            s.push_str(" add exch dup ")
+            push_num_6(mut s, dg)
+            s.push_str(" mul ")
+            push_num_6(mut s, s0.color.g.to_f64() / 255.0)
+            s.push_str(" add exch ")
+            push_num_6(mut s, db)
+            s.push_str(" mul ")
+            push_num_6(mut s, s0.color.b.to_f64() / 255.0)
+            s.push_str(" add ")
+        }
+        return
+    }
+    let m = (a + b) / 2u64
+    s.push_str("dup ")
+    push_num_6(mut s, stops[m].offset)
+    s.push_str(" lt {")
+    push_ps_stop_segments(mut s, stops, a, m, alpha)
+    s.push_str("} {")
+    push_ps_stop_segments(mut s, stops, m, b, alpha)
+    s.push_str("} ifelse ")
+}
+
+priv fn push_ps_color(mut s: std.bytes.Bytes, c: Color, alpha: bool) -> () {
+    if alpha {
+        push_num_6(mut s, c.a.to_f64() / 255.0)
+    } else {
+        push_num_6(mut s, c.r.to_f64() / 255.0)
+        s.push_byte(32u8)
+        push_num_6(mut s, c.g.to_f64() / 255.0)
+        s.push_byte(32u8)
+        push_num_6(mut s, c.b.to_f64() / 255.0)
+    }
+    s.push_byte(32u8)
+}
+
+// FunctionType 4 over the domain (x, y relative to the gradient origin, y down): `t_code`
+// turns (x, y) into the gradient parameter t, then t is wrapped for repeating gradients and
+// mapped to the colour (or alpha) of the stops.
+priv fn emit_ps_gradient_function(
+    mut w: PdfWriter,
+    stops: [GradientStop],
+    t_code: str,
+    repeating: bool,
+    domain: [f64],
+    alpha: bool,
+) -> u32 {
+    let n = stops.len()
+    let code = std.bytes.Bytes.new()
+    code.push_str("{ ")
+    code.push_str(t_code)
+    let first = stops[0].offset
+    let last = stops[n - 1u64].offset
+    let period = last - first
+    if repeating && period > 1.0e-6 {
+        push_num_6(mut code, first)
+        code.push_str(" sub ")
+        push_num_6(mut code, 1.0 / period)
+        code.push_str(" mul dup floor sub ")
+        push_num_6(mut code, period)
+        code.push_str(" mul ")
+        push_num_6(mut code, first)
+        code.push_str(" add ")
+    }
+    code.push_str("dup ")
+    push_num_6(mut code, first)
+    code.push_str(" lt { pop ")
+    push_ps_color(mut code, stops[0].color, alpha)
+    code.push_str("} { dup ")
+    push_num_6(mut code, last)
+    code.push_str(" ge { pop ")
+    push_ps_color(mut code, stops[n - 1u64].color, alpha)
+    code.push_str("} {")
+    push_ps_stop_segments(mut code, stops, 0u64, n - 1u64, alpha)
+    code.push_str("} ifelse } ifelse }")
+    let dict = std.bytes.Bytes.new()
+    dict.push_str("/FunctionType 4 /Domain [")
+    for i in 0..domain.len() {
+        if i > 0u64 { dict.push_byte(32u8) }
+        push_num(mut dict, domain[i])
+    }
+    dict.push_str(if alpha { "] /Range [0 1]" } else { "] /Range [0 1 0 1 0 1]" })
+    pdf_add_stream_object(mut w, dict.view_of(), code.view_of(), false)
+}
+
+priv fn emit_ps_shading_obj(mut w: PdfWriter, fn_id: u32, domain: [f64], cx: f64, cy_pdf: f64, is_gray: bool) -> u32 {
+    let sh = std.bytes.Bytes.new()
+    sh.push_str(if is_gray { "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [" } else { "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [" })
+    for i in 0..domain.len() {
+        if i > 0u64 { sh.push_byte(32u8) }
+        push_num(mut sh, domain[i])
+    }
+    sh.push_str("] /Matrix [1 0 0 -1 ")
+    push_num(mut sh, cx)
+    sh.push_byte(32u8)
+    push_num(mut sh, cy_pdf)
+    sh.push_str("] /Function ")
+    sh.push_u64(fn_id.to_u64())
+    sh.push_str(" 0 R >>")
+    pdf_add_object(mut w, std.bytes.Bytes.into_vec(move sh))
+}
+
+// Function-based shading (ShadingType 1) of resolved stops over `rect`, with the gradient
+// origin at (ox, oy) (top-down page coordinates) and `t_code` computing t from (x, y).
+// Non-uniform alpha goes into a luminosity soft mask built from the same function.
+priv fn emit_ps_gradient_shading(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    rect: Rect,
+    page_h: f64,
+    raw: [GradientStop],
+    t_code: str,
+    repeating: bool,
+    ox: f64,
+    oy: f64,
+) -> Option<ShadingResult> {
+    let n = raw.len()
+    if n < 2 {
+        return .None
+    }
+    // Non-decreasing offsets (the fixup already did this; keep the PS search well-formed).
+    let stops: Vec<GradientStop> = Vec.with_capacity<GradientStop>(n)
+    for i in 0..n {
+        let off = if i > 0u64 && raw[i].offset < stops[i - 1u64].offset { stops[i - 1u64].offset } else { raw[i].offset }
+        stops.push(GradientStop { offset: off, color: raw[i].color })
+    }
+    // Domain = the box (plus 1pt so anti-aliased edges never show the background).
+    let domain: [f64; 4] = [rect.x - ox - 1.0, rect.x + rect.w - ox + 1.0, rect.y - oy - 1.0, rect.y + rect.h - oy + 1.0]
+    let oy_pdf = page_h - oy
+    let fn_id = emit_ps_gradient_function(mut w, stops.view_of(), t_code, repeating, domain, false)
+    let sh_obj_id = emit_ps_shading_obj(mut w, fn_id, domain, ox, oy_pdf, false)
+    let sh_idx = tr.shading_obj_ids.len().to_u32()
+    tr.shading_obj_ids.push(sh_obj_id)
+    let alpha_info = summarize_stop_alphas(stops.view_of())
+    let gs_idx: Option<u32> = if alpha_info.all_opaque {
+        .None
+    } else if alpha_info.uniform {
+        .Some(get_or_add_gs(mut w, mut tr, alpha_info.alpha.to_f64() / 255.0, 1.0))
+    } else {
+        let afn = emit_ps_gradient_function(mut w, stops.view_of(), t_code, repeating, domain, true)
+        let gsh = emit_ps_shading_obj(mut w, afn, domain, ox, oy_pdf, true)
+        let pdf_bottom = page_h - rect.y - rect.h
+        .Some(emit_smask_gs_for_gray_shading(mut w, mut tr, gsh, rect.x - 1.0, pdf_bottom - 1.0, rect.x + rect.w + 1.0, pdf_bottom + rect.h + 1.0))
+    }
+    .Some(ShadingResult { sh_idx, gs_idx })
+}
+
+// Conic: t = (angle clockwise from the top - from) / 360, wrapped into [0, 1).
+priv fn emit_conic_gradient_shading(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    rect: Rect,
+    page_h: f64,
+    grad: ConicGradient,
+) -> Option<ShadingResult> {
+    let stops = resolve_gradient_stops(grad.stops.view_of(), 1.0, false)
+    let cx = rect.x + grad.cx * rect.w + grad.cx_off
+    let cy = rect.y + grad.cy * rect.h + grad.cy_off
+    // (x, y) -> x (-y) atan: 0 at the top, 90 at the right (clockwise on the page).
+    let code = std.bytes.Bytes.new()
+    code.push_str("neg 0.000001 add atan ")
+    push_num_6(mut code, grad.from_deg)
+    code.push_str(" sub 360 div dup floor sub ")
+    let t_code = std.text.from_utf8_lossy(code.view_of())
+    emit_ps_gradient_shading(mut w, mut tr, rect, page_h, stops.view_of(), t_code, grad.repeating, cx, cy)
 }
 
 // ============================================================================
@@ -2546,6 +3048,18 @@ priv fn emit_draw_commands_range(
                     }
                 }
             }
+            DrawCommand.FillConicGradient { rect, radii, gradient } => {
+                if rect.w > 0.0 && rect.h > 0.0 {
+                    if emit_conic_gradient_shading(mut w, mut tr, rect, page_h, gradient) is .Some(res) {
+                        end_text_if_open(mut st, mut s)
+                        s.push_str("q\n")
+                        push_rounded_rect_path(mut s, rect, radii, page_h)
+                        s.push_str("W n\n")
+                        push_gs_opt(mut s, res.gs_idx)
+                        push_sh_end(mut s, res.sh_idx)
+                    }
+                }
+            }
             DrawCommand.DrawTextDecoration { x1, y1, x2, y2, color, width, style } => {
                 end_text_if_open(mut st, mut s)
                 emit_text_decoration(mut w, mut tr, mut s, x1, y1, x2, y2, color, width, style, page_h)
@@ -3008,7 +3522,8 @@ priv fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
         match cmds[i] {
             DrawCommand.BeginOpacityGroup { .. }
             | DrawCommand.FillLinearGradient { .. }
-            | DrawCommand.FillRadialGradient { .. } => return true
+            | DrawCommand.FillRadialGradient { .. }
+            | DrawCommand.FillConicGradient { .. } => return true
             DrawCommand.DrawPath { path } => {
                 if path.fill_gradient.is_some() || path.fill_radial_gradient.is_some() {
                     return true

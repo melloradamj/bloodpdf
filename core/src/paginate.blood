@@ -566,6 +566,21 @@ priv fn end_page_content_scale(mut cmds: Vec<DrawCommand>, scale: f64) -> () {
 
 // Fixed boxes are laid out against the page area (Chrome's print viewport)
 // and repeat on every page, moved to that page's content origin (ox, oy).
+// Chrome prints page content clipped to the page area (inside the @page margins). Only the
+// left and top edges are used: content cannot scroll there, so Chrome never shows what lies
+// beyond them. Content past the right edge is shown by Chrome (it shrinks the page to fit)
+// and content past the bottom flows on to the next page, so neither side culls here.
+priv fn page_content_clip(pb: PageBuilder) -> Rect {
+    let far: f64 = 1.0e9
+    Rect { x: pb.content_x, y: pb.content_y, w: far, h: far }
+}
+
+// position: fixed boxes are laid out in page-box coordinates (they may sit in the margins), so
+// they are only culled against the sheet itself.
+priv fn page_sheet_clip(pw: f64, ph: f64) -> Rect {
+    Rect { x: 0.0, y: 0.0, w: std.f64.max(0.0, pw), h: std.f64.max(0.0, ph) }
+}
+
 priv fn paint_fixed_boxes_into(
     mut cmds: Vec<DrawCommand>,
     fixed_boxes: [LayoutBox],
@@ -577,6 +592,7 @@ priv fn paint_fixed_boxes_into(
     images: [DecodedImage],
     ox: f64,
     oy: f64,
+    page_clip: Rect,
 ) -> () {
     if fixed_boxes.is_empty() {
         return
@@ -588,7 +604,7 @@ priv fn paint_fixed_boxes_into(
         if ox != 0.0 || oy != 0.0 {
             shift_box_tree_pools(mut fb, ox, oy, mut run_pool, mut extras)
         }
-        paint_box(mut cmds, move fb, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+        paint_box(mut cmds, move fb, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
     }
     run_pool.truncate(saved_runs)
     extras.truncate(saved_extras)
@@ -611,6 +627,7 @@ priv fn is_plain_table_style(st: ComputedStyle) -> bool {
         && st.border_radius.is_zero()
         && st.background_gradient.is_none()
         && st.background_radial_gradient.is_none()
+        && st.background_conic_gradient.is_none()
         && st.overflow == Overflow.Visible
         && st.outline.width <= 0.0
 }
@@ -768,6 +785,7 @@ priv fn emit_box_runs_fast(
     pw: f64,
     ph: f64,
     fonts: FontRegistry,
+    page_clip: Rect,
 ) -> () {
     let rl = b.run_len.to_u64()
     if rl == 0u64 {
@@ -784,14 +802,21 @@ priv fn emit_box_runs_fast(
         } else {
             rc.y
         }
-        if !p.stream_enc.emit_pool_run_fast(p.run_pool, r_idx, ph, y_eff) {
-            let run = p.run_pool.materialize(r_idx)
-            run.y = y_eff
-            if !run.shadows.is_empty() {
-                push_text_shadow_paths(mut p.stream_cmds, mut run, fonts)
+        let fid = rst.font_id.to_u32()
+        let fsz = rst.font_size.to_f64()
+        let has_marks = (rst.flags & COMPACT_RUN_FLAG_HAS_Y_OFF) != 0u16
+        let (cx0, cy0, cx1, cy1) = run_conservative_ink(fonts, fid, fsz, rc.x.to_f64(), y_eff, rc.width.to_f64(), has_marks)
+        let inside = paint_clip_contains_box(page_clip, cx0, cy0, cx1, cy1)
+        if !inside || !p.stream_enc.emit_pool_run_fast(p.run_pool, r_idx, ph, y_eff) {
+            let run_full = p.run_pool.materialize(r_idx)
+            run_full.y = y_eff
+            if cull_run_to_clip(move run_full, page_clip, fonts) is .Some(run) {
+                if !run.shadows.is_empty() {
+                    push_text_shadow_paths(mut p.stream_cmds, mut run, fonts)
+                }
+                p.stream_cmds.push(DrawCommand.DrawText { run: move run })
+                p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
             }
-            p.stream_cmds.push(DrawCommand.DrawText { run: move run })
-            p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
         }
     }
 }
@@ -850,6 +875,7 @@ priv fn paint_plain_table_rows_batch(
     pw: f64,
     ph: f64,
     fonts: FontRegistry,
+    page_clip: Rect,
 ) -> () {
     if !p.stream_cmds.is_empty() {
         p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
@@ -881,7 +907,7 @@ priv fn paint_plain_table_rows_batch(
         for ri in start_i..end_i {
             let row = boxes[ri]
             if ci >= row.children.len() { continue }
-            emit_box_runs_fast(mut p, row.children[ci], pw, ph, fonts)
+            emit_box_runs_fast(mut p, row.children[ci], pw, ph, fonts, page_clip)
         }
     }
 
@@ -936,10 +962,11 @@ priv fn flush_paint_one_box(
     ph: f64,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     paint_box(
         mut p.stream_cmds, move top_b, p.style_pool, p.edge_pool,
-        p.run_pool, mut p.extras, fonts, images,
+        p.run_pool, mut p.extras, fonts, images, page_clip,
     )
     if p.stream_cmds.len() >= 64u64 {
         p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
@@ -969,6 +996,7 @@ priv fn flush_ready_pages(
         }
         let pw = p.pages[pg_u].spec.width
         let ph = p.pages[pg_u].spec.height
+        let page_clip = page_content_clip(p.pages[pg_u])
         let boxes = std.mem.take(mut p.pages[pg_u].boxes)
         order_floats_for_paint(mut boxes, p.style_pool)
         let needs_writer = !direct_sw
@@ -981,13 +1009,13 @@ priv fn flush_ready_pages(
             begin_page_content_scale(mut p.stream_cmds, p.pages[pg_u])
             paint_children_z_ordered(
                 mut p.stream_cmds, move boxes, p.style_pool, p.edge_pool,
-                p.run_pool, mut p.extras, fonts, images,
+                p.run_pool, mut p.extras, fonts, images, page_clip,
             )
             end_page_content_scale(mut p.stream_cmds, pg_scale)
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
-                p.pages[pg_u].content_x, p.pages[pg_u].content_y,
+                p.pages[pg_u].content_x, p.pages[pg_u].content_y, page_sheet_clip(pw, ph),
             )
             let fb_cmds = std.mem.take(mut p.stream_cmds)
             p.stream_pages[pg_u] = .Some(CompressedPage {
@@ -1026,7 +1054,7 @@ priv fn flush_ready_pages(
                             prev_bot = boxes[run_end].rect.y + boxes[run_end].rect.h
                             run_end += 1u64
                         }
-                        paint_plain_table_rows_batch(mut p, boxes.view_of(), bi, run_end, pw, ph, fonts)
+                        paint_plain_table_rows_batch(mut p, boxes.view_of(), bi, run_end, pw, ph, fonts, page_clip)
                         for clr_i in bi..run_end {
                             boxes[clr_i].children = []
                         }
@@ -1035,15 +1063,15 @@ priv fn flush_ready_pages(
                         if !p.stream_cmds.is_empty() {
                             p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
                         }
-                        emit_box_runs_fast(mut p, boxes[bi], pw, ph, fonts)
+                        emit_box_runs_fast(mut p, boxes[bi], pw, ph, fonts, page_clip)
                         for ci in 0..boxes[bi].children.len() {
-                            emit_box_runs_fast(mut p, boxes[bi].children[ci], pw, ph, fonts)
+                            emit_box_runs_fast(mut p, boxes[bi].children[ci], pw, ph, fonts, page_clip)
                         }
                         boxes[bi].children = []
                         bi += 1u64
                     } else {
                         let top_b = std.mem.replace(mut boxes[bi], empty_box_sid(BoxKind.Block, 0u32))
-                        flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images)
+                        flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images, page_clip)
                         bi += 1u64
                     }
                 }
@@ -1063,7 +1091,7 @@ priv fn flush_ready_pages(
                 let slots = wrap_box_slots(move boxes)
                 for bi in 0..n_top {
                     if std.mem.take(mut slots[idxs[bi]]) is .Some(top_b) {
-                        flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images)
+                        flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images, page_clip)
                     }
                 }
             }
@@ -1071,7 +1099,7 @@ priv fn flush_ready_pages(
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
-                p.pages[pg_u].content_x, p.pages[pg_u].content_y,
+                p.pages[pg_u].content_x, p.pages[pg_u].content_y, page_sheet_clip(pw, ph),
             )
             p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
             let empty_links: Vec<LinkAnnotation> = []
@@ -1667,6 +1695,7 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     !style_pool.styles[sid].background_color.is_transparent()
         || style_pool.styles[sid].background_gradient.is_some()
         || style_pool.styles[sid].background_radial_gradient.is_some()
+        || style_pool.styles[sid].background_conic_gradient.is_some()
         || extra_chrome
         || !style_pool.styles[sid].box_shadows.is_empty()
         || bdr.top > 0.0
@@ -4627,6 +4656,141 @@ priv fn paint_borders_sides(
     emit_border_flat_edge(mut cmds, border_right, Rect { x: rect.x + rect.w - br, y: rect.y, w: br, h: rect.h }, rect.x + rect.w - br * 0.5, rect.y, rect.x + rect.w - br * 0.5, rect.y + rect.h)
 }
 
+// ============================================================================
+// Clip culling: Chrome's PDF backend (Skia SkPDFDevice) drops every glyph whose ink box misses
+// the current clip bounds (overflow clips and the page area), so text that is clipped away
+// never reaches the PDF text layer. We do the same so copy/paste and text extraction match.
+// ============================================================================
+
+// A clip with w < 0 is unbounded (culling disabled, e.g. under rotate/scale transforms).
+priv fn paint_clip_unbounded() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: -1.0, h: -1.0 }
+}
+
+priv fn paint_clip_active(c: Rect) -> bool {
+    c.w >= 0.0
+}
+
+priv fn paint_clip_intersect(c: Rect, r: Rect) -> Rect {
+    if !paint_clip_active(c) {
+        return r
+    }
+    let x0 = std.f64.max(c.x, r.x)
+    let y0 = std.f64.max(c.y, r.y)
+    let x1 = std.f64.min(c.x + c.w, r.x + r.w)
+    let y1 = std.f64.min(c.y + c.h, r.y + r.h)
+    Rect { x: x0, y: y0, w: std.f64.max(0.0, x1 - x0), h: std.f64.max(0.0, y1 - y0) }
+}
+
+// Does the box [x0, x1] x [y0, y1] touch the clip? (Skia: SkRect::intersects.)
+priv fn paint_clip_touches(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    !paint_clip_active(c) || (x0 < c.x + c.w && x1 > c.x && y0 < c.y + c.h && y1 > c.y)
+}
+
+priv fn paint_clip_contains_box(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    !paint_clip_active(c) || (x0 >= c.x && x1 <= c.x + c.w && y0 >= c.y && y1 <= c.y + c.h)
+}
+
+priv fn paint_clip_contains_point(c: Rect, x: f64, y: f64) -> bool {
+    !paint_clip_active(c) || (x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h)
+}
+
+// Conservative ink box of a whole run from the font bbox: (x0, y0, x1, y1) in page space.
+priv fn run_conservative_ink(fonts: FontRegistry, font_id: u32, font_size: f64, x: f64, y: f64, width: f64, has_marks: bool) -> (f64, f64, f64, f64) {
+    let m = fonts.metrics(font_id)
+    let upem = if m.units_per_em > 0 { m.units_per_em.to_f64() } else { 1000.0 }
+    let k = font_size / upem
+    let top = std.f64.max(m.bbox_max_y.to_f64() * k, font_size)
+    let bot = std.f64.max(-(m.bbox_min_y.to_f64()) * k, font_size * 0.5)
+    let left = std.f64.max(-(m.bbox_min_x.to_f64()) * k, 0.0)
+    let right = std.f64.max(m.bbox_max_x.to_f64() * k, font_size)
+    let slack = if has_marks { font_size } else { 0.0 }
+    (x - left - slack, y - top - slack, x + std.f64.max(0.0, width) + right + slack, y + bot + slack)
+}
+
+// Drops a run entirely outside the clip (None) or trims it to the glyphs from the first to the
+// last one whose ink box touches the clip. Glyphs without ink (spaces) count by their origin.
+// Runs that cannot be analysed per glyph (Standard 14 fonts, mark offsets, ActualText) are
+// only dropped when their conservative box misses the clip.
+priv fn cull_run_to_clip(move run: TextRun, clip: Rect, fonts: FontRegistry) -> Option<TextRun> {
+    if !paint_clip_active(clip) {
+        return .Some(run)
+    }
+    let has_marks = !run.y_offsets.is_empty()
+    let (cx0, cy0, cx1, cy1) = run_conservative_ink(fonts, run.font_id, run.font_size, run.x, run.y, run.width, has_marks)
+    if paint_clip_contains_box(clip, cx0, cy0, cx1, cy1) {
+        return .Some(run)
+    }
+    if !paint_clip_touches(clip, cx0, cy0, cx1, cy1) {
+        return .None
+    }
+    let n = run.gids.len()
+    if !fonts.is_truetype(run.font_id) || n == 0 || has_marks || run.actual_text {
+        return .Some(run)
+    }
+    let fs = run.font_size
+    let k = fs / 1000.0
+    let text_cps: Vec<u32> = []
+    for ch in run.text.chars() {
+        let cp: u32 = ch
+        text_cps.push(cp)
+    }
+    let text_matches = text_cps.len() == n
+    let ws_on = run.word_spacing != 0.0 && text_matches && fs > 0.0
+    if run.word_spacing != 0.0 && !ws_on {
+        return .Some(run)
+    }
+    let pens: Vec<f64> = Vec.with_capacity<f64>(n + 1)
+    let pen = run.x
+    let first: u64 = n
+    let last: u64 = 0
+    for i in 0..n {
+        let .Some(gi) = fonts.subset_glyph_ink(run.font_id, run.gids[i]) else { return .Some(run) }
+        pens.push(pen)
+        let hit = if gi.has_ink {
+            paint_clip_touches(clip, pen + gi.x0 * k, run.y - gi.y1 * k, pen + gi.x1 * k, run.y - gi.y0 * k)
+        } else {
+            paint_clip_contains_point(clip, pen, run.y)
+        }
+        if hit {
+            if first == n { first = i }
+            last = i
+        }
+        pen = pen + gi.adv * k + run.letter_spacing
+        if i + 1 < n {
+            if i < run.kerns.len() { pen = pen + run.kerns[i] * k }
+            if ws_on && text_cps[i] == 32u32 { pen = pen + run.word_spacing }
+        }
+    }
+    pens.push(pen)
+    if first == n {
+        return .None
+    }
+    if first == 0 && last + 1 == n {
+        return .Some(run)
+    }
+    let gids: Vec<u16> = Vec.with_capacity<u16>(last + 1 - first)
+    let kerns: Vec<f64> = []
+    for i in first..(last + 1) {
+        gids.push(run.gids[i])
+        if i < run.kerns.len() { kerns.push(run.kerns[i]) }
+    }
+    let text = if text_matches {
+        let kept: Vec<u32> = Vec.with_capacity<u32>(last + 1 - first)
+        for i in first..(last + 1) { kept.push(text_cps[i]) }
+        encode_utf8_codepoints(kept)
+    } else {
+        run.text.clone()
+    }
+    let new_w = pens[last + 1] - pens[first]
+    run.x = pens[first]
+    run.width = new_w
+    run.gids = gids
+    run.kerns = kerns
+    run.text = text
+    .Some(run)
+}
+
 priv enum PaintTask {
     Enter { box: LayoutBox, depth: u32 }
     Exit {
@@ -4764,8 +4928,12 @@ priv fn run_paint_stack(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     let deferred_collapsed: Vec<(Rect, BorderSide, BorderSide, BorderSide, BorderSide)> = []
+    // Effective clip (in the current local coordinates) for each box being painted; one entry
+    // per Enter, popped by its Exit.
+    let clip_stack: Vec<Rect> = []
     while !stack.is_empty() {
         let task_opt: Option<PaintTask> = try {
             .Some(stack.pop()?)
@@ -4791,6 +4959,8 @@ priv fn run_paint_stack(
                     && style_pool.styles[sid].border_collapse == BorderCollapse.Collapse
                 let paint_r = snap_rect_px(b.rect)
 
+                let parent_clip = if clip_stack.is_empty() { page_clip } else { clip_stack[clip_stack.len() - 1u64] }
+                let box_clip = parent_clip
                 let pushed_transform = !style_pool.styles[sid].transforms.is_empty()
                 let is_pure_translate = false
                 if pushed_transform {
@@ -4805,6 +4975,11 @@ priv fn run_paint_stack(
                         mat.e = blink_snap_px_pt(mat.e)
                         mat.f = blink_snap_px_pt(mat.f)
                     }
+                    box_clip = if is_pure_translate && paint_clip_active(box_clip) {
+                        Rect { x: box_clip.x - mat.e, y: box_clip.y - mat.f, w: box_clip.w, h: box_clip.h }
+                    } else {
+                        paint_clip_unbounded()
+                    }
                     cmds.push(DrawCommand.Transform { matrix: mat })
                 }
 
@@ -4816,8 +4991,15 @@ priv fn run_paint_stack(
 
                 let radii = clamp_radii_to_rect(style_pool.styles[sid].border_radius, paint_r)
                 let has_extra = b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len()
+                // A box entirely outside the clip paints none of its own decoration (children
+                // may still overflow into view, so they are visited as usual).
+                let own_culled = paint_clip_active(box_clip)
+                    && style_pool.styles[sid].box_shadows.is_empty()
+                    && style_pool.styles[sid].outline.width <= 0.0
+                    && !paint_clip_touches(box_clip, paint_r.x, paint_r.y, paint_r.x + paint_r.w, paint_r.y + paint_r.h)
+                let deco_visible = visible && !own_culled
 
-                if visible && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                if deco_visible && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     if !style_pool.styles[sid].box_shadows.is_empty() {
                         paint_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of())
                     }
@@ -4862,6 +5044,13 @@ priv fn run_paint_stack(
                             gradient: rgrad.clone()
                         })
                     }
+                    if style_pool.styles[sid].background_conic_gradient is .Some(cgrad) {
+                        cmds.push(DrawCommand.FillConicGradient {
+                            rect: bg_r
+                            radii: bg_rad
+                            gradient: cgrad.clone()
+                        })
+                    }
                     if has_extra {
                         if extras[b.extra_id.to_u64()].background_image_id is .Some(bg_img_id) {
                             paint_background_image(mut cmds, bg_img_id, paint_r, radii, style_pool.styles[sid], images)
@@ -4882,12 +5071,14 @@ priv fn run_paint_stack(
                 if clip_overflow {
                     cmds.push(DrawCommand.SaveState)
                     cmds.push(DrawCommand.ClipRect { rect: paint_r, radii })
+                    box_clip = paint_clip_intersect(box_clip, paint_r)
                 }
+                clip_stack.push(box_clip)
 
                 if visible {
                     if has_extra {
                         let eidx = b.extra_id.to_u64()
-                        if extras[eidx].image_id is .Some(img_id) {
+                        if extras[eidx].image_id is .Some(img_id) && !own_culled {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let img_r = if pushed_transform { cr } else { snap_rect_px(cr) }
                             cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: img_r })
@@ -4929,18 +5120,19 @@ priv fn run_paint_stack(
                             if r_idx >= run_pool.len() {
                                 break
                             }
-                            let run = run_pool.materialize(r_idx)
+                            let run_full = run_pool.materialize(r_idx)
                             // Blink/Skia snaps non-transformed TTF text baselines to integer CSS px
                             // (Round(line_top) + Floor(asc + half_leading)), preserving fractional
                             // sub/sup shifts and padded inline <code> span baselines.
-                            if !pushed_transform && fonts.is_truetype(run.font_id) {
+                            if !pushed_transform && fonts.is_truetype(run_full.font_id) {
                                 if b.kind == BoxKind.Inline && box_e.padding.top > 0.0 {
-                                    let asc = fonts.ascent_pt(run.font_id, run.font_size)
-                                    run.y = paint_r.y + box_e.border.top + box_e.padding.top + asc
-                                } else if run.snap_y {
-                                    run.y = blink_snap_px_pt(run.y)
+                                    let asc = fonts.ascent_pt(run_full.font_id, run_full.font_size)
+                                    run_full.y = paint_r.y + box_e.border.top + box_e.padding.top + asc
+                                } else if run_full.snap_y {
+                                    run_full.y = blink_snap_px_pt(run_full.y)
                                 }
                             }
+                            let .Some(run) = cull_run_to_clip(move run_full, box_clip, fonts) else { continue }
                             if !run.shadows.is_empty() {
                                 // text-shadow also shadows the decoration lines (Blink paints them with the text)
                                 if has_deco {
@@ -5022,7 +5214,7 @@ priv fn run_paint_stack(
                 stack.push(PaintTask.Exit {
                     rect: exit_rect
                     radii
-                    visible
+                    visible: deco_visible
                     clip_overflow
                     pushed_clip_path
                     pushed_transform
@@ -5056,19 +5248,27 @@ priv fn run_paint_stack(
                 outline,
                 outline_offset,
             } => {
+                if !clip_stack.is_empty() {
+                    clip_stack.truncate(clip_stack.len() - 1u64)
+                }
                 if clip_overflow {
                     cmds.push(DrawCommand.RestoreState)
                 }
-                if visible && rect.w > 0.0 && rect.h > 0.0 {
+                if rect.w > 0.0 && rect.h > 0.0 {
                     if is_collapsed_cell {
+                        // Collapsed borders belong to the table, not the cell: Chrome draws
+                        // them even around a `visibility: hidden` cell (but not when the table
+                        // itself is hidden, checked when the table exits below).
                         deferred_collapsed.push((rect, border_top, border_right, border_bottom, border_left))
-                    } else {
+                    } else if visible {
                         paint_borders_sides(mut cmds, rect, radii, border_top, border_right, border_bottom, border_left)
                     }
                 }
                 if is_table_box && !deferred_collapsed.is_empty() {
-                    for dcb in move deferred_collapsed {
-                        paint_collapsed_cell_borders(mut cmds, dcb.0, dcb.1, dcb.2, dcb.3, dcb.4)
+                    if visible {
+                        for dcb in move deferred_collapsed {
+                            paint_collapsed_cell_borders(mut cmds, dcb.0, dcb.1, dcb.2, dcb.3, dcb.4)
+                        }
                     }
                     deferred_collapsed = []
                 }
@@ -5124,9 +5324,10 @@ priv fn paint_box(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     let stack: Vec<PaintTask> = [PaintTask.Enter { box: move b, depth: 0u32 }]
-    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
 }
 
 priv fn paint_children_z_ordered(
@@ -5138,12 +5339,13 @@ priv fn paint_children_z_ordered(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     let stack: Vec<PaintTask> = []
     let kids = move children
     order_floats_for_paint(mut kids, style_pool)
     push_children_z_ordered_tasks(mut stack, move kids, extras.view_of(), 0u32)
-    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
 }
 
 // ============================================================================
@@ -5603,6 +5805,7 @@ priv fn box_tree_needs_writer_objects(
         if style_pool.styles[sid].opacity < 0.999
             || style_pool.styles[sid].background_gradient.is_some()
             || style_pool.styles[sid].background_radial_gradient.is_some()
+            || style_pool.styles[sid].background_conic_gradient.is_some()
         {
             return true
         }
@@ -5654,14 +5857,15 @@ priv fn paint_single_page_builder(
     let pg_scale = pb.scale
 
     // Paint page flow boxes in z-index order (moves boxes & text runs with 0 clones!)
+    let page_clip = page_content_clip(pb)
     let page_boxes = move pb.boxes
     order_floats_for_paint(mut page_boxes, style_pool)
-    paint_children_z_ordered(mut cmds, move page_boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    paint_children_z_ordered(mut cmds, move page_boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
     end_page_content_scale(mut cmds, pg_scale)
 
     // Paint position: fixed elements on EVERY page, against its page area
     paint_fixed_boxes_into(
-        mut cmds, fixed_boxes, style_pool, edge_pool, mut run_pool, mut extras, fonts, images, fixed_ox, fixed_oy,
+        mut cmds, fixed_boxes, style_pool, edge_pool, mut run_pool, mut extras, fonts, images, fixed_ox, fixed_oy, page_sheet_clip(pw, ph),
     )
 
     // Paint @page margin boxes with live counter(page), counter(pages), and string() values

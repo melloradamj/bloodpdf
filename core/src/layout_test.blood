@@ -433,6 +433,34 @@ test "layout display none omitted vs visibility hidden reserves space and skips 
     assert !saw_ghost_text
 }
 
+priv fn lt_hidden_cell_table_html(table_vis: str, cell_vis: str) -> str {
+    "<html><head><style>body { margin: 0; } table { border-collapse: collapse; visibility: $table_vis; } td { border: 2pt solid #ff00ff; padding: 4pt; }</style></head><body><table><tr><td>A</td><td style=\"visibility: $cell_vis\">B</td></tr></table></body></html>"
+}
+
+priv fn lt_count_fill_color(page: PageDisplayList, want: Color) -> u32 {
+    let n: u32 = 0u32
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { color, .. } => {
+                if color == want { n += 1u32 }
+            }
+            _ => ()
+        }
+    }
+    n
+}
+
+test "layout collapsed borders of a visibility hidden cell are still painted unless the table is hidden" {
+    let magenta = Color.rgb(255u8, 0u8, 255u8)
+    // The hidden cell's collapsed edges are drawn exactly as if it were visible (Chrome).
+    let all_visible = lt_count_fill_color(lt_paint_single_page(lt_hidden_cell_table_html("visible", "visible"), 400.0, 600.0), magenta)
+    let cell_hidden = lt_count_fill_color(lt_paint_single_page(lt_hidden_cell_table_html("visible", "hidden"), 400.0, 600.0), magenta)
+    assert all_visible >= 4u32
+    assert cell_hidden == all_visible
+    let hidden_table = lt_count_fill_color(lt_paint_single_page(lt_hidden_cell_table_html("hidden", "hidden"), 400.0, 600.0), magenta)
+    assert hidden_table == 0u32
+}
+
 // ============================================================================
 // 2. Inline & Inline-Block Formatting Tests
 // ============================================================================

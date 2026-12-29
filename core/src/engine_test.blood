@@ -1166,3 +1166,51 @@ test "engine viewport units, media queries and fixed boxes use the page area" {
     // the fixed box starts 10pt into the page area (72 + 10), 10vw wide
     assert engine_test_bytes_contains_ascii(bytes, "81.75 745.17 45.75 ")
 }
+
+test "engine visibility hidden text is not emitted but visible descendants are" {
+    let html = "<!doctype html><html><head><style>body { font-family: Helvetica; font-size: 11pt; } td { border: 1pt solid #000; }</style></head><body><p>Shown <span style=\"visibility: hidden\">SpanGhost</span> tail</p><div style=\"visibility: hidden; width: 200pt\">BlockGhost words that wrap onto more than one line here <span style=\"visibility: visible\">KeptChild</span> AfterGhost</div><div style=\"visibility: collapse\">CollapseGhost</div><table style=\"border-collapse: collapse\"><tr><td>CellShown</td><td style=\"visibility: hidden\">CellGhost</td></tr></table></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "Shown")
+    assert engine_test_bytes_contains_ascii(b, "KeptChild")
+    assert engine_test_bytes_contains_ascii(b, "CellShown")
+    assert !engine_test_bytes_contains_ascii(b, "SpanGhost")
+    assert !engine_test_bytes_contains_ascii(b, "BlockGhost")
+    assert !engine_test_bytes_contains_ascii(b, "AfterGhost")
+    assert !engine_test_bytes_contains_ascii(b, "CollapseGhost")
+    assert !engine_test_bytes_contains_ascii(b, "CellGhost")
+}
+
+test "engine text clipped away by overflow or outside the page area is not emitted" {
+    let html = "<!doctype html><html><head><style>body { font-family: Helvetica; font-size: 10pt; margin: 0; } p { margin: 0; }</style></head><body><div style=\"height: 5pt; overflow: hidden\"><p>FirstLineKept</p><p>SecondLineCut</p><p>ThirdLineCut</p></div><div style=\"max-height: 5pt; overflow: clip\"><p>ClipKept</p><p>ClipGone</p></div><div style=\"height: 14pt\"><p>VisibleOverflowA</p><p>VisibleOverflowB</p></div><p style=\"margin-top: 30pt; margin-left: -2000pt\">OffPageLeft</p><p>LastLineKept</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "FirstLineKept")
+    assert engine_test_bytes_contains_ascii(b, "ClipKept")
+    assert engine_test_bytes_contains_ascii(b, "VisibleOverflowA")
+    assert engine_test_bytes_contains_ascii(b, "VisibleOverflowB")
+    assert engine_test_bytes_contains_ascii(b, "LastLineKept")
+    assert !engine_test_bytes_contains_ascii(b, "SecondLineCut")
+    assert !engine_test_bytes_contains_ascii(b, "ThirdLineCut")
+    assert !engine_test_bytes_contains_ascii(b, "ClipGone")
+    assert !engine_test_bytes_contains_ascii(b, "OffPageLeft")
+}
+
+test "engine conic gradients are drawn and two-position repeating stops keep their size" {
+    let html = "<!doctype html><html><head><style>body { margin: 0; } div { width: 300pt; height: 75pt; }</style></head><body><div style=\"background: conic-gradient(from 90deg, red, blue)\"></div><div style=\"background: repeating-linear-gradient(90deg, #000 0 10px, #fff 10px 20px)\"></div><div style=\"background: repeating-radial-gradient(circle, #000 0 10px, #fff 10px 20px)\"></div></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    // Conic: a function-based shading driven by atan, starting at 90deg.
+    assert engine_test_bytes_contains_ascii(b, "/ShadingType 1")
+    assert engine_test_bytes_contains_ascii(b, "atan 90 sub 360 div")
+    // 20px period on a 300pt (400px) line: 0.05 of the line, not twice that.
+    assert engine_test_bytes_contains_ascii(b, "0 sub 20 mul dup floor sub 0.05 mul 0 add")
+    // Radial rings: 20px = 15pt period measured along the ray (here: the farthest corner).
+    assert engine_test_count_ascii(b, "/FunctionType 4") >= 3u32
+}

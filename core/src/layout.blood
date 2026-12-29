@@ -996,6 +996,7 @@ priv fn pseudo_box_has_visual(ps: ComputedStyle) -> bool {
     !ps.background_color.is_transparent()
         || ps.background_gradient.is_some()
         || ps.background_radial_gradient.is_some()
+        || ps.background_conic_gradient.is_some()
         || !ps.background_image_url.is_empty()
         || border_side_w(ps.border_top) > 0.0
         || border_side_w(ps.border_right) > 0.0
@@ -2442,7 +2443,11 @@ priv struct InlineTextProps {
 priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
     InlineTextProps {
         font_size: s.font_size
-        color: s.color
+        // `visibility: hidden` text keeps its place in the line but paints nothing; Chrome
+        // emits no glyphs for it. Runs live on line boxes (not on the hidden element's own
+        // box), so the painter's per-box visibility check cannot see them: give hidden text
+        // a fully transparent colour, which every text emitter already skips.
+        color: if s.visibility == Visibility.Hidden { Color.transparent() } else { s.color }
         letter_spacing: s.letter_spacing
         word_spacing: s.word_spacing
         white_space: s.white_space
@@ -2488,6 +2493,8 @@ priv struct InlineAtom {
 priv fn inline_has_chrome(s: ComputedStyle) -> bool {
     !s.background_color.is_transparent()
         || s.background_gradient.is_some()
+        || s.background_radial_gradient.is_some()
+        || s.background_conic_gradient.is_some()
         || border_side_w(s.border_top) > 0.0
         || border_side_w(s.border_right) > 0.0
         || border_side_w(s.border_bottom) > 0.0

@@ -4585,6 +4585,75 @@ priv fn gpos_apply_marks(
     }
 }
 
+// glyf header bounding box (xMin, yMin, xMax, yMax) in 1000-unit em space; None for glyphs
+// without an outline (space, marks resolved elsewhere) or out-of-range ids.
+priv fn ttf_glyph_bbox_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<(f64, f64, f64, f64)> {
+    let g = orig_gid.to_u64()
+    if g >= ttf.num_glyphs.to_u64() || ttf.units_per_em == 0 {
+        return .None
+    }
+    let b = ttf.raw_bytes.view_of()
+    let lo = ttf.loca_offset.to_u64()
+    let (g0, g1): (u64, u64) = if ttf.index_to_loc_format == 0 {
+        if lo + (g + 2) * 2 > b.len() { return .None }
+        (font_u16_be(b, lo + g * 2).to_u64() * 2, font_u16_be(b, lo + (g + 1) * 2).to_u64() * 2)
+    } else {
+        if lo + (g + 2) * 4 > b.len() { return .None }
+        (font_u32_be(b, lo + g * 4).to_u64(), font_u32_be(b, lo + (g + 1) * 4).to_u64())
+    }
+    if g1 <= g0 || g1 - g0 < 10 {
+        return .None
+    }
+    let off = ttf.glyf_offset.to_u64() + g0
+    if off + 10 > b.len() {
+        return .None
+    }
+    let k = 1000.0 / ttf.units_per_em.to_f64()
+    .Some((
+        font_i16_be(b, off + 2).to_f64() * k,
+        font_i16_be(b, off + 4).to_f64() * k,
+        font_i16_be(b, off + 6).to_f64() * k,
+        font_i16_be(b, off + 8).to_f64() * k,
+    ))
+}
+
+// Advance and ink box of one glyph of a shaped TrueType run, in 1000-unit em space (y up).
+@derive(Copy)
+pub struct GlyphInkBox {
+    pub adv: f64
+    pub has_ink: bool
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+// Looks up a run glyph id (a subset id handed out by shape_run_into) of a registered TrueType
+// font. None for Standard 14 fonts or unknown ids. Uses the same advance the PDF /W array gets.
+pub fn FontRegistry.subset_glyph_ink(reg: FontRegistry, font_id: u32, gid: u16) -> Option<GlyphInkBox> {
+    if font_id < 14 {
+        return .None
+    }
+    let idx = (font_id - 14).to_u64()
+    if idx >= reg.ttfs.len() {
+        return .None
+    }
+    let g = gid.to_u64()
+    if g >= reg.ttfs[idx].new_to_orig.len() {
+        return .None
+    }
+    let orig = reg.ttfs[idx].new_to_orig[g]
+    let ov = if g < reg.ttfs[idx].gid_adv_override.len() { reg.ttfs[idx].gid_adv_override[g] } else { 0xFFFFu16 }
+    let adv = if ov != 0xFFFFu16 { ov.to_f64() } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, orig).to_f64() }
+    if orig == 0xFFFFu16 {
+        return .Some(GlyphInkBox { adv, has_ink: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+    }
+    match ttf_glyph_bbox_1000(reg.ttfs[idx].ttf, orig) {
+        .Some((x0, y0, x1, y1)) => .Some(GlyphInkBox { adv, has_ink: x1 > x0 && y1 > y0, x0, y0, x1, y1 })
+        .None => .Some(GlyphInkBox { adv, has_ink: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+    }
+}
+
 // Zero-copy glyf bounding-box horizontal center in 1000-unit space for fallback mark centering
 priv fn ttf_glyph_bbox_x_center_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<f64> {
     let g = orig_gid.to_u64()

@@ -1023,3 +1023,20 @@ test "engine visibility hidden text is not emitted but visible descendants are" 
     assert !engine_test_bytes_contains_ascii(b, "CollapseGhost")
     assert !engine_test_bytes_contains_ascii(b, "CellGhost")
 }
+
+test "engine text clipped away by overflow or outside the page area is not emitted" {
+    let html = "<!doctype html><html><head><style>body { font-family: Helvetica; font-size: 10pt; margin: 0; } p { margin: 0; }</style></head><body><div style=\"height: 5pt; overflow: hidden\"><p>FirstLineKept</p><p>SecondLineCut</p><p>ThirdLineCut</p></div><div style=\"max-height: 5pt; overflow: clip\"><p>ClipKept</p><p>ClipGone</p></div><div style=\"height: 14pt\"><p>VisibleOverflowA</p><p>VisibleOverflowB</p></div><p style=\"margin-top: 30pt; margin-left: -2000pt\">OffPageLeft</p><p>LastLineKept</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "FirstLineKept")
+    assert engine_test_bytes_contains_ascii(b, "ClipKept")
+    assert engine_test_bytes_contains_ascii(b, "VisibleOverflowA")
+    assert engine_test_bytes_contains_ascii(b, "VisibleOverflowB")
+    assert engine_test_bytes_contains_ascii(b, "LastLineKept")
+    assert !engine_test_bytes_contains_ascii(b, "SecondLineCut")
+    assert !engine_test_bytes_contains_ascii(b, "ThirdLineCut")
+    assert !engine_test_bytes_contains_ascii(b, "ClipGone")
+    assert !engine_test_bytes_contains_ascii(b, "OffPageLeft")
+}

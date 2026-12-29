@@ -1452,3 +1452,54 @@ test "gh12 break-inside avoid pushes tall row to fresh page before splitting and
 
 
 
+
+priv fn pt_synth_font_run(text: str, x: f64, y: f64) -> (FontRegistry, TextRun) {
+    let fonts = FontRegistry.new()
+    let fid: u32 = try {
+        fonts.register_ttf_owned(FontInput {
+            family: "SynthClip", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => 0u32 }
+    let run = fonts.shape_run(fid, text, 10.0, Color.black(), x, y, 0.0, 0.0)
+    (fonts, run)
+}
+
+test "paginate cull_run_to_clip trims glyphs outside the clip like Chrome's PDF backend" {
+    // Synthetic 'A': advance 680/1000 em, ink box x 0..500, y 0..700 (font size ~10pt).
+    let (fonts, run) = pt_synth_font_run("AAAAAAAAAA", 0.0, 20.0)
+    assert fonts.is_truetype(run.font_id)
+    assert run.gids.len() == 10u64
+    let adv = run.width / 10.0
+
+    // Inside: untouched.
+    if cull_run_to_clip(run.clone(), Rect { x: -5.0, y: 0.0, w: 200.0, h: 100.0 }, fonts) is .Some(r) {
+        assert r.gids.len() == 10u64
+    } else {
+        assert false
+    }
+    // Right edge at 30pt: glyph 5 (ink 27.2..32.2) still touches, glyph 6 (starts 34) is dropped.
+    if cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 0.0, w: 30.0, h: 100.0 }, fonts) is .Some(r) {
+        assert r.gids.len() == 5u64
+        assert pt_approx(r.x, 0.0, 0.001)
+        assert pt_approx(r.width, adv * 5.0, 0.01)
+    } else {
+        assert false
+    }
+    // Left edge at 10pt: glyph 0 (ink 0..5) is dropped, the run now starts at glyph 1.
+    if cull_run_to_clip(run.clone(), Rect { x: 10.0, y: 0.0, w: 200.0, h: 100.0 }, fonts) is .Some(r) {
+        assert r.gids.len() == 9u64
+        assert pt_approx(r.x, adv, 0.01)
+    } else {
+        assert false
+    }
+    // Clip entirely below the baseline (ink spans y 13..20): the whole run goes.
+    assert cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 30.0, w: 200.0, h: 100.0 }, fonts).is_none()
+    // Clip above the ink but overlapping the line's ascent area: dropped too (ink box, not line box).
+    assert cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 0.0, w: 200.0, h: 12.0 }, fonts).is_none()
+    // Unbounded clip (under rotate/scale transforms) keeps everything.
+    if cull_run_to_clip(run.clone(), paint_clip_unbounded(), fonts) is .Some(r) {
+        assert r.gids.len() == 10u64
+    } else {
+        assert false
+    }
+}

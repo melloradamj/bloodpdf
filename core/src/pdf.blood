@@ -1751,25 +1751,62 @@ priv fn offset_resolved_radii(r: CornerRadii, delta: f64) -> CornerRadii {
     )
 }
 
-priv fn lighten_bevel_color(c: Color) -> Color {
-    if c.r == 0 && c.g == 0 && c.b == 0 {
-        return Color.rgba(102, 102, 102, c.a)
+// Chrome's Color::Light(): scale the color so its largest component is v + 0.33 (black gives #545454).
+priv fn chrome_light_color(c: Color) -> Color {
+    let r = c.r.to_f64() / 255.0
+    let g = c.g.to_f64() / 255.0
+    let b = c.b.to_f64() / 255.0
+    let v = std.f64.max(r, std.f64.max(g, b))
+    if v <= 0.0 {
+        return Color.rgba(84, 84, 84, c.a)
     }
-    Color {
-        r: lerp_u8(c.r, 255u8, 0.45)
-        g: lerp_u8(c.g, 255u8, 0.45)
-        b: lerp_u8(c.b, 255u8, 0.45)
-        a: c.a
-    }
+    let m = std.f64.min(1.0, v + 0.33) / v
+    Color { r: chrome_scale_comp(r * m), g: chrome_scale_comp(g * m), b: chrome_scale_comp(b * m), a: c.a }
 }
 
-priv fn darken_bevel_color(c: Color) -> Color {
-    Color {
-        r: lerp_u8(c.r, 0u8, 0.45)
-        g: lerp_u8(c.g, 0u8, 0.45)
-        b: lerp_u8(c.b, 0u8, 0.45)
-        a: c.a
+// Chrome's Color::Dark(): scale the color so its largest component is v - 0.33 (at least 0).
+priv fn chrome_dark_color(c: Color) -> Color {
+    let r = c.r.to_f64() / 255.0
+    let g = c.g.to_f64() / 255.0
+    let b = c.b.to_f64() / 255.0
+    let v = std.f64.max(r, std.f64.max(g, b))
+    if v <= 0.0 {
+        return Color.rgba(0, 0, 0, c.a)
     }
+    let m = std.f64.max(0.0, (v - 0.33) / v)
+    Color { r: chrome_scale_comp(r * m), g: chrome_scale_comp(g * m), b: chrome_scale_comp(b * m), a: c.a }
+}
+
+priv fn chrome_scale_comp(x: f64) -> u8 {
+    let v = std.f64.floor(x * 255.99998)
+    if v <= 0.0 { 0u8 } else if v >= 255.0 { 255u8 } else { v.to_u8() }
+}
+
+priv fn srgb_lin(c: u8) -> f64 {
+    let x = c.to_f64() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+// A color too dark to darken (luminance below #212121) gets shaded from its lightened color,
+// like Chrome's CalculateBorderStyleColor (black outset: #a8a8a8 lit, #545454 shadow).
+priv fn bevel_is_very_dark(c: Color) -> bool {
+    0.2126 * srgb_lin(c.r) + 0.7152 * srgb_lin(c.g) + 0.0722 * srgb_lin(c.b) < 0.014443844
+}
+
+// The lit edge color of an inset / outset / groove / ridge border (top-left of outset).
+priv fn lighten_bevel_color(c: Color) -> Color {
+    if bevel_is_very_dark(c) {
+        return chrome_light_color(chrome_light_color(c))
+    }
+    chrome_light_color(c)
+}
+
+// The shadowed edge color of an inset / outset / groove / ridge border (bottom-right of outset).
+priv fn darken_bevel_color(c: Color) -> Color {
+    if bevel_is_very_dark(c) {
+        return chrome_light_color(c)
+    }
+    chrome_dark_color(c)
 }
 
 // Strokes a rounded rect with two bevel colors: top+left edges use `tl_color`, bottom+right use `br_color`

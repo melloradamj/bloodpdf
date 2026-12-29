@@ -3204,6 +3204,15 @@ priv fn truncate_run_with_ellipsis(
     if run.width <= max_w + 0.01 {
         return run
     }
+    truncate_run_end_keep(mut fonts, move run, max_w)
+}
+
+// Cut a run to its first characters + "..." within max_w, always adding the ellipsis
+priv fn truncate_run_end_keep(
+    mut fonts: FontRegistry,
+    move run: TextRun,
+    max_w: f64,
+) -> TextRun {
     let ell = "..."
     let ell_w = fonts.measure_text(run.font_id, ell, run.font_size, run.letter_spacing)
     if ell_w >= max_w {
@@ -3223,6 +3232,36 @@ priv fn truncate_run_with_ellipsis(
     let truncated = encode_utf8_codepoints(keep)
     truncated.push(ell)
     fonts.shape_run(run.font_id, truncated, run.font_size, run.color, run.x, run.y, run.letter_spacing, run.word_spacing)
+}
+
+// Like truncate_run_end_keep, but keeps the end of an LTR run (its visual right part) and puts
+// the ellipsis before it: an LTR word cut at the left edge of an RTL line
+priv fn truncate_run_start_with_ellipsis(
+    mut fonts: FontRegistry,
+    move run: TextRun,
+    max_w: f64,
+) -> TextRun {
+    let ell = "..."
+    let ell_w = fonts.measure_text(run.font_id, ell, run.font_size, run.letter_spacing)
+    if ell_w >= max_w {
+        return fonts.shape_run(run.font_id, ell, run.font_size, run.color, run.x, run.y, run.letter_spacing, 0.0)
+    }
+    let cps = decode_utf8_codepoints(run.text)
+    let first = cps.len()
+    let cur_w = 0.0
+    while first > 0u64 {
+        let cw = fonts.measure_codepoint(run.font_id, cps[first - 1u64], run.font_size) + run.letter_spacing
+        if cur_w + cw + ell_w > max_w {
+            break
+        }
+        cur_w = cur_w + cw
+        first = first - 1u64
+    }
+    let keep: Vec<u32> = []
+    for i in first..cps.len() { keep.push(cps[i]) }
+    let out = ell.clone()
+    out.push(encode_utf8_codepoints(keep))
+    fonts.shape_run(run.font_id, out, run.font_size, run.color, run.x, run.y, run.letter_spacing, run.word_spacing)
 }
 
 priv fn layout_inline_atoms(
@@ -3732,6 +3771,11 @@ priv fn layout_inline_atoms_with_floats(
                 eff_align
             }
             start_x = align_line_x(band_l + (if is_rtl { 0.0 } else { indent }), avail_line_w, line_w, align_for_x)
+            // CSS Text 3 §7.1: a line too long for its box is start-aligned and overflows its end edge,
+            // which in RTL is the left one (the line's right end stays at the box's right edge)
+            if is_rtl && line_w > avail_line_w + 0.01 {
+                start_x = band_l + avail_line_w - line_w
+            }
         }
 
         // Emit coalesced text runs and inline child boxes
@@ -3749,6 +3793,8 @@ priv fn layout_inline_atoms_with_floats(
             super_shift_pt
             line_has_sub_sup
             do_ellipsis
+            is_rtl
+            line_overflows: line_w > avail_line_w + 0.01
         }
 
         let need_bidi = is_rtl || bs_bidi_override
@@ -3991,6 +4037,9 @@ priv struct LineEmitCtx {
     super_shift_pt: f64
     line_has_sub_sup: bool
     do_ellipsis: bool
+    // The line's base direction is RTL: it overflows (and is cut with an ellipsis) on the left
+    is_rtl: bool
+    line_overflows: bool
 }
 
 @derive(Copy)
@@ -4187,6 +4236,9 @@ priv fn emit_inline_text_run(
     let do_snap = !(ctx.line_has_sub_sup
         || run_props.vertical_align == VerticalAlign.Super
         || run_props.vertical_align == VerticalAlign.Sub)
+    // In an RTL line cut with an ellipsis, a run keeps its full advance even when its glyphs are cut,
+    // so the runs after it (to its right) stay where they are
+    let rtl_cut_adv: f64 = -1.0
     let r_idx: u32 = if ctx.do_ellipsis {
         let shaped = fonts.shape_run(
             run_font,
@@ -4199,7 +4251,35 @@ priv fn emit_inline_text_run(
             run_props.word_spacing,
         )
         shaped.snap_y = do_snap
-        if (text_x - ctx.band_l) + shaped.width > ctx.avail_line_w + 0.01 {
+        if ctx.is_rtl {
+            // CSS Overflow 3 §text-overflow: an RTL line ends (and overflows) on the left, so the
+            // ellipsis goes at the left edge: keep the run's visual right part, right-aligned
+            let run_right = text_x + shaped.width
+            // The ellipsis takes the first ell_w at the left edge: runs reaching into it are cut
+            let ell_w = fonts.measure_text(run_font, "...", run_props.font_size, run_props.letter_spacing)
+            let cut_x = ctx.band_l + ell_w
+            if ctx.line_overflows && text_x < cut_x - 0.01 {
+                rtl_cut_adv = shaped.width
+                let keep_w = std.f64.max(0.0, run_right - ctx.band_l)
+                // This run reaches into the ellipsis area, so it is always cut (keep_w < width + ell_w)
+                shaped = if text_has_rtl_chars(txt) {
+                    truncate_run_end_keep(mut fonts, move shaped, keep_w)
+                } else {
+                    truncate_run_start_with_ellipsis(mut fonts, move shaped, keep_w)
+                }
+                if run_right <= cut_x + 0.01 {
+                    // Entirely past the ellipsis: nothing of it shows
+                    shaped.text = ""
+                    shaped.gids = []
+                    shaped.kerns = []
+                    shaped.y_offsets = []
+                    shaped.width = 0.0
+                }
+                let dx = (run_right - shaped.width) - shaped.x
+                shaped.x = shaped.x + dx
+                shaped.snap_y = do_snap
+            }
+        } else if (text_x - ctx.band_l) + shaped.width > ctx.avail_line_w + 0.01 {
             let rem_w = std.f64.max(0.0, (ctx.band_l + ctx.avail_line_w) - text_x)
             shaped = truncate_run_with_ellipsis(mut fonts, move shaped, rem_w)
             shaped.snap_y = do_snap
@@ -4219,7 +4299,7 @@ priv fn emit_inline_text_run(
             do_snap,
         )
     }
-    let rw_shaped = state.runs.run_width(r_idx.to_u64())
+    let rw_shaped = if rtl_cut_adv >= 0.0 { rtl_cut_adv } else { state.runs.run_width(r_idx.to_u64()) }
     let shaped_w = if rw_shaped > 0.0 { rw_shaped } else { geom.est_w }
     let has_deco = run_props.text_underline || run_props.text_line_through || run_props.text_overline
 

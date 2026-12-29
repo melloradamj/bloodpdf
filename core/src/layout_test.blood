@@ -2948,3 +2948,47 @@ test "layout rtl inline box padding sits on its visual ends and inner fragment s
     // The span's right end touches the line's right edge (text-align start in RTL, then " x")
     assert maxx < 400.0
 }
+
+test "layout rtl overflowing line is start aligned and its ellipsis goes on the left" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      div { width: 100pt; white-space: nowrap; }
+      #e { overflow: hidden; text-overflow: ellipsis; }
+    </style></head><body>
+      <div id="o" dir="rtl" style="text-align:left">אאאא בבבב גגגג דדדד הההה וווו זזזז</div>
+      <div id="e" dir="rtl">אאאא בבבב גגגג דדדד הההה וווו זזזז</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Overflow: the line's right end stays at the right edge (start), it spills out on the left
+    let o = lt_must_id(lo, "o")
+    let o_runs: Vec<TextRun> = []
+    lt_all_runs(o, lo, mut o_runs)
+    assert !o_runs.is_empty()
+    let o_min = 1.0e9
+    let o_max = -1.0e9
+    for k in 0..o_runs.len() {
+        o_min = std.f64.min(o_min, o_runs[k].x)
+        o_max = std.f64.max(o_max, o_runs[k].x + o_runs[k].width)
+    }
+    assert lt_approx(o_max, 100.0, 0.3)
+    assert o_min < 0.0
+    // Ellipsis: everything drawn stays inside the box and exactly one run carries the "..."
+    let e = lt_must_id(lo, "e")
+    let n_ell: u64 = 0
+    let e_texts: Vec<str> = []
+    lt_collect_texts(e, lo, mut e_texts)
+    for k in 0..e_texts.len() { if e_texts[k].contains("...") { n_ell = n_ell + 1u64 } }
+    assert n_ell == 1u64
+    let e_runs: Vec<TextRun> = []
+    lt_all_runs(e, lo, mut e_runs)
+    for k in 0..e_runs.len() {
+        if e_runs[k].width > 0.0 {
+            assert e_runs[k].x >= -0.05
+            assert e_runs[k].x + e_runs[k].width <= 100.3
+        }
+    }
+    // The first word (logically) is still whole at the right edge
+    assert lt_run_x_with(e, lo, "אאאא") is .Some(_)
+}

@@ -359,8 +359,8 @@ pub fn shift_box_tree_pools_depth(
             if extras[eidx].content_rect_override is .Some(cr) {
                 extras[eidx].content_rect_override = .Some(Rect { x: cr.x + dx, y: cr.y + dy, w: cr.w, h: cr.h })
             }
-            for rx in mut extras[eidx].column_rule_xs {
-                rx = rx + dx
+            for rr in mut extras[eidx].column_rules {
+                rr = Rect { x: rr.x + dx, y: rr.y + dy, w: rr.w, h: rr.h }
             }
         }
     }
@@ -5073,169 +5073,804 @@ priv fn layout_block_apply_multicol(
     mc_col_w: f64,
     mc_gap: f64,
     mut cursor_y: f64,
-    mut col_rule_xs: Vec<f64>,
-) -> () {
-    let flow_h = 0.0
-    let max_item_h = 0.0
-    let prev_mb_flow = 0.0
-    for i in 0..children_boxes.len() {
-        let ih = children_boxes[i].rect.h
-        let im = box_margin(children_boxes[i], state.edges)
-        max_item_h = std.f64.max(max_item_h, ih)
-        if i == 0u64 {
-            flow_h = flow_h + std.f64.max(0.0, im.top) + ih
-        } else {
-            flow_h = flow_h + collapse_margins(prev_mb_flow, im.top) + ih
-        }
-        prev_mb_flow = im.bottom
-    }
-    let raw_h = if flow_h > 0.0 { flow_h } else { std.f64.max(0.0, cursor_y - content_y) }
+    mut col_rules: Vec<Rect>,
+    mut mc_flow: Vec<LayoutBox>,
+) -> MulticolInfo {
     let s = state.styled.pool.styles[sid.to_u64()]
-    let has_explicit_h = s.height.resolve_opt(avail_h).is_some()
-    let target_h = if s.height.resolve_opt(avail_h) is .Some(hh) {
-        to_content_h(s, hh, pad, border)
-    } else {
-        mc_balanced_height(children_boxes.view_of(), state.edges, mc_cols, std.f64.max(max_item_h, raw_h / mc_cols.to_f64() + 0.5))
+    let fixed_h: f64 = if s.height.resolve_opt(avail_h) is .Some(hh) { to_content_h(s, hh, pad, border) } else { -1.0 }
+    let info = MulticolInfo {
+        cols: mc_cols
+        col_w: mc_col_w
+        gap: mc_gap
+        content_x
+        content_y
+        fill_auto: s.column_fill_auto
+        fixed_h
+        orphans: std.num.max(1u64, s.orphans.to_u64())
+        widows: std.num.max(1u64, s.widows.to_u64())
+        rtl: s.direction == Direction.Rtl
     }
-    let all_lines = !children_boxes.is_empty()
-    if all_lines {
-        for i in 0..children_boxes.len() {
-            if children_boxes[i].kind != BoxKind.TextLine {
-                all_lines = false
+    // Keep the unfragmented column flow so pagination can refragment the
+    // container when it does not fit in the space left on a page.
+    for i in 0..children_boxes.len() {
+        mc_flow.push(clone_box_tree_pools(children_boxes[i], mut state.runs, mut state.extras))
+    }
+    let flow = std.mem.take(mut children_boxes)
+    let pieces = mc_fragment_flow(
+        move flow, info, MC_UNLIMITED, MC_UNLIMITED, true, mut state.styled.pool, mut state.edges, mut state.runs, mut state.extras,
+    )
+    let total_h = 0.0
+    for piece in move pieces {
+        for bx in move piece.boxes {
+            shift_box_tree(mut state, mut bx, 0.0, content_y)
+            children_boxes.push(move bx)
+        }
+        for r in piece.rules {
+            col_rules.push(Rect { x: r.x, y: r.y + content_y, w: r.w, h: r.h })
+        }
+        total_h = total_h + piece.h
+    }
+    cursor_y = content_y + total_h
+    info
+}
+
+// ============================================================================
+// Multi-column fragmentation (CSS Multi-column Layout + CSS Fragmentation)
+//
+// The children of a multi-column container are laid out first as one column
+// of the column width (the "flow"). The flow is then cut at break
+// opportunities: between sibling blocks and between the lines of a block
+// (paragraphs, list items, headings, also inside nested blocks), never inside
+// lines, images, tables, flex or grid boxes. Columns are balanced like Blink:
+// start from the content height divided by the column count, and while the
+// content needs more columns, grow the height by the least amount that lets
+// some column take more content. A box cut by a break becomes two fragments:
+// the first keeps the top edge and reaches down to the column end, the second
+// keeps the bottom edge; margins at a break are truncated. `column-span: all`
+// children split the flow into segments that are balanced one by one.
+// Pagination calls the same code with the space left on the page, so columns
+// fill the page and continue (balanced) on the next one.
+// ============================================================================
+
+priv const MC_EPS: f64 = 0.01
+pub const MC_UNLIMITED: f64 = 1.0e18
+priv const MC_NO_BREAK: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+// A place where the flow may break: the content before it ends at `b` (a
+// border-box bottom), the content after it starts at `t` (the next border-box
+// top; the margins between are truncated). Appeal as in Blink: 3 perfect,
+// 2 breaks a break-avoid rule, 1 leaves too few lines (orphans / widows).
+// An elastic break is the empty inside of a block (a block without content,
+// or below the content of a fixed-height block): it may break anywhere
+// between `b` and `t`.
+// A break between two lines of a paragraph also records which run of lines
+// (`run`, 0 for other breaks), how many lines of it precede the break (`k`)
+// and its length (`n`): orphans and widows depend on where the column starts.
+@derive(Copy)
+priv struct McBreak {
+    b: f64
+    t: f64
+    appeal: u8
+    elastic: bool
+    run: u32
+    k: u32
+    n: u32
+    orphans: u32
+    widows: u32
+}
+
+// A run of lines (the lines of one paragraph): its extent, length, orphans,
+// and the index of its first line break in the break list.
+@derive(Copy)
+priv struct McRun {
+    id: u32
+    // Where the unbreakable piece holding the first lines starts: the top of
+    // the content after the last break opportunity before the run.
+    chunk_top: f64
+    top: f64
+    bottom: f64
+    n: u32
+    orphans: u32
+    widows: u32
+    first_break: u64
+}
+
+// Where a column starts: flow position, and the run of lines and line count
+// when it starts inside a paragraph.
+@derive(Copy)
+priv struct McPos {
+    y: f64
+    run: u32
+    k: u32
+}
+
+priv fn mc_brk(b: f64, t: f64, appeal: u8, elastic: bool) -> McBreak {
+    McBreak { b, t, appeal, elastic, run: 0u32, k: 0u32, n: 0u32, orphans: 0u32, widows: 0u32 }
+}
+
+// Like Blink: a break that leaves fewer than `orphans` lines of a paragraph
+// in the column is avoided; one that leaves fewer than `widows` lines for the
+// next column only when the break could move up without leaving orphans.
+priv fn mc_appeal(br: McBreak, col: McPos) -> u8 {
+    if br.run == 0u32 {
+        return br.appeal
+    }
+    let sk: u32 = if br.run == col.run { col.k } else { 0u32 }
+    let before = if br.k > sk { br.k - sk } else { 0u32 }
+    let after = br.n - br.k
+    let widows_ok = after >= br.widows || br.n < br.widows + sk + br.orphans
+    if before >= br.orphans && widows_ok { br.appeal } else { mc_min_u8(br.appeal, 1u8) }
+}
+
+// One page's share of a multi-column container: boxes and rules with y
+// relative to the top of the share, and the share's content height.
+pub struct McPiece {
+    pub boxes: Vec<LayoutBox>
+    pub rules: Vec<Rect>
+    pub h: f64
+    // The worst appeal of the column breaks inside this share (3 = perfect).
+    pub appeal: u8
+}
+
+priv struct McCursor {
+    pieces: Vec<McPiece>
+    boxes: Vec<LayoutBox>
+    rules: Vec<Rect>
+    y: f64
+    avail: f64
+    next_avail: f64
+    top_ok: bool
+    appeal: u8
+}
+
+// Column ends of a fill: where each column's content stops (`end_b`) and
+// where the next column's starts (`end_t`); MC_UNLIMITED for the flow end.
+priv struct McFill {
+    end_b: Vec<f64>
+    end_t: Vec<f64>
+    fits: bool
+    shortage: f64
+    next: McPos
+    appeal: u8
+}
+
+priv fn mc_box_is_multicol(b: LayoutBox, extras: [LayoutExtra]) -> bool {
+    b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len() && extras[b.extra_id.to_u64()].mc_info.is_some()
+}
+
+priv fn mc_box_is_heading(b: LayoutBox, extras: [LayoutExtra]) -> bool {
+    b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len() && extras[b.extra_id.to_u64()].heading_level > 0u8
+}
+
+priv fn mc_box_fragmentable(b: LayoutBox, styles: StylePool, extras: [LayoutExtra]) -> bool {
+    if (b.kind != BoxKind.Block && b.kind != BoxKind.Anonymous) || b.children.is_empty() {
+        return false
+    }
+    let s = styles.styles[b.style_id.to_u64()]
+    s.position != Position.Absolute
+        && s.position != Position.Fixed
+        && s.float == FloatKind.None
+        && !mc_box_is_multicol(b, extras)
+}
+
+// A block with no content of its own (a spacer, a coloured bar): Blink can
+// break anywhere inside it.
+priv fn mc_box_elastic(b: LayoutBox, styles: StylePool) -> bool {
+    if (b.kind != BoxKind.Block && b.kind != BoxKind.Anonymous) || !b.children.is_empty() || b.run_len > 0u16 || b.rect.h <= 0.5 {
+        return false
+    }
+    let s = styles.styles[b.style_id.to_u64()]
+    s.position != Position.Absolute
+        && s.position != Position.Fixed
+        && s.float == FloatKind.None
+        && s.break_inside != BreakValue.Avoid
+}
+
+priv fn mc_min_u8(a: u8, b: u8) -> u8 {
+    if a < b { a } else { b }
+}
+
+priv fn mc_collect_breaks(
+    boxes: [LayoutBox],
+    styles: StylePool,
+    edges: EdgePool,
+    extras: [LayoutExtra],
+    orphans: u64,
+    widows: u64,
+    cap: u8,
+    depth: u32,
+    mut out: Vec<McBreak>,
+    mut solids: Vec<McBreak>,
+    mut runs: Vec<McRun>,
+) -> () {
+    let n = boxes.len()
+    let max_bot: f64 = -1.0e18
+    let run_start: u64 = 0
+    let run_end: u64 = 0
+    for i in 0..n {
+        let is_line = boxes[i].kind == BoxKind.TextLine
+        if is_line && (i == 0u64 || boxes[i - 1u64].kind != BoxKind.TextLine) {
+            run_start = i
+            run_end = i + 1u64
+            while run_end < n && boxes[run_end].kind == BoxKind.TextLine {
+                run_end = run_end + 1u64
+            }
+            let last = run_end - 1u64
+            runs.push(McRun {
+                id: runs.len().to_u32() + 1u32
+                chunk_top: if out.is_empty() { -1.0e18 } else { out[out.len() - 1u64].t }
+                top: boxes[i].rect.y
+                bottom: boxes[last].rect.y + boxes[last].rect.h
+                n: (run_end - run_start).to_u32()
+                orphans: orphans.to_u32()
+                widows: widows.to_u32()
+                first_break: out.len()
+            })
+        }
+        if depth < MAX_LAYOUT_DEPTH && mc_box_fragmentable(boxes[i], styles, extras) {
+            let cs = styles.styles[boxes[i].style_id.to_u64()]
+            let avoid = cs.break_inside == BreakValue.Avoid
+            let ccap = if avoid { mc_min_u8(cap, 2u8) } else { cap }
+            if avoid {
+                // Balancing never makes columns lower than a break-inside: avoid box.
+                solids.push(mc_brk(boxes[i].rect.y + boxes[i].rect.h, boxes[i].rect.y, 0u8, false))
+            }
+            mc_collect_breaks(
+                boxes[i].children.view_of(), styles, edges, extras, std.num.max(1u64, cs.orphans.to_u64()),
+                std.num.max(1u64, cs.widows.to_u64()), ccap, depth + 1u32, mut out, mut solids, mut runs,
+            )
+            if !avoid && !cs.height.is_auto() {
+                // A fixed-height block can break in the space below its content.
+                let e = edges.edges[boxes[i].edges_id.to_u64()]
+                let kids = boxes[i].children.view_of()
+                let content_end = kids[kids.len() - 1u64].rect.y + kids[kids.len() - 1u64].rect.h
+                let inner_end = boxes[i].rect.y + boxes[i].rect.h - e.border.bottom - e.padding.bottom
+                mc_push_break(mut out, mc_brk(content_end, inner_end, ccap, true))
+            }
+        } else if mc_box_elastic(boxes[i], styles) {
+            let e = edges.edges[boxes[i].edges_id.to_u64()]
+            let inner_top = boxes[i].rect.y + e.border.top + e.padding.top
+            let inner_end = boxes[i].rect.y + boxes[i].rect.h - e.border.bottom - e.padding.bottom
+            mc_push_break(mut out, mc_brk(inner_top, inner_end, cap, true))
+        } else if boxes[i].kind != BoxKind.TextLine {
+            solids.push(mc_brk(boxes[i].rect.y + boxes[i].rect.h, boxes[i].rect.y, 0u8, false))
+        }
+        max_bot = std.f64.max(max_bot, boxes[i].rect.y + boxes[i].rect.h)
+        if i + 1u64 < n && boxes[i + 1u64].rect.y >= max_bot - MC_EPS {
+            let appeal = cap
+            let next_is_line = boxes[i + 1u64].kind == BoxKind.TextLine
+            let br = mc_brk(max_bot, std.f64.max(boxes[i + 1u64].rect.y, max_bot), cap, false)
+            if is_line && next_is_line {
+                br.run = runs.len().to_u32()
+                br.k = (i + 1u64 - run_start).to_u32()
+                br.n = (run_end - run_start).to_u32()
+                br.orphans = orphans.to_u32()
+                br.widows = widows.to_u32()
+            } else {
+                // The UA sheet's break-after: avoid on headings is not in Blink's.
+                let avoid_after = !is_line
+                    && styles.styles[boxes[i].style_id.to_u64()].break_after == BreakValue.Avoid
+                    && !mc_box_is_heading(boxes[i], extras)
+                let avoid_before = !next_is_line
+                    && styles.styles[boxes[i + 1u64].style_id.to_u64()].break_before == BreakValue.Avoid
+                if avoid_after || avoid_before {
+                    appeal = mc_min_u8(appeal, 2u8)
+                }
+            }
+            br.appeal = appeal
+            mc_push_break(mut out, br)
+        }
+    }
+}
+
+// Breaks stay sorted by `b`; an elastic span must also be non-empty.
+priv fn mc_push_break(mut out: Vec<McBreak>, br: McBreak) -> () {
+    if br.elastic && br.t - br.b <= 0.5 {
+        return
+    }
+    let last_b: f64 = if out.is_empty() { -1.0e18 } else { out[out.len() - 1u64].b }
+    if br.b >= last_b - MC_EPS {
+        out.push(br)
+    }
+}
+
+// The furthest a break may reach: `b`, or the end of an elastic span.
+priv fn mc_break_end(br: McBreak) -> f64 {
+    if br.elastic { br.t } else { br.b }
+}
+
+// Greedy column fill at column height `h`: each column ends at the latest
+// break with the best appeal that fits. `fits` is false when the content
+// needs more than `max_cols` columns or a column overflows; `shortage` is
+// then the least height increase that lets some column take more.
+priv fn mc_fill(breaks: [McBreak], start: McPos, flow_end: f64, h: f64, max_cols: u64) -> McFill {
+    let end_b: Vec<f64> = []
+    let end_t: Vec<f64> = []
+    let col = start
+    let k: u64 = 0
+    let nb = breaks.len()
+    let min_short: f64 = -1.0
+    let fits = true
+    let worst: u8 = 3u8
+    while true {
+        let s = col.y
+        let limit = s + h
+        if flow_end <= limit + MC_EPS {
+            end_b.push(MC_UNLIMITED)
+            end_t.push(MC_UNLIMITED)
+            return McFill { end_b, end_t, fits, shortage: min_short, next: col, appeal: worst }
+        }
+        while k < nb && mc_break_end(breaks[k]) <= s + MC_EPS {
+            k = k + 1u64
+        }
+        if k >= nb {
+            // Nothing left to break at: this column takes the rest and overflows.
+            end_b.push(MC_UNLIMITED)
+            end_t.push(MC_UNLIMITED)
+            let sh = flow_end - limit
+            if min_short < 0.0 || sh < min_short {
+                min_short = sh
+            }
+            return McFill { end_b, end_t, fits: false, shortage: min_short, next: col, appeal: worst }
+        }
+        let best: u64 = MC_NO_BREAK
+        let best_pos = 0.0
+        let best_appeal: u8 = 0u8
+        let j = k
+        while j < nb && breaks[j].b <= limit + MC_EPS {
+            let pos = if breaks[j].elastic { std.f64.min(limit, breaks[j].t) } else { breaks[j].b }
+            let ap = mc_appeal(breaks[j], col)
+            if pos > s + MC_EPS && (best == MC_NO_BREAK || ap >= best_appeal) {
+                best = j
+                best_pos = pos
+                best_appeal = ap
+            }
+            j = j + 1u64
+        }
+        let sh = 0.0
+        if best == MC_NO_BREAK {
+            best = k
+            best_pos = if breaks[k].elastic { std.f64.max(breaks[k].b, s + MC_EPS * 2.0) } else { breaks[k].b }
+            fits = false
+            sh = best_pos - limit
+            worst = 0u8
+        } else {
+            worst = mc_min_u8(worst, best_appeal)
+            let want = best_appeal
+            let nxt = flow_end
+            if breaks[best].elastic && breaks[best].t > limit + MC_EPS {
+                nxt = breaks[best].t
+            } else {
+                let m = best + 1u64
+                while m < nb {
+                    if breaks[m].b > limit + MC_EPS && mc_appeal(breaks[m], col) >= want {
+                        nxt = breaks[m].b
+                        break
+                    }
+                    m = m + 1u64
+                }
+            }
+            sh = nxt - limit
+        }
+        if min_short < 0.0 || sh < min_short {
+            min_short = sh
+        }
+        let next_t = if breaks[best].elastic { best_pos } else { breaks[best].t }
+        end_b.push(best_pos)
+        end_t.push(next_t)
+        let next_col = McPos { y: next_t, run: breaks[best].run, k: breaks[best].k }
+        if end_b.len() >= max_cols {
+            return McFill { end_b, end_t, fits: false, shortage: min_short, next: next_col, appeal: worst }
+        }
+        col = next_col
+        k = if breaks[best].elastic { best } else { best + 1u64 }
+    }
+    McFill { end_b, end_t, fits: false, shortage: min_short, next: col, appeal: worst }
+}
+
+// The break of run `r` after its line `kk` (0 < kk < n).
+priv fn mc_run_break(breaks: [McBreak], r: McRun, kk: u32) -> Option<McBreak> {
+    let idx = r.first_break + (kk - 1u32).to_u64()
+    if idx < breaks.len() && breaks[idx].run == r.id && breaks[idx].k == kk {
+        return .Some(breaks[idx])
+    }
+    for i in 0..breaks.len() {
+        if breaks[i].run == r.id && breaks[i].k == kk {
+            return .Some(breaks[i])
+        }
+    }
+    .None
+}
+
+// The tallest piece of run `r` that Blink keeps together when balancing:
+// its first `orphans` lines (from line `from_k`, where the column starts)
+// with what comes before them since the last break opportunity (a box's
+// top margin, border and padding), and its last `widows` lines.
+priv fn mc_run_unbreakable(breaks: [McBreak], r: McRun, from_k: u32, start: f64) -> f64 {
+    let top = if from_k > 0u32 { start } else { std.f64.max(r.chunk_top, start) }
+    let kk = from_k + r.orphans
+    let orph_end = if kk >= r.n { r.bottom } else if mc_run_break(breaks, r, kk) is .Some(br) { br.b } else { r.bottom }
+    let wid_top = if r.widows >= r.n { top } else if mc_run_break(breaks, r, r.n - r.widows) is .Some(br) { br.t } else { top }
+    std.f64.max(orph_end - top, r.bottom - std.f64.max(wid_top, top))
+}
+
+priv fn mc_balance(breaks: [McBreak], solids: [McBreak], runs: [McRun], startp: McPos, flow_end: f64, flow_end_m: f64, cols: u64) -> f64 {
+    let start = startp.y
+    // Blink's first guess: the content height shared out, but no lower than
+    // the tallest box still to place that cannot (or should not) break.
+    let tallest = 0.0
+    for i in 0..solids.len() {
+        if solids[i].t >= start - MC_EPS {
+            tallest = std.f64.max(tallest, solids[i].b - solids[i].t)
+        }
+    }
+    // Like Blink, the first `orphans` and the last `widows` lines of a
+    // paragraph count as unbreakable pieces (from the column start when it
+    // begins inside one).
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.top >= start - MC_EPS {
+            tallest = std.f64.max(tallest, mc_run_unbreakable(breaks, r, 0u32, start))
+        } else if startp.run == r.id && r.bottom > start + MC_EPS {
+            tallest = std.f64.max(tallest, mc_run_unbreakable(breaks, r, startp.k, start))
+        }
+    }
+    let h = std.f64.max(std.f64.max(0.0, (flow_end_m - start) / cols.to_f64()), std.f64.min(tallest, flow_end - start))
+    for _iter in 0..(breaks.len() + 2u64) {
+        let f = mc_fill(breaks, startp, flow_end, h, cols)
+        if f.fits {
+            return h
+        }
+        h = h + std.f64.max(f.shortage, MC_EPS)
+    }
+    h
+}
+
+// Drop the cut edge of a fragment: its border, padding, margin and the
+// corner radii on that side.
+priv fn mc_slice_style_edges(
+    style_id: u32,
+    edges_id: u32,
+    keep_top: bool,
+    keep_bottom: bool,
+    mut styles: StylePool,
+    mut edges: EdgePool,
+) -> (u32, u32) {
+    let st = styles.get(style_id)
+    let needs_style = (!keep_top && (st.border_top.width > 0.0 || st.border_radius.tl > 0.0 || st.border_radius.tr > 0.0))
+        || (!keep_bottom && (st.border_bottom.width > 0.0 || st.border_radius.bl > 0.0 || st.border_radius.br > 0.0))
+    let new_sid = if needs_style {
+        if !keep_top {
+            st.border_top = BorderSide.none()
+            st.border_radius.tl = 0.0
+            st.border_radius.tr = 0.0
+        }
+        if !keep_bottom {
+            st.border_bottom = BorderSide.none()
+            st.border_radius.bl = 0.0
+            st.border_radius.br = 0.0
+        }
+        styles.intern(move st)
+    } else {
+        style_id
+    }
+    let e = edges.edges[edges_id.to_u64()]
+    let m = e.margin
+    let p = e.padding
+    let bd = e.border
+    if !keep_top {
+        m.top = 0.0
+        p.top = 0.0
+        bd.top = 0.0
+    }
+    if !keep_bottom {
+        m.bottom = 0.0
+        p.bottom = 0.0
+        bd.bottom = 0.0
+    }
+    (new_sid, edges.intern(BoxEdges { margin: m, padding: p, border: bd }))
+}
+
+priv fn mc_split_box(
+    move bx: LayoutBox,
+    b: f64,
+    t: f64,
+    frag_bottom: f64,
+    mut styles: StylePool,
+    mut edges: EdgePool,
+    mut extras: Vec<LayoutExtra>,
+    depth: u32,
+) -> (LayoutBox, LayoutBox) {
+    let kids = std.mem.take(mut bx.children)
+    let (kb, ka) = mc_split_list(move kids, b, t, frag_bottom, mut styles, mut edges, mut extras, depth + 1u32)
+    let top = bx.rect.y
+    let bot = bx.rect.y + bx.rect.h
+    let e = edges.edges[bx.edges_id.to_u64()]
+    let old_cr: Option<Rect> = if bx.extra_id != BOX_EXTRA_NONE && bx.extra_id.to_u64() < extras.len() {
+        extras[bx.extra_id.to_u64()].content_rect_override
+    } else {
+        .None
+    }
+    let (a_sid, a_eid) = mc_slice_style_edges(bx.style_id, bx.edges_id, false, true, mut styles, mut edges)
+    let af = make_layout_box(
+        bx.kind, Rect { x: bx.rect.x, y: t, w: bx.rect.w, h: std.f64.max(0.0, bot - t) }, a_sid, a_eid, 0u32, 0u16, move ka,
+    )
+    af.flags = bx.flags
+    if bx.extra_id != BOX_EXTRA_NONE && bx.extra_id.to_u64() < extras.len() {
+        let src = bx.extra_id.to_u64()
+        let bg = extras[src].background_image_id
+        let z = extras[src].z_index
+        let href = extras[src].link_href.clone()
+        if bg.is_some() || z != 0 || !href.is_empty() || old_cr.is_some() {
+            let dst = box_extra_ensure(mut af, mut extras)
+            extras[dst].background_image_id = bg
+            extras[dst].z_index = z
+            extras[dst].link_href = move href
+            if old_cr is .Some(cr) {
+                let cb = bot - e.border.bottom - e.padding.bottom
+                extras[dst].content_rect_override = .Some(Rect { x: cr.x, y: t, w: cr.w, h: std.f64.max(0.0, cb - t) })
+            }
+        }
+    }
+    let (b_sid, b_eid) = mc_slice_style_edges(bx.style_id, bx.edges_id, true, false, mut styles, mut edges)
+    bx.style_id = b_sid
+    bx.edges_id = b_eid
+    let new_bot = std.f64.max(b, frag_bottom)
+    bx.rect = Rect { x: bx.rect.x, y: top, w: bx.rect.w, h: std.f64.max(0.0, new_bot - top) }
+    if old_cr is .Some(cr) {
+        let eidx = bx.extra_id.to_u64()
+        extras[eidx].content_rect_override = .Some(Rect { x: cr.x, y: cr.y, w: cr.w, h: std.f64.max(0.0, new_bot - cr.y) })
+    }
+    bx.children = move kb
+    (bx, af)
+}
+
+priv fn mc_split_list(
+    move boxes: Vec<LayoutBox>,
+    b: f64,
+    t: f64,
+    frag_bottom: f64,
+    mut styles: StylePool,
+    mut edges: EdgePool,
+    mut extras: Vec<LayoutExtra>,
+    depth: u32,
+) -> (Vec<LayoutBox>, Vec<LayoutBox>) {
+    let before: Vec<LayoutBox> = []
+    let after: Vec<LayoutBox> = []
+    for bx in move boxes {
+        let top = bx.rect.y
+        let bot = bx.rect.y + bx.rect.h
+        if bot <= b + MC_EPS {
+            before.push(move bx)
+        } else if top >= b - MC_EPS {
+            after.push(move bx)
+        } else if depth < MAX_LAYOUT_DEPTH && (mc_box_fragmentable(bx, styles, extras.view_of()) || mc_box_elastic(bx, styles)) {
+            let (bf, af) = mc_split_box(move bx, b, t, frag_bottom, mut styles, mut edges, mut extras, depth)
+            before.push(move bf)
+            after.push(move af)
+        } else {
+            before.push(move bx)
+        }
+    }
+    (before, after)
+}
+
+// Fills up to `max_cols` columns of height `h` from flow position `start`
+// and moves each column's boxes to its column at `row_y`. Returns the flow
+// that did not fit, where it starts, and how many columns were used.
+priv fn mc_place_row(
+    move flow: Vec<LayoutBox>,
+    breaks: [McBreak],
+    start: McPos,
+    flow_end: f64,
+    h: f64,
+    max_cols: u64,
+    info: MulticolInfo,
+    row_y: f64,
+    mut placed: Vec<LayoutBox>,
+    mut styles: StylePool,
+    mut edges: EdgePool,
+    mut runs: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+) -> (Vec<LayoutBox>, McPos, u64, u8) {
+    let f = mc_fill(breaks, start, flow_end, h, max_cols)
+    let rest = move flow
+    let s = start.y
+    let used: u64 = 0
+    for c in 0..f.end_b.len() {
+        let eb = f.end_b[c]
+        let et = f.end_t[c]
+        let at_end = eb >= MC_UNLIMITED * 0.5
+        let col_boxes: Vec<LayoutBox> = if at_end {
+            std.mem.take(mut rest)
+        } else {
+            let (bf, af) = mc_split_list(
+                std.mem.take(mut rest), eb, et, std.f64.max(eb, s + h), mut styles, mut edges, mut extras, 0u32,
+            )
+            rest = move af
+            bf
+        }
+        let dx = mc_column_dx(info, c)
+        let dy = row_y - s
+        for bx in move col_boxes {
+            shift_box_tree_pools(mut bx, dx, dy, mut runs, mut extras)
+            placed.push(move bx)
+        }
+        used = c + 1u64
+        if !at_end {
+            s = et
+        }
+    }
+    (rest, f.next, used, f.appeal)
+}
+
+// Offset of column `c` from the first column's place (columns run from the
+// right in a right-to-left container).
+priv fn mc_column_dx(info: MulticolInfo, c: u64) -> f64 {
+    let pitch = info.col_w + info.gap
+    if info.rtl && c < info.cols {
+        (info.cols - 1u64 - c).to_f64() * pitch
+    } else if info.rtl {
+        -((c - info.cols + 1u64).to_f64() * pitch)
+    } else {
+        c.to_f64() * pitch
+    }
+}
+
+priv fn mc_push_rules(mut cur: McCursor, info: MulticolInfo, used: u64, row_y: f64, h: f64) -> () {
+    if used < 2u64 || h <= 0.0 {
+        return
+    }
+    for c in 0..(used - 1u64) {
+        // Midway between column c and column c + 1
+        let x0 = info.content_x + mc_column_dx(info, c)
+        let x1 = info.content_x + mc_column_dx(info, c + 1u64)
+        let x = (std.f64.min(x0, x1) + std.f64.max(x0, x1) + info.col_w) * 0.5
+        cur.rules.push(Rect { x, y: row_y, w: 0.0, h })
+    }
+}
+
+priv fn mc_next_piece(mut cur: McCursor) -> () {
+    cur.pieces.push(McPiece { boxes: std.mem.take(mut cur.boxes), rules: std.mem.take(mut cur.rules), h: cur.y, appeal: cur.appeal })
+    cur.y = 0.0
+    cur.avail = cur.next_avail
+    cur.top_ok = true
+    cur.appeal = 3u8
+}
+
+priv fn mc_place_segment(
+    mut cur: McCursor,
+    move seg: Vec<LayoutBox>,
+    info: MulticolInfo,
+    mut styles: StylePool,
+    mut edges: EdgePool,
+    mut runs: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+) -> () {
+    if seg.is_empty() {
+        return
+    }
+    let start = seg[0].rect.y - std.f64.max(0.0, box_margin(seg[0], edges).top)
+    let flow_end = start
+    let flow_end_m = start
+    for i in 0..seg.len() {
+        let bot = seg[i].rect.y + seg[i].rect.h
+        flow_end = std.f64.max(flow_end, bot)
+        flow_end_m = std.f64.max(flow_end_m, bot + std.f64.max(0.0, box_margin(seg[i], edges).bottom))
+    }
+    let breaks: Vec<McBreak> = []
+    let solids: Vec<McBreak> = []
+    let line_runs: Vec<McRun> = []
+    mc_collect_breaks(
+        seg.view_of(), styles, edges, extras.view_of(), info.orphans, info.widows, 3u8, 0u32, mut breaks, mut solids, mut line_runs,
+    )
+    let rest = move seg
+    let s = McPos { y: start, run: 0u32, k: 0u32 }
+    let guard: u32 = 0u32
+    while !rest.is_empty() && guard < 100000u32 {
+        guard = guard + 1u32
+        let room = cur.avail - cur.y
+        let unlimited = cur.avail >= MC_UNLIMITED * 0.5
+        // Balancing is only needed when the rest could fit in the room left.
+        let could_fit = unlimited || (flow_end - s.y) / info.cols.to_f64() <= room + MC_EPS
+        let bal = if could_fit { mc_balance(breaks.view_of(), solids.view_of(), line_runs.view_of(), s, flow_end, flow_end_m, info.cols) } else { MC_UNLIMITED }
+        let fixed = info.fixed_h >= 0.0
+        let h = if fixed { if info.fill_auto { info.fixed_h } else { std.f64.min(bal, info.fixed_h) } } else { bal }
+        if unlimited || h <= room + MC_EPS {
+            // The rest fits in one row here. Overflow columns (a fixed height
+            // too low for the content) continue to the right.
+            let row_y = cur.y
+            let (r2, s2, used, ap) = mc_place_row(
+                move rest, breaks.view_of(), s, flow_end, h, 0xFFFFFFFFu64, info, row_y, mut cur.boxes,
+                mut styles, mut edges, mut runs, mut extras,
+            )
+            mc_push_rules(mut cur, info, used, row_y, h)
+            cur.appeal = mc_min_u8(cur.appeal, ap)
+            cur.y = cur.y + h
+            rest = move r2
+            s = s2
+            continue
+        }
+        // Not enough room left: columns fill the page and the rest continues
+        // on the next one. Move on first if not even the first piece fits.
+        let first_b = flow_end
+        for i in 0..breaks.len() {
+            if mc_break_end(breaks[i]) > s.y + MC_EPS {
+                first_b = std.f64.max(breaks[i].b, s.y)
                 break
             }
         }
-    }
-    let orphans = std.num.max(1u64, s.orphans.to_u64())
-    let widows = std.num.max(1u64, s.widows.to_u64())
-    let col_counts: Vec<u64> = []
-    if all_lines && has_explicit_h && (orphans > 1u64 || widows > 1u64) {
-        let total = children_boxes.len()
-        let idx: u64 = 0
-        let c_i: u64 = 0
-        while idx < total {
-            let fit: u64 = 0
-            let used = 0.0
-            while idx + fit < total {
-                let lh = children_boxes[idx + fit].rect.h
-                if fit == 0u64 || used + lh <= target_h + 0.5 || c_i + 1u64 >= mc_cols {
-                    used = used + lh
-                    fit = fit + 1u64
-                } else {
-                    break
-                }
-            }
-            let remaining_after = total - (idx + fit)
-            if c_i + 1u64 < mc_cols && remaining_after > 0u64 && remaining_after < widows {
-                let needed = widows - remaining_after
-                if fit > needed && (fit - needed) >= orphans {
-                    fit = fit - needed
-                }
-            }
-            col_counts.push(fit)
-            idx = idx + fit
-            if c_i + 1u64 < mc_cols { c_i = c_i + 1u64 }
+        if (cur.y > MC_EPS || !cur.top_ok) && first_b - s.y > room + MC_EPS {
+            mc_next_piece(mut cur)
+            continue
         }
-    }
-    let col_idx: u64 = 0
-    let col_y = content_y
-    let col_has_item = false
-    let col_prev_mb = 0.0
-    let in_col: u64 = 0
-    let max_col_h = 0.0
-    let reordered_cols: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(children_boxes.len())
-    let old_kids = std.mem.take(mut children_boxes)
-    for item in move old_kids {
-        let ih = item.rect.h
-        let im = box_margin(item, state.edges)
-        let gap_y = if col_has_item {
-            collapse_margins(col_prev_mb, im.top)
-        } else if col_idx == 0u64 {
-            std.f64.max(0.0, im.top)
-        } else {
-            0.0
+        let row_h = std.f64.max(room, 0.0)
+        let row_y = cur.y
+        let (r2, s2, used, ap) = mc_place_row(
+            move rest, breaks.view_of(), s, flow_end, row_h, info.cols, info, row_y, mut cur.boxes,
+            mut styles, mut edges, mut runs, mut extras,
+        )
+        mc_push_rules(mut cur, info, used, row_y, row_h)
+        cur.appeal = mc_min_u8(cur.appeal, ap)
+        cur.y = cur.y + row_h
+        rest = move r2
+        s = s2
+        if !rest.is_empty() {
+            mc_next_piece(mut cur)
         }
-        let break_col = if !col_counts.is_empty() {
-            col_idx < col_counts.len() && in_col >= col_counts[col_idx]
-        } else {
-            col_idx + 1u64 < mc_cols && col_has_item && (col_y - content_y) + gap_y + ih > target_h + 0.5
-        }
-        if break_col {
-            max_col_h = std.f64.max(max_col_h, col_y - content_y)
-            col_idx = col_idx + 1u64
-            col_y = content_y
-            col_has_item = false
-            col_prev_mb = 0.0
-            in_col = 0u64
-            gap_y = 0.0
-        }
-        col_y = col_y + gap_y
-        let target_x = content_x + col_idx.to_f64() * (mc_col_w + mc_gap) + im.left
-        shift_box_tree(mut state, mut item, target_x - item.rect.x, col_y - item.rect.y)
-        col_y = col_y + ih
-        max_col_h = std.f64.max(max_col_h, col_y - content_y)
-        col_has_item = true
-        col_prev_mb = im.bottom
-        in_col = in_col + 1u64
-        reordered_cols.push(move item)
-    }
-    if col_has_item && col_prev_mb > 0.0 {
-        max_col_h = std.f64.max(max_col_h, (col_y - content_y) + col_prev_mb)
-    }
-    children_boxes = move reordered_cols
-    cursor_y = content_y + max_col_h
-    for c in 0..(mc_cols - 1u64) {
-        let rx = content_x + c.to_f64() * (mc_col_w + mc_gap) + mc_col_w + mc_gap * 0.5
-        col_rule_xs.push(rx)
     }
 }
 
-// Column balancing for boxes that cannot split: the smallest column height at
-// which the greedy fill (the same rule as the placement loop) needs no more
-// than mc_cols columns. Start from the even share and raise it by the least
-// overflow each round, so no column takes everything that is left over.
-priv fn mc_greedy_fill(boxes: [LayoutBox], edges: EdgePool, mc_cols: u64, target_h: f64) -> (u64, f64) {
-    let cols: u64 = 1u64
-    let col_h = 0.0
-    let has_item = false
-    let prev_mb = 0.0
-    let min_over: f64 = -1.0
-    for i in 0..boxes.len() {
-        let ih = boxes[i].rect.h
-        let im = box_margin(boxes[i], edges)
-        let gap_y = if has_item {
-            collapse_margins(prev_mb, im.top)
-        } else if cols == 1u64 {
-            std.f64.max(0.0, im.top)
-        } else {
-            0.0
-        }
-        if has_item && col_h + gap_y + ih > target_h + 0.5 {
-            let over = col_h + gap_y + ih - target_h
-            if min_over < 0.0 || over < min_over {
-                min_over = over
-            }
-            cols = cols + 1u64
-            col_h = ih
-        } else {
-            col_h = col_h + gap_y + ih
-        }
-        has_item = true
-        prev_mb = im.bottom
+priv fn mc_place_spanner(
+    mut cur: McCursor,
+    move bx: LayoutBox,
+    mut edges: EdgePool,
+    mut runs: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+) -> () {
+    let m = box_margin(bx, edges)
+    let mt = std.f64.max(0.0, m.top)
+    let mb = std.f64.max(0.0, m.bottom)
+    if (cur.y > MC_EPS || !cur.top_ok) && cur.y + mt + bx.rect.h > cur.avail + MC_EPS {
+        mc_next_piece(mut cur)
     }
-    (cols, min_over)
+    let top_m = if cur.y <= MC_EPS && !cur.pieces.is_empty() { 0.0 } else { mt }
+    let dy = cur.y + top_m - bx.rect.y
+    let h = bx.rect.h
+    shift_box_tree_pools(mut bx, 0.0, dy, mut runs, mut extras)
+    cur.boxes.push(move bx)
+    cur.y = cur.y + top_m + h + mb
 }
 
-priv fn mc_balanced_height(boxes: [LayoutBox], edges: EdgePool, mc_cols: u64, start_h: f64) -> f64 {
-    let h = start_h
-    for _iter in 0..(boxes.len() + 1u64) {
-        let (cols, min_over) = mc_greedy_fill(boxes, edges, mc_cols, h)
-        if cols <= mc_cols || min_over <= 0.0 {
-            return h
+// Fragments a multi-column flow (top-level boxes in single-column flow
+// coordinates) into column rows. The first share has `first_avail` height,
+// later ones `next_avail` (pages); pass MC_UNLIMITED for one share. When
+// `first_at_top` is false and not even the first piece of content fits in the
+// first share, that share stays empty and the content starts on the next.
+pub fn mc_fragment_flow(
+    move flow: Vec<LayoutBox>,
+    info: MulticolInfo,
+    first_avail: f64,
+    next_avail: f64,
+    first_at_top: bool,
+    mut styles: StylePool,
+    mut edges: EdgePool,
+    mut runs: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+) -> Vec<McPiece> {
+    let cur = McCursor { pieces: [], boxes: [], rules: [], y: 0.0, avail: first_avail, next_avail, top_ok: first_at_top, appeal: 3u8 }
+    let seg: Vec<LayoutBox> = []
+    for bx in move flow {
+        if bx.kind != BoxKind.TextLine && styles.styles[bx.style_id.to_u64()].column_span_all {
+            mc_place_segment(mut cur, std.mem.take(mut seg), info, mut styles, mut edges, mut runs, mut extras)
+            mc_place_spanner(mut cur, move bx, mut edges, mut runs, mut extras)
+        } else {
+            seg.push(move bx)
         }
-        h = h + min_over
     }
-    h
+    mc_place_segment(mut cur, move seg, info, mut styles, mut edges, mut runs, mut extras)
+    mc_next_piece(mut cur)
+    cur.pieces
 }
 
 priv fn push_summary_disclosure_atom(
@@ -5414,7 +6049,9 @@ priv fn compute_block_setup(
     }
 
     let mc_cols: u64 = 1u64
-    let mc_gap = if s.column_gap > 0.0 { s.column_gap } else { 12.0 }
+    // column-gap: normal is 1em in multi-column containers; Blink takes the
+    // font size as whole pixels (ComputedPixelSize) there.
+    let mc_gap = if s.column_gap_normal { std.f64.floor(s.font_size * (96.0 / 72.0) + 0.5) * 0.75 } else { std.f64.max(0.0, s.column_gap) }
     let mc_col_w = cw
     if s.column_count > 1u32 || s.column_width.resolve_opt(cw).is_some() {
         let by_w: u64 = if s.column_width.resolve_opt(cw) is .Some(cmin) {
@@ -5752,12 +6389,15 @@ priv fn layout_block_finalize_push(
 ) -> () {
     let sid = build_block_style_id(mut state, node_id, avail_w)
     let cursor_y = cursor_y_in
-    let col_rule_xs: Vec<f64> = []
+    let col_rules: Vec<Rect> = []
+    let mc_flow: Vec<LayoutBox> = []
+    let mc_info: Option<MulticolInfo> = .None
     if setup.mc_cols > 1u64 && !children_boxes.is_empty() {
-        layout_block_apply_multicol(
+        let info = layout_block_apply_multicol(
             mut state, mut children_boxes, sid, setup.pad, setup.border, avail_h, setup.content_x, setup.content_y,
-            setup.mc_cols, setup.mc_col_w, setup.mc_gap, mut cursor_y, mut col_rule_xs,
+            setup.mc_cols, setup.mc_col_w, setup.mc_gap, mut cursor_y, mut col_rules, mut mc_flow,
         )
+        mc_info = .Some(info)
     }
 
     let auto_ch = std.f64.max(0.0, cursor_y - setup.content_y)
@@ -5777,9 +6417,11 @@ priv fn layout_block_finalize_push(
         mut state, mut fonts, BoxKind.Block, node_id, sid, setup.pad, setup.border, margin,
         setup.box_w, box_h, setup.is_abs_cb, abs_mark, href, move children_boxes,
     )
-    if !col_rule_xs.is_empty() {
+    if mc_info.is_some() {
         let eidx = box_extra_ensure(mut b, mut state.extras)
-        state.extras[eidx].column_rule_xs = move col_rule_xs
+        state.extras[eidx].column_rules = move col_rules
+        state.extras[eidx].mc_flow = move mc_flow
+        state.extras[eidx].mc_info = mc_info
     }
     out.push(move b)
 }
@@ -6553,6 +7195,7 @@ priv fn layout_block_step_children(
         let cs_pos = cs_st.position
         let cs_float = cs_st.float
         let cs_clear = cs_st.clear
+        let cs_span_all = cs_st.column_span_all
         if cs_disp == Display.None {
             continue
         }
@@ -6618,6 +7261,10 @@ priv fn layout_block_step_children(
         }
         let eff_w = child_w
         let eff_h = frame.setup.child_avail_h
+        if frame.setup.mc_cols > 1u64 && cs_span_all {
+            // A column-spanning child is as wide as the multi-column container.
+            eff_w = frame.setup.cw
+        }
         if named_page_transition(state, cid) is .Some(dims) {
             eff_w = dims.0
             eff_h = dims.1

@@ -682,7 +682,7 @@ priv fn extra_has_paint_content(b: LayoutBox, extras: [LayoutExtra]) -> bool {
         || ex.image_id.is_some()
         || !ex.svg_commands.is_empty()
         || ex.background_image_id.is_some()
-        || !ex.column_rule_xs.is_empty()
+        || !ex.column_rules.is_empty()
 }
 
 priv fn is_plain_text_block_fast(b: LayoutBox, style_pool: StylePool, extras: [LayoutExtra]) -> bool {
@@ -1469,19 +1469,10 @@ priv fn clone_shell_box(
         if src_eidx < extras.len() {
             let has_bg_img = extras[src_eidx].background_image_id.is_some()
             let z = extras[src_eidx].z_index
-            let n_rules = extras[src_eidx].column_rule_xs.len()
-            if has_bg_img || z != 0 || n_rules > 0u64 {
+            if has_bg_img || z != 0 {
                 let dst_eidx = box_extra_ensure(mut out, mut extras)
                 extras[dst_eidx].background_image_id = extras[src_eidx].background_image_id
                 extras[dst_eidx].z_index = z
-                if n_rules > 0u64 {
-                    let rule_dx = rect.x - b.rect.x
-                    let shifted_rules: Vec<f64> = Vec.with_capacity<f64>(n_rules)
-                    for i in 0..n_rules {
-                        shifted_rules.push(extras[src_eidx].column_rule_xs[i] + rule_dx)
-                    }
-                    extras[dst_eidx].column_rule_xs = move shifted_rules
-                }
             }
         }
     }
@@ -1494,7 +1485,7 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     let extra_chrome = if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < extras.len() {
-            extras[eidx].background_image_id.is_some() || !extras[eidx].column_rule_xs.is_empty()
+            extras[eidx].background_image_id.is_some() || !extras[eidx].column_rules.is_empty()
         } else {
             false
         }
@@ -1553,6 +1544,108 @@ priv fn wrap_box_slots(move boxes: Vec<LayoutBox>) -> Vec<Option<LayoutBox>> {
 priv fn Paginator.place_atomic_slot(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
     if std.mem.take(mut slot) is .Some(b) {
         p.place_atomic(move b, x_offset)
+    }
+}
+
+priv fn Paginator.multicol_can_refragment(p: Paginator, slot: Option<LayoutBox>) -> bool {
+    if slot is .Some(box) {
+        if box.extra_id != BOX_EXTRA_NONE && box.extra_id.to_u64() < p.extras.len() {
+            let ex = p.extras[box.extra_id.to_u64()]
+            if ex.mc_info is .Some(info) {
+                return info.fixed_h < 0.0 && !ex.mc_flow.is_empty()
+            }
+        }
+    }
+    false
+}
+
+// Refragments a multi-column container from its unfragmented column flow
+// (kept by layout) with the space left on this page for the first share and
+// whole pages after it, and places one sliced container per page.
+priv fn Paginator.place_multicol_slot(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
+    let .Some(box) = std.mem.take(mut slot) else { return }
+    let eidx = box.extra_id.to_u64()
+    let .Some(info) = p.extras[eidx].mc_info else {
+        p.place_atomic(move box, x_offset)
+        return
+    }
+    let flow = std.mem.take(mut p.extras[eidx].mc_flow)
+    let e = p.edge_pool.edges[box.edges_id.to_u64()]
+    let top_inset = e.border.top + e.padding.top
+    let bot_inset = e.border.bottom + e.padding.bottom
+    let ox = box.rect.x
+    let oy = box.rect.y
+    let bw = box.rect.w
+    let src_kind = box.kind
+    let src_sid = box.style_id
+    let src_eid = box.edges_id
+    for fb in mut flow {
+        shift_box_tree_pools(mut fb, ox, oy, mut p.run_pool, mut p.extras)
+    }
+    // Like Blink, if the columns on this page would have to end at a break
+    // that is not perfect, break before the container instead (when there is
+    // content before it on this page) and start it on the next page.
+    let spare: Vec<LayoutBox> = []
+    if !p.page_is_empty {
+        for i in 0..flow.len() {
+            spare.push(clone_box_tree_pools(flow[i], mut p.run_pool, mut p.extras))
+        }
+    }
+    let first_avail = std.f64.max(0.0, p.remaining_h() - top_inset)
+    let pieces = mc_fragment_flow(
+        move flow, info, first_avail, p.page_content_h(), p.page_is_empty,
+        mut p.style_pool, mut p.edge_pool, mut p.run_pool, mut p.extras,
+    )
+    if pieces.len() > 1u64 && pieces[0].appeal < 3u8 && !spare.is_empty() {
+        p.advance_page()
+        pieces = mc_fragment_flow(
+            move spare, info, std.f64.max(0.0, p.remaining_h() - top_inset), p.page_content_h(), true,
+            mut p.style_pool, mut p.edge_pool, mut p.run_pool, mut p.extras,
+        )
+    }
+    let n = pieces.len()
+    let i: u64 = 0
+    let first_box: Option<LayoutBox> = .Some(move box)
+    for piece in move pieces {
+        let is_first = i == 0u64
+        let is_last = i + 1u64 == n
+        let top_part = if is_first { top_inset } else { 0.0 }
+        let h = top_part + piece.h + if is_last { bot_inset } else { 0.0 }
+        let kids = move piece.boxes
+        for k in mut kids {
+            shift_box_tree_pools(mut k, 0.0, oy + top_part, mut p.run_pool, mut p.extras)
+        }
+        let rect = Rect { x: ox, y: oy, w: bw, h }
+        let cr = Rect {
+            x: ox + e.border.left + e.padding.left
+            y: oy + top_part
+            w: std.f64.max(0.0, bw - e.border.left - e.border.right - e.padding.left - e.padding.right)
+            h: piece.h
+        }
+        let shell: LayoutBox = if std.mem.take(mut first_box) is .Some(orig) {
+            let (sid2, eid2) = strip_slice_style_and_edges(src_sid, src_eid, true, is_last, mut p.style_pool, mut p.edge_pool)
+            let ob = move orig
+            ob.style_id = sid2
+            ob.edges_id = eid2
+            ob.rect = rect
+            ob.children = move kids
+            box_set_content_rect(mut ob, cr, p.edge_pool, mut p.extras)
+            ob
+        } else {
+            let src = make_layout_box(src_kind, rect, src_sid, src_eid, 0u32, 0u16, [])
+            clone_shell_box(src, rect, cr, false, is_last, move kids, mut p.style_pool, mut p.edge_pool, mut p.extras)
+        }
+        let rules: Vec<Rect> = []
+        for r in piece.rules {
+            rules.push(Rect { x: r.x + ox, y: r.y + oy + top_part, w: r.w, h: r.h })
+        }
+        let dst = box_extra_ensure(mut shell, mut p.extras)
+        p.extras[dst].column_rules = move rules
+        if !is_first {
+            p.advance_page()
+        }
+        p.place_atomic(move shell, x_offset)
+        i = i + 1u64
     }
 }
 
@@ -1816,7 +1909,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let flex_dir = FlexDirection.Row
     let box_h = 0.0
     let is_empty_kids = true
-    let has_col_rules = false
+    let is_multicol = false
     let has_forced = false
     let all_text = false
     let is_named_participant = false
@@ -1840,9 +1933,9 @@ priv fn Paginator.try_dispatch_or_push_frame(
             flex_dir = p.style_pool.styles[sid].flex_direction
             box_h = box.rect.h
             is_empty_kids = box.children.is_empty()
-            has_col_rules = box.extra_id != BOX_EXTRA_NONE
+            is_multicol = box.extra_id != BOX_EXTRA_NONE
                 && box.extra_id.to_u64() < p.extras.len()
-                && !p.extras[box.extra_id.to_u64()].column_rule_xs.is_empty()
+                && p.extras[box.extra_id.to_u64()].mc_info.is_some()
             all_text = all_children_are_text_lines(box)
             is_named_participant = p.style_pool.styles[sid].float == FloatKind.None
                 && kind != BoxKind.TextLine
@@ -1874,12 +1967,27 @@ priv fn Paginator.try_dispatch_or_push_frame(
         return false
     }
 
+    // Multi-column container that does not fit in the space left: columns fill
+    // the page and the rest continues (balanced) on the next pages.
+    if is_multicol
+        && !(brk_inside == BreakValue.Avoid && box_h <= page_h + 0.5)
+        && (p.depth + frames.len().to_u32()) < MAX_PAGINATE_DEPTH
+        && p.multicol_can_refragment(slot)
+    {
+        p.place_multicol_slot(mut slot, x_offset)
+        if is_named_participant {
+            p.cur_page_committed = true
+        }
+        p.ensure_page_for_side(brk_after)
+        return false
+    }
+
     // Atomic box (or leaf box with no children, or break-inside: avoid / single-page multicol / depth cap)
     if (p.depth + frames.len().to_u32()) >= MAX_PAGINATE_DEPTH
         || is_atomic_kind(kind)
         || is_empty_kids
         || (brk_inside == BreakValue.Avoid && box_h <= page_h + 0.5)
-        || (has_col_rules && box_h <= page_h + 0.5)
+        || (is_multicol && box_h <= page_h + 0.5)
     {
         if !p.page_is_empty && box_h > rem + 0.5 {
             p.advance_page()
@@ -4610,20 +4718,19 @@ priv fn run_paint_stack(
 
                     if has_extra {
                         let eidx = b.extra_id.to_u64()
-                        if !extras[eidx].column_rule_xs.is_empty()
+                        if !extras[eidx].column_rules.is_empty()
                             && style_pool.styles[sid].column_rule.width > 0.0
                             && style_pool.styles[sid].column_rule.style != BorderStyle.None
                             && !style_pool.styles[sid].column_rule.color.is_transparent()
                         {
-                            let cr = box_content_rect(b, edge_pool, extras.view_of())
-                            if cr.h > 0.0 {
-                                for ci in 0..extras[eidx].column_rule_xs.len() {
-                                    let rx = extras[eidx].column_rule_xs[ci]
+                            for ci in 0..extras[eidx].column_rules.len() {
+                                let rr = extras[eidx].column_rules[ci]
+                                if rr.h > 0.0 {
                                     cmds.push(DrawCommand.DrawLine {
-                                        x1: rx
-                                        y1: cr.y
-                                        x2: rx
-                                        y2: cr.y + cr.h
+                                        x1: rr.x
+                                        y1: rr.y
+                                        x2: rr.x
+                                        y2: rr.y + rr.h
                                         color: style_pool.styles[sid].column_rule.color
                                         width: style_pool.styles[sid].column_rule.width
                                         style: style_pool.styles[sid].column_rule.style

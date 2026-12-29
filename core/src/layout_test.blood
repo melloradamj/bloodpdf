@@ -1531,6 +1531,38 @@ test "layout flex lines taller than the container overflow it as align-content a
     assert lt_approx(one.rect.y - w.rect.y, -20.0, 0.1)
 }
 
+test "layout display contents makes no box and lays its children out in its place" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      .c { display: contents; padding: 20pt; margin: 20pt; border: 5pt solid red; background: #ff0; color: #c00000; }
+      #f { display: flex; }
+      #f div { width: 50pt; height: 10pt; }
+    </style></head><body>
+      <p id="p">aa <span class="c">mid</span> end</p>
+      <p id="q">aa <span style="color: #c00000">mid</span> end</p>
+      <div id="f"><div id="i1"></div><div class="c"><div id="i2"></div><div id="i3"></div></div></div>
+      <div id="blk" class="c"><p id="in">block child</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // inline: no padding, border or margin, but the text keeps the inherited colour
+    let .Some(p_mid) = lt_run_x_with(lt_must_id(lo, "p"), lo, "mid") else { assert false; return }
+    let .Some(q_mid) = lt_run_x_with(lt_must_id(lo, "q"), lo, "mid") else { assert false; return }
+    assert lt_approx(p_mid, q_mid, 0.01)
+    assert lt_run_with(lo, "mid").color.r == 192u8
+    // flex: the grandchildren are flex items on the same row
+    let i1 = lt_must_id(lo, "i1")
+    let i2 = lt_must_id(lo, "i2")
+    let i3 = lt_must_id(lo, "i3")
+    assert lt_approx(i2.rect.y, i1.rect.y, 0.01)
+    assert lt_approx(i2.rect.x, i1.rect.x + 50.0, 0.01)
+    assert lt_approx(i3.rect.x, i1.rect.x + 100.0, 0.01)
+    // block children: laid out as children of the parent, with no margin or padding around them
+    assert lt_find_by_id(lo, "blk").is_none()
+    assert lt_approx(lt_must_id(lo, "in").rect.x, 0.0, 0.01)
+}
+
 test "layout flexbox column cross-axis align-items and justify-content space-between" {
     let html = """
     <html><head><style>

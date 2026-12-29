@@ -14094,6 +14094,84 @@ priv fn anon_fix_children(
     changed
 }
 
+// display: contents (CSS Display 3 §2.5): the element makes no box and its children are laid out
+// in its place. An element holding only inline-level content becomes a bare inline (its inherited
+// properties only: no margins, padding, borders or background), which keeps the styles its text
+// inherits. One with block-level children, or in a flex, grid or table container (whose children
+// become items, cells...), is taken out of the tree with its children moved up into its parent;
+// text directly inside it then takes the parent's style, and its ::before / ::after are dropped.
+priv fn contents_fixup_dom(mut dom: DomTree, mut styled: StyledTree, mut undo: AnonFixupUndo, first_parent: u64) -> () {
+    let i: u64 = first_parent
+    while i < dom.nodes.len() {
+        let n = dom.nodes[i]
+        let id = i.to_u32()
+        i = i + 1u64
+        if n.kind != NodeKind.Element || n.is_svg || n.parent == DOM_NONE || id.to_u64() >= styled.node_style.len() {
+            continue
+        }
+        let sid = styled.node_style_id(id)
+        if !styled.pool.styles[sid.to_u64()].display_contents {
+            continue
+        }
+        let p = n.parent
+        let pd = styled.pool.styles[styled.node_style_id(p).to_u64()].display
+        let p_items = pd == Display.Flex || pd == Display.InlineFlex || pd == Display.Grid || pd == Display.InlineGrid
+            || anon_context_of(pd) != ANON_CTX_NONE && anon_context_of(pd) != ANON_CTX_FLOW
+        let has_block_child = false
+        let c = n.first_child
+        while c != DOM_NONE {
+            let cn = dom.nodes[c.to_u64()]
+            if cn.kind == NodeKind.Element && c.to_u64() < styled.node_style.len() {
+                let cs = styled.pool.styles[styled.node_style_id(c).to_u64()]
+                if cs.display != Display.None && !cs.display_contents && !is_inline_level_display(cs.display) {
+                    has_block_child = true
+                    break
+                }
+            }
+            c = cn.next_sibling
+        }
+        if !p_items && !has_block_child {
+            let bare = css_inherit_from(styled.pool.styles[sid.to_u64()])
+            undo.saved_styles.push((id, sid))
+            styled.node_style[id.to_u64()] = styled.pool.intern(move bare)
+            continue
+        }
+        // Unlink the element and put its children where it was.
+        let prev = {
+            let pc = dom.nodes[p.to_u64()].first_child
+            let pv = DOM_NONE
+            while pc != DOM_NONE && pc != id {
+                pv = pc
+                pc = dom.nodes[pc.to_u64()].next_sibling
+            }
+            pv
+        }
+        let first = n.first_child
+        let after = n.next_sibling
+        let head = if first != DOM_NONE { first } else { after }
+        if prev == DOM_NONE {
+            anon_save_node(mut undo, dom, p)
+            dom.nodes[p.to_u64()].first_child = head
+        } else {
+            anon_save_node(mut undo, dom, prev)
+            dom.nodes[prev.to_u64()].next_sibling = head
+        }
+        let k = first
+        while k != DOM_NONE {
+            anon_save_node(mut undo, dom, k)
+            dom.nodes[k.to_u64()].parent = p
+            let nx = dom.nodes[k.to_u64()].next_sibling
+            if nx == DOM_NONE {
+                dom.nodes[k.to_u64()].next_sibling = after
+            }
+            k = nx
+        }
+        anon_save_node(mut undo, dom, id)
+        dom.nodes[id.to_u64()].first_child = DOM_NONE
+        dom.nodes[id.to_u64()].next_sibling = DOM_NONE
+    }
+}
+
 // Runs the fixup over the whole DOM. The new wrappers are appended to `dom.nodes`, so the
 // loop reaches them too (an anonymous row gets its anonymous cells). The returned record can
 // undo the change (needed when the DOM goes back to the streaming parser). Only parents from
@@ -14108,6 +14186,7 @@ priv fn anon_fixup_dom(mut dom: DomTree, mut styled: StyledTree, first_parent: u
         saved_before: []
         saved_after: []
     }
+    contents_fixup_dom(mut dom, mut styled, mut undo, first_parent)
     let style_cache = Map.new<u64, u32>()
     let has_pseudos = !styled.before_styles.is_empty() || !styled.after_styles.is_empty()
     let anon_tag: u16 = 0u16

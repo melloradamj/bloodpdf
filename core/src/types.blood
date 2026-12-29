@@ -1529,6 +1529,9 @@ pub struct ComputedStyle {
     pub background_repeat: BackgroundRepeat
     pub vertical_align_offset: Length
     pub text_indent_pct: f64
+    // display: contents (with display Inline): the element makes no box of its own; the layout's
+    // DOM fixup lays its children out in its place (contents_fixup_dom)
+    pub display_contents: bool = false
 }
 
 pub fn ComputedStyle.default() -> ComputedStyle {

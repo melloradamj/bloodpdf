@@ -1892,7 +1892,7 @@ priv fn css_supports_decl(prop: str, val: str) -> bool {
     if p.is_empty() || v.is_empty() { return false }
     if p.starts_with("--") { return true }
     if p == "display" {
-        return packed_str_has(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;inline-table;table-row;table-cell;list-item;none;flow-root;", v)
+        return packed_str_has(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;inline-table;table-row;table-cell;list-item;none;flow-root;contents;", v)
     }
     if p == "position" {
         return packed_str_has(";static;relative;absolute;fixed;", v)
@@ -5090,7 +5090,10 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
     if pid < 0 { return false }
     let src = if use_parent { parent } else { ComputedStyle.default() }
     match pid {
-        0 => dst.display = src.display
+        0 => {
+            dst.display = src.display
+            dst.display_contents = src.display_contents
+        }
         1 => dst.position = src.position
         2 => dst.box_sizing = src.box_sizing
         3 | 4 | 5 => dst.overflow = src.overflow
@@ -5406,13 +5409,17 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
     if pid < 0 { return }
     match pid {
         0 => {
-            style.display = match packed_str_idx(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;table-row-group;table-header-group;table-footer-group;table-row;table-cell;table-column;table-column-group;table-caption;list-item;flow-root;none;inline-table;", v_lower) {
+            let d_idx = packed_str_idx(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;table-row-group;table-header-group;table-footer-group;table-row;table-cell;table-column;table-column-group;table-caption;list-item;flow-root;none;inline-table;contents;", v_lower)
+            if d_idx >= 0 {
+                style.display_contents = d_idx == 20
+            }
+            style.display = match d_idx {
                 0 => Display.Block, 1 => Display.Inline, 2 => Display.InlineBlock, 3 => Display.Flex
                 4 => Display.InlineFlex, 5 => Display.Grid, 6 => Display.InlineGrid, 7 => Display.Table
                 8 => Display.TableRowGroup, 9 => Display.TableHeaderGroup, 10 => Display.TableFooterGroup
                 11 => Display.TableRow, 12 => Display.TableCell, 13 => Display.TableColumn
                 14 => Display.TableColumnGroup, 15 => Display.TableCaption, 16 => Display.ListItem
-                17 => Display.FlowRoot, 18 => Display.None, 19 => Display.InlineTable
+                17 => Display.FlowRoot, 18 => Display.None, 19 => Display.InlineTable, 20 => Display.Inline
                 _ => style.display
             }
         }

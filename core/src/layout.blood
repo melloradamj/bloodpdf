@@ -10812,16 +10812,9 @@ priv fn layout_grid_box_impl(
         col_fns.view_of(), col_items.view_of(), s_col_gap, .Some(cw), 0.0, s_justify_content == JustifyContent.Normal,
     )
     let col_free = cw - grid_tracks_total(col_w.view_of(), s_col_gap)
-    if col_free < -0.5 {
-        // The tracks' minimum sizes do not fit (e.g. a long URL in a 1fr
-        // column): the grid overflows, where Chrome would shrink the page.
-        let msg = "grid columns are wider than their container (content overflows; Chrome would shrink the page to fit)"
-        let seen = false
-        for wi in 0..state.warnings.len() {
-            if state.warnings[wi] == msg { seen = true }
-        }
-        if !seen { state.warnings.push(msg) }
-    }
+    // Tracks whose minimum sizes do not fit (a long URL in a 1fr column) overflow the grid, as in
+    // Chrome. That alone is no reason to warn: Chrome shrinks the page only when the document
+    // passes the page edge, which layout_document_fit_impl measures (and warns about) itself.
     let col_off = grid_track_offsets(col_w.view_of(), s_col_gap, grid_content_distribution(s_justify_content, col_free, num_cols))
     // Left edge of each column (RTL lays the columns out from the right edge).
     let col_x: Vec<f64> = Vec.with_capacity<f64>(num_cols)

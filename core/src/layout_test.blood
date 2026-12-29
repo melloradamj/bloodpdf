@@ -1485,6 +1485,52 @@ test "layout baseline table cell prints at the top of its row like Chrome" {
     assert lt_run_with(lo, "text").y < t2.rect.y + 12.0
 }
 
+test "layout flex lines taller than the container overflow it as align-content and align-items say" {
+    // Flexbox §8.4 / §9.4: lines that do not fit are centred over both edges by align-content:
+    // center, and a single-line container's line is its own height, so a taller flex-end item
+    // sticks out at the top (both were kept inside from the top)
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; }
+      #f { display: flex; flex-wrap: wrap; align-content: center; height: 100pt; width: 200pt; }
+      #f div { width: 200pt; height: 40pt; }
+      #g { display: flex; align-items: flex-end; height: 50pt; }
+      #g div { width: 50pt; height: 20pt; }
+      #g #tall { height: 80pt; }
+      #h { display: flex; height: 30pt; }
+      #st { width: 50pt; }
+      #st div { height: 70pt; }
+      #w { display: flex; flex-wrap: wrap; align-content: center; height: 30pt; }
+      #one { width: 50pt; height: 70pt; }
+    </style></head><body>
+      <div id="f"><div id="a"></div><div></div><div></div><div id="d"></div></div>
+      <div id="g"><div id="low"></div><div id="tall"></div></div>
+      <div id="h"><div id="st"><div></div></div></div>
+      <div id="w"><div id="one"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let f = lt_must_id(lo, "f")
+    let a = lt_must_id(lo, "a")
+    let d = lt_must_id(lo, "d")
+    // 160pt of lines in 100pt: 30pt above and 30pt below
+    assert lt_approx(a.rect.y - f.rect.y, -30.0, 0.1)
+    assert lt_approx((d.rect.y + d.rect.h) - (f.rect.y + f.rect.h), 30.0, 0.1)
+    let g = lt_must_id(lo, "g")
+    let low = lt_must_id(lo, "low")
+    let tall = lt_must_id(lo, "tall")
+    assert lt_approx(g.rect.h, 50.0, 0.1)
+    assert lt_approx(low.rect.y + low.rect.h, g.rect.y + 50.0, 0.1)
+    assert lt_approx(tall.rect.y + tall.rect.h, g.rect.y + 50.0, 0.1)
+    // a stretched item takes the line's height even if its content is taller
+    let st = lt_must_id(lo, "st")
+    assert lt_approx(st.rect.h, 30.0, 0.1)
+    // one line in a wrapping container is still centred by align-content
+    let w = lt_must_id(lo, "w")
+    let one = lt_must_id(lo, "one")
+    assert lt_approx(one.rect.y - w.rect.y, -20.0, 0.1)
+}
+
 test "layout flexbox column cross-axis align-items and justify-content space-between" {
     let html = """
     <html><head><style>

@@ -9581,13 +9581,25 @@ priv fn layout_flex_box_impl(
     }
     let cross_start = 0.0
     let extra_cross_gap = 0.0
-    if n_lines == 1u64 {
+    if n_lines == 1u64 && s_flex_wrap == FlexWrap.Nowrap {
         if container_cross_avail is .Some(cca) {
-            line_cross_sizes[0] = std.f64.max(line_cross_sizes[0], cca)
+            // Flexbox §9.4 step 15: a single-line container's line is exactly its inner cross
+            // size, so taller items overflow it (flex-end ones at the top)
+            line_cross_sizes[0] = cca
         }
-    } else if n_lines > 1u64 {
+    } else if n_lines >= 1u64 {
+        // A multi-line container (flex-wrap), even with one line, places its lines by align-content
         if container_cross_avail is .Some(cca) {
             let free_cross = std.f64.max(0.0, cca - sum_lines_cross)
+            // Lines taller than the container overflow it (Flexbox §8.4): at its end for flex-end,
+            // on both sides for center, and at its start otherwise (space-around and
+            // space-evenly fall back to safe centering, like Chrome).
+            let over = std.f64.min(0.0, cca - sum_lines_cross)
+            cross_start = match s_align_content {
+                AlignContent.FlexEnd => over
+                AlignContent.Center => over * 0.5
+                _ => 0.0
+            }
             match s_align_content {
                 AlignContent.Stretch => {
                     let add = free_cross / n_lines.to_f64()
@@ -9596,17 +9608,19 @@ priv fn layout_flex_box_impl(
                     }
                 }
                 AlignContent.FlexStart => ()
-                AlignContent.FlexEnd => { cross_start = free_cross }
-                AlignContent.Center => { cross_start = free_cross * 0.5 }
-                AlignContent.SpaceBetween => { extra_cross_gap = free_cross / (n_lines - 1u64).to_f64() }
+                AlignContent.FlexEnd => { cross_start = cross_start + free_cross }
+                AlignContent.Center => { cross_start = cross_start + free_cross * 0.5 }
+                AlignContent.SpaceBetween => {
+                    if n_lines > 1u64 { extra_cross_gap = free_cross / (n_lines - 1u64).to_f64() }
+                }
                 AlignContent.SpaceAround => {
                     let per = free_cross / n_lines.to_f64()
-                    cross_start = per * 0.5
+                    cross_start = cross_start + per * 0.5
                     extra_cross_gap = per
                 }
                 AlignContent.SpaceEvenly => {
                     let per = free_cross / (n_lines + 1u64).to_f64()
-                    cross_start = per
+                    cross_start = cross_start + per
                     extra_cross_gap = per
                 }
             }
@@ -9678,7 +9692,17 @@ priv fn layout_flex_box_impl(
                 let mt_auto = its.margin_top.is_auto()
                 let mb_auto = its.margin_bottom.is_auto()
                 if !mt_auto && !mb_auto && eff_align == AlignItems.Stretch && its.height.is_auto() {
-                    stretch_box_height(mut state, mut b, std.f64.max(b.rect.h, line_cross - bm.top - bm.bottom))
+                    // Flexbox §9.4 step 11: the item takes the line's cross size, even when its
+                    // content is taller (that overflows); a min-height keeps its laid-out size
+                    let stretch_h = line_cross - bm.top - bm.bottom
+                    let floor_h = if its.min_height.resolve_opt(child_avail_h).is_some() {
+                        b.rect.h
+                    } else {
+                        let bp = box_padding(b, state.edges)
+                        let bb = box_border(b, state.edges)
+                        bp.top + bp.bottom + bb.top + bb.bottom
+                    }
+                    stretch_box_height(mut state, mut b, std.f64.max(floor_h, stretch_h))
                 }
                 let cross_off = if !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
                     std.f64.max(bm.top, max_baseline - flex_first_baseline_offset(b, state.runs))

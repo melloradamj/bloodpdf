@@ -246,6 +246,11 @@ pub struct StreamingRenderer {
 priv fn streaming_renderer_new_impl(move options: RenderOptions, register_option_fonts: bool) -> StreamingRenderer {
     let parser = StreamingHtmlParser.new()
     parser.set_quirks(options.quirks)
+    for hi in 0..options.table_col_hints.len() {
+        if !options.table_col_hints[hi].footer_html.is_empty() {
+            parser.set_footer_inject(options.table_col_hints[hi].tbody_node, options.table_col_hints[hi].footer_html)
+        }
+    }
     StreamingRenderer {
         options: move options
         fonts: FontRegistry.new()
@@ -537,6 +542,11 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     let last_bot = sess.load_batch(move dom, move ns, move bs, move af, r.tbody_id, move prev_b, move empty_next, true)
                     sr_measure_loaded_rows(mut r, mut sess, mut fonts)
                     let later = sess.later_bodies(r.tbody_id)
+                    let footer_html = sess.trailing_footer_html(r.tbody_id, min_nid)
+                    if std.mem.take(mut r.col_hint) is .Some(h) {
+                        h.footer_html = move footer_html
+                        r.col_hint = .Some(move h)
+                    }
                     for bi in 0..later.len() {
                         last_bot = sr_load_later_body(mut sess, later[bi], move last_bot)
                         sr_measure_loaded_rows(mut r, mut sess, mut fonts)

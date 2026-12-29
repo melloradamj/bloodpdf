@@ -3427,6 +3427,10 @@ pub struct TableColHint {
     // How far a column's widest unbreakable content reaches from the cell's left edge (see
     // measure_section_cols): content wider than its column overflows the table.
     pub col_ink: Vec<f64> = []
+    // The table's footer group when it follows the streamed <tbody> in the document (a <tfoot>
+    // after the rows), as HTML: the real pass parses it before the rows so that it repeats at
+    // the bottom of every page (StreamingHtmlParser.set_footer_inject). "" if none.
+    pub footer_html: str = ""
 }
 
 pub struct RenderOptions {

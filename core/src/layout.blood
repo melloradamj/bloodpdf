@@ -14098,6 +14098,54 @@ pub fn lazy_table_later_bodies(lazy: LazyTableContext, tbody_id: u32, style_pool
     out
 }
 
+// The first footer group after the streamed <tbody> (parsed after the last batch, node ids from
+// `min_node_id`), as HTML for the real pass (TableColHint.footer_html), or "". Not one that would
+// stop the streamed table from starting (StreamingPaginatorSession.begin): opacity or gradients.
+pub fn lazy_table_trailing_footer_html(lazy: LazyTableContext, tbody_id: u32, min_node_id: u32, style_pool: StylePool) -> str {
+    let dom = lazy.dom
+    if tbody_id.to_u64() >= dom.nodes.len() {
+        return ""
+    }
+    let sib = dom.next_sibling(tbody_id)
+    while sib != DOM_NONE {
+        let su = sib.to_u64()
+        if sib >= min_node_id && su < dom.nodes.len() && dom.nodes[su].kind == NodeKind.Element {
+            let sid = if su < lazy.node_style.len() { lazy.node_style[su].to_u64() } else { 0u64 }
+            let disp = if sid < style_pool.styles.len() { style_pool.styles[sid].display } else { Display.Block }
+            if disp != Display.None && (dom.node_tag_is(sib, "tfoot") || disp == Display.TableFooterGroup) {
+                let stack: Vec<u32> = [sib]
+                while !stack.is_empty() {
+                    let top = stack.len() - 1u64
+                    let cur = stack[top]
+                    stack.truncate(top)
+                    let cu = cur.to_u64()
+                    if dom.nodes[cu].kind == NodeKind.Element {
+                        let csid = if cu < lazy.node_style.len() { lazy.node_style[cu].to_u64() } else { 0u64 }
+                        if csid < style_pool.styles.len() {
+                            let st = style_pool.styles[csid]
+                            if st.opacity < 0.999
+                                || st.background_gradient.is_some()
+                                || st.background_radial_gradient.is_some()
+                                || st.background_conic_gradient.is_some()
+                            {
+                                return ""
+                            }
+                        }
+                    }
+                    let c = dom.first_child(cur)
+                    while c != DOM_NONE {
+                        stack.push(c)
+                        c = dom.next_sibling(c)
+                    }
+                }
+                return dom_outer_html(dom, sib, 1048576u64)
+            }
+        }
+        sib = dom.next_sibling(sib)
+    }
+    ""
+}
+
 // At EOF of a streaming table, check for any trailing <tfoot> inside <table> (after <tbody>)
 // and any trailing <body> sibling elements (after <table>) whose node_id >= min_node_id!
 pub fn lazy_table_layout_eof_tail(
@@ -14132,12 +14180,28 @@ pub fn lazy_table_layout_eof_tail(
     let num_cols = lazy.sections[sec_idx].col_w.len()
     let table_id = state.dom.node_parent(tbody_id) ?? DOM_NONE
     if table_id != DOM_NONE {
+        // A footer group after the <tbody> parsed before the rows was put there by the parser
+        // (StreamingHtmlParser.inject_footer_group) and is the table's footer already: its copy
+        // in the document (the first footer group parsed at the end) is left out.
+        let skip_footer = false
+        let isib = state.dom.next_sibling(tbody_id)
+        while isib != DOM_NONE && isib < min_node_id {
+            if state.dom.nodes[isib.to_u64()].kind == NodeKind.Element {
+                let i_st = state.styled.pool.styles[state.styled.node_style_id(isib).to_u64()]
+                if i_st.display != Display.None && (state.dom.node_tag_is(isib, "tfoot") || i_st.display == Display.TableFooterGroup) {
+                    skip_footer = true
+                }
+            }
+            isib = state.dom.next_sibling(isib)
+        }
         let sib = state.dom.next_sibling(tbody_id)
         while sib != DOM_NONE {
             if sib >= min_node_id && state.dom.nodes[sib.to_u64()].kind == NodeKind.Element {
                 let s_sid = state.styled.node_style_id(sib)
                 let s_st = state.styled.pool.styles[s_sid.to_u64()]
-                if s_st.display != Display.None && (state.dom.node_tag_is(sib, "tfoot") || s_st.display == Display.TableFooterGroup) {
+                if s_st.display != Display.None && (state.dom.node_tag_is(sib, "tfoot") || s_st.display == Display.TableFooterGroup) && skip_footer {
+                    skip_footer = false
+                } else if s_st.display != Display.None && (state.dom.node_tag_is(sib, "tfoot") || s_st.display == Display.TableFooterGroup) {
                     let tr_ids: Vec<u32> = []
                     let rk = state.dom.first_child(sib)
                     while rk != DOM_NONE {

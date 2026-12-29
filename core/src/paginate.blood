@@ -8080,6 +8080,19 @@ pub fn StreamingPaginatorSession.later_bodies(sess: StreamingPaginatorSession, t
     }
 }
 
+// Measuring pass: the table's footer group written after the streamed <tbody>, as HTML (see
+// TableColHint.footer_html), or "" (none, or the table has its footer group before the rows).
+pub fn StreamingPaginatorSession.trailing_footer_html(sess: StreamingPaginatorSession, tbody_id: u32, min_node_id: u32) -> str {
+    if !sess.footers.is_empty() {
+        return ""
+    }
+    if sess.p.lazy_ctx is .Some(lazy) {
+        lazy_table_trailing_footer_html(lazy, tbody_id, min_node_id, sess.p.style_pool)
+    } else {
+        ""
+    }
+}
+
 // Measuring pass: add the loaded rows' column widths to `hint` instead of laying them out.
 pub fn StreamingPaginatorSession.measure_loaded_rows(
     mut sess: StreamingPaginatorSession,

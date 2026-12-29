@@ -1972,3 +1972,21 @@ test "css text-shadow list parsing inheritance and font-variant caps keywords" {
     assert st.style_of(css_find_id(tree, "fsc")).font_variant == FontVariant.SmallCaps
     assert st.style_of(css_find_id(tree, "freset")).font_variant == FontVariant.Normal
 }
+
+test "css small large dynamic and logical viewport units" {
+    let a = parse_length_value("10dvh", 10.0, 12.0, 600.0, 800.0)
+    let b = parse_length_value("50svw", 10.0, 12.0, 600.0, 800.0)
+    let c = parse_length_value("10lvmax", 10.0, 12.0, 600.0, 800.0)
+    let d = parse_length_value("10vi", 10.0, 12.0, 600.0, 800.0)
+    let e = parse_length_value("10dvb", 10.0, 12.0, 600.0, 800.0)
+    assert a is .Some(_) && b is .Some(_) && c is .Some(_) && d is .Some(_) && e is .Some(_)
+    if a is .Some(l) { assert std.f64.abs(l.value - 80.0) < 0.01 }
+    if b is .Some(l) { assert std.f64.abs(l.value - 300.0) < 0.01 }
+    if c is .Some(l) { assert std.f64.abs(l.value - 80.0) < 0.01 }
+    if d is .Some(l) { assert std.f64.abs(l.value - 60.0) < 0.01 }
+    if e is .Some(l) { assert std.f64.abs(l.value - 80.0) < 0.01 }
+    assert css_text_depends_on_viewport(".a { width: 50vw }")
+    assert css_text_depends_on_viewport(".a { height: 10.5dvh }")
+    assert css_text_depends_on_viewport("@media print and (min-width: 400px) { a { color: red } }")
+    assert !css_text_depends_on_viewport(".a { width: 50%; color: navy; overflow: visible }")
+}

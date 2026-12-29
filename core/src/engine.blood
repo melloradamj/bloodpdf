@@ -12,12 +12,15 @@ namespace bloodpdf
 //         -> Font Subsetting -> Deterministic PDF 1.7 Bytes
 // ============================================================================
 
+// Chrome prints with the page area (page box minus margins) as the viewport:
+// vw/vh/vmin/vmax and width/height media queries use it, and position: fixed
+// boxes are placed in it.
 priv fn parse_and_resolve_sheets(
     mut dom: DomTree,
     mut options: RenderOptions,
 ) -> (Stylesheet, f64, f64, f64, f64) {
-    let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
-    let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
+    let no_rules = Stylesheet { rules: [], page_rules: [], font_faces: [] }
+    let (init_vw, init_vh) = resolve_page_content_area(no_rules, options, 0u32, "", false)
     let sheet = {
         let sheets: Vec<Stylesheet> = []
         let next_order: u32 = 1000u32
@@ -36,10 +39,14 @@ priv fn parse_and_resolve_sheets(
         merge_stylesheets(sheets)
     }
 
-    let page0 = resolve_page_geometry(sheet, options, 0u32)
-    let viewport_w = page0.width
-    let viewport_h = page0.height
-    if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
+    // @page rules can change the page area: parse again with it, if any sheet
+    // has something that depends on the viewport.
+    let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
+    let viewport_w = content_w
+    let viewport_h = content_h
+    if (std.f64.abs(viewport_w - init_vw) > 0.01 || std.f64.abs(viewport_h - init_vh) > 0.01)
+        && sheets_depend_on_viewport(dom.styles.view_of(), options.extra_css)
+    {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
         for i in 0..dom.styles.len() {
@@ -57,8 +64,16 @@ priv fn parse_and_resolve_sheets(
     }
     dom.styles = []
     options.extra_css = ""
-    let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
     (move sheet, viewport_w, viewport_h, content_w, content_h)
+}
+
+priv fn sheets_depend_on_viewport(styles: [str], extra_css: str) -> bool {
+    for i in 0..styles.len() {
+        if css_text_depends_on_viewport(styles[i]) {
+            return true
+        }
+    }
+    css_text_depends_on_viewport(extra_css)
 }
 
 priv fn register_doc_fonts(

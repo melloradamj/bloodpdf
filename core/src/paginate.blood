@@ -564,6 +564,8 @@ priv fn end_page_content_scale(mut cmds: Vec<DrawCommand>, scale: f64) -> () {
     }
 }
 
+// Fixed boxes are laid out against the page area (Chrome's print viewport)
+// and repeat on every page, moved to that page's content origin (ox, oy).
 priv fn paint_fixed_boxes_into(
     mut cmds: Vec<DrawCommand>,
     fixed_boxes: [LayoutBox],
@@ -573,6 +575,8 @@ priv fn paint_fixed_boxes_into(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    ox: f64,
+    oy: f64,
 ) -> () {
     if fixed_boxes.is_empty() {
         return
@@ -581,6 +585,9 @@ priv fn paint_fixed_boxes_into(
     let saved_extras = extras.len()
     for fi in 0..fixed_boxes.len() {
         let fb = clone_box_tree_pools(fixed_boxes[fi], mut run_pool, mut extras)
+        if ox != 0.0 || oy != 0.0 {
+            shift_box_tree_pools(mut fb, ox, oy, mut run_pool, mut extras)
+        }
         paint_box(mut cmds, move fb, style_pool, edge_pool, run_pool, mut extras, fonts, images)
     }
     run_pool.truncate(saved_runs)
@@ -963,6 +970,7 @@ priv fn flush_ready_pages(
         let pw = p.pages[pg_u].spec.width
         let ph = p.pages[pg_u].spec.height
         let boxes = std.mem.take(mut p.pages[pg_u].boxes)
+        order_floats_for_paint(mut boxes, p.style_pool)
         let needs_writer = !direct_sw
             && (p.stream_fixed_needs_writer
                 || box_tree_needs_writer_objects(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32))
@@ -979,6 +987,7 @@ priv fn flush_ready_pages(
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
+                p.pages[pg_u].content_x, p.pages[pg_u].content_y,
             )
             let fb_cmds = std.mem.take(mut p.stream_cmds)
             p.stream_pages[pg_u] = .Some(CompressedPage {
@@ -1062,6 +1071,7 @@ priv fn flush_ready_pages(
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
+                p.pages[pg_u].content_x, p.pages[pg_u].content_y,
             )
             p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
             let empty_links: Vec<LinkAnnotation> = []
@@ -1709,6 +1719,38 @@ priv fn Paginator.place_atomic_slot(mut p: Paginator, mut slot: Option<LayoutBox
     }
 }
 
+// Moves the cursor down by `h`, onto the next pages when it runs past the
+// end of this one (the block size of a box that fragments).
+priv fn Paginator.advance_cursor_sliced(mut p: Paginator, h: f64) -> () {
+    let left = h
+    let guard: u32 = 0u32
+    while left > p.remaining_h() + 0.5 && guard < 100000u32 {
+        left = left - std.f64.max(0.0, p.remaining_h())
+        p.advance_page()
+        guard = guard + 1u32
+    }
+    p.cursor_y = p.cursor_y + left
+    p.page_is_empty = false
+}
+
+// Places a content-less block taller than the space left on the page in
+// slices: its background and borders are drawn on each page it spans
+// (box-decoration-break: slice), the cursor ends below its last slice.
+priv fn Paginator.place_empty_block_sliced(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
+    let .Some(box) = std.mem.take(mut slot) else { return }
+    let box_e = p.edge_pool.edges[box.edges_id.to_u64()]
+    let top_inset = box_e.border.top + box_e.padding.top
+    let bot_inset = box_e.border.bottom + box_e.padding.bottom
+    let start_page = p.cur_page
+    let start_y = p.cursor_y
+    let start_idx = p.pages[start_page.to_u64()].boxes.len()
+    record_box_own_metadata(mut p, box, start_page, p.page_origin_y() + p.cursor_y)
+    p.advance_cursor_sliced(box.rect.h)
+    if has_visible_chrome(box, p.style_pool, p.edge_pool, p.extras.view_of()) {
+        emit_block_container_chrome(mut p, box, x_offset, start_page, start_y, start_idx, top_inset, bot_inset)
+    }
+}
+
 priv fn Paginator.place_abs_slot(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
     if std.mem.take(mut slot) is .Some(box) {
         let page_idx = p.abs_cb_page
@@ -1805,6 +1847,9 @@ priv struct PlaceFrame {
     prev_abs_y: f64
     prev_abs_orig_y: f64
     prev_child_end_y: f64
+    // Layout y of the box's content-box bottom: a set height (or min-height)
+    // taller than the children still takes up its space after them.
+    content_bottom_y: f64
     child_start_ys: Vec<f64>
     child_keep_hs: Vec<f64>
     child_slots: Vec<Option<LayoutBox>>
@@ -1917,6 +1962,10 @@ priv fn Paginator.place_box_iterative(
             if p.cur_page == frame.max_page_idx && frame.max_page_y > p.cursor_y {
                 p.cursor_y = frame.max_page_y
             }
+            let tail = frame.content_bottom_y - frame.prev_child_end_y
+            if tail > 0.5 {
+                p.advance_cursor_sliced(tail)
+            }
             p.abs_cb_page = frame.prev_abs_page
             p.abs_cb_y = frame.prev_abs_y
             p.abs_cb_orig_y = frame.prev_abs_orig_y
@@ -1969,6 +2018,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let flex_dir = FlexDirection.Row
     let box_h = 0.0
     let is_empty_kids = true
+    let box_run_len: u16 = 0u16
+    let is_float_box = false
     let has_col_rules = false
     let has_forced = false
     let all_text = false
@@ -1992,6 +2043,18 @@ priv fn Paginator.try_dispatch_or_push_frame(
             brk_inside = p.style_pool.styles[sid].break_inside
             flex_dir = p.style_pool.styles[sid].flex_direction
             box_h = box.rect.h
+            // In-flow children that overflow a box with a set height still
+            // flow onto the next page in Chrome; measure what they need.
+            if p.style_pool.styles[sid].overflow == Overflow.Visible {
+                for ci in 0..box.children.len() {
+                    let cpos = p.style_pool.styles[box.children[ci].style_id.to_u64()].position
+                    if cpos != Position.Absolute && cpos != Position.Fixed {
+                        box_h = std.f64.max(box_h, box.children[ci].rect.y + box.children[ci].rect.h - box.rect.y)
+                    }
+                }
+            }
+            box_run_len = box.run_len
+            is_float_box = p.style_pool.styles[sid].float != FloatKind.None
             is_empty_kids = box.children.is_empty()
             has_col_rules = box.extra_id != BOX_EXTRA_NONE
                 && box.extra_id.to_u64() < p.extras.len()
@@ -2020,6 +2083,26 @@ priv fn Paginator.try_dispatch_or_push_frame(
     // Fast path: box fits completely on current page with no internal forced breaks
     if !has_forced && box_h <= rem + 0.5 {
         p.place_atomic_slot(mut slot, x_offset)
+        if is_named_participant {
+            p.cur_page_committed = true
+        }
+        p.ensure_page_for_side(brk_after)
+        return false
+    }
+
+    // A block with no content (a band, spacer or `height: 100vh` box) that does
+    // not fit is sliced at the page end like Chrome does, not moved whole.
+    // (Not floats: the paginator places them in the flow, so the content
+    // beside a sliced float would follow it onto the next page.)
+    if is_empty_kids
+        && box_run_len == 0u16
+        && !is_float_box
+        && (kind == BoxKind.Block || kind == BoxKind.Anonymous || kind == BoxKind.Flex || kind == BoxKind.Grid)
+        && brk_inside != BreakValue.Avoid
+        && !has_col_rules
+        && (p.depth + frames.len().to_u32()) < MAX_PAGINATE_DEPTH
+    {
+        p.place_empty_block_sliced(mut slot, x_offset)
         if is_named_participant {
             p.cur_page_committed = true
         }
@@ -2137,6 +2220,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         prev_abs_y
         prev_abs_orig_y
         prev_child_end_y: info.content_rect_y
+        content_bottom_y: info.content_bottom_y
         child_start_ys: move child_start_ys
         child_keep_hs: move child_keep_hs
         child_slots: move child_slots
@@ -2374,6 +2458,7 @@ priv struct BlockContainerInfo {
     is_positioned: bool
     box_rect_y: f64
     content_rect_y: f64
+    content_bottom_y: f64
 }
 
 priv fn extract_block_container_info(
@@ -2389,6 +2474,7 @@ priv fn extract_block_container_info(
         let is_positioned = p.style_pool.styles[box.style_id.to_u64()].position != Position.Static
         let box_rect_y = box.rect.y
         let content_rect_y = box_content_rect(box, p.edge_pool, p.extras.view_of()).y
+        let content_bottom_y = box.rect.y + box.rect.h - bot_inset
         let first_page = p.cur_page
         let first_y = p.page_origin_y() + p.cursor_y
         record_box_own_metadata(mut p, box, first_page, first_y)
@@ -2406,6 +2492,7 @@ priv fn extract_block_container_info(
                 is_positioned
                 box_rect_y
                 content_rect_y
+                content_bottom_y
             },
             move children,
         )
@@ -2420,6 +2507,7 @@ priv fn extract_block_container_info(
                 is_positioned: false
                 box_rect_y: 0.0
                 content_rect_y: 0.0
+                content_bottom_y: 0.0
             },
             [],
         )
@@ -4570,6 +4658,50 @@ priv fn box_z_index(b: LayoutBox, extras: [LayoutExtra]) -> i32 {
     0
 }
 
+// CSS 2.1 Appendix E: in-flow blocks paint their backgrounds before floats,
+// and floats before positioned boxes. Siblings are painted in that order
+// (keeping tree order inside each group) when there is a float among them,
+// so a float is not hidden under the background of a block next to it.
+priv fn order_floats_for_paint(mut boxes: Vec<LayoutBox>, style_pool: StylePool) -> () {
+    let n = boxes.len()
+    if n < 2u64 {
+        return
+    }
+    let any_float = for i in 0..n {
+        let st = style_pool.styles[boxes[i].style_id.to_u64()]
+        if st.float != FloatKind.None && st.position == Position.Static && boxes[i].kind != BoxKind.TextLine {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_float {
+        return
+    }
+    let groups: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let st = style_pool.styles[boxes[i].style_id.to_u64()]
+        let g: u8 = if st.position != Position.Static {
+            2u8
+        } else if st.float != FloatKind.None && boxes[i].kind != BoxKind.TextLine {
+            1u8
+        } else {
+            0u8
+        }
+        groups.push(g)
+    }
+    let slots = wrap_box_slots(std.mem.take(mut boxes))
+    for g in 0u8..3u8 {
+        for i in 0..n {
+            if groups[i] == g {
+                if std.mem.take(mut slots[i]) is .Some(b) {
+                    boxes.push(move b)
+                }
+            }
+        }
+    }
+}
+
 priv fn push_children_z_ordered_tasks(
     mut stack: Vec<PaintTask>,
     move children: Vec<LayoutBox>,
@@ -4904,6 +5036,7 @@ priv fn run_paint_stack(
                     outline: style_pool.styles[sid].outline
                     outline_offset: style_pool.styles[sid].outline_offset
                 })
+                order_floats_for_paint(mut kids, style_pool)
                 push_children_z_ordered_tasks(mut stack, move kids, extras.view_of(), depth + 1u32)
             }
             PaintTask.Exit {
@@ -5007,7 +5140,9 @@ priv fn paint_children_z_ordered(
     images: [DecodedImage],
 ) -> () {
     let stack: Vec<PaintTask> = []
-    push_children_z_ordered_tasks(mut stack, move children, extras.view_of(), 0u32)
+    let kids = move children
+    order_floats_for_paint(mut kids, style_pool)
+    push_children_z_ordered_tasks(mut stack, move kids, extras.view_of(), 0u32)
     run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
 }
 
@@ -5510,6 +5645,8 @@ priv fn paint_single_page_builder(
 ) -> (f64, f64) {
     let pw = pb.spec.width
     let ph = pb.spec.height
+    let fixed_ox = pb.content_x
+    let fixed_oy = pb.content_y
 
     // Optional @page background fill + propagated <body> canvas background
     paint_page_bg(mut cmds, pb, canvas_bg)
@@ -5517,12 +5654,14 @@ priv fn paint_single_page_builder(
     let pg_scale = pb.scale
 
     // Paint page flow boxes in z-index order (moves boxes & text runs with 0 clones!)
-    paint_children_z_ordered(mut cmds, move pb.boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    let page_boxes = move pb.boxes
+    order_floats_for_paint(mut page_boxes, style_pool)
+    paint_children_z_ordered(mut cmds, move page_boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images)
     end_page_content_scale(mut cmds, pg_scale)
 
-    // Paint position: fixed elements in page-box coordinates on EVERY page
+    // Paint position: fixed elements on EVERY page, against its page area
     paint_fixed_boxes_into(
-        mut cmds, fixed_boxes, style_pool, edge_pool, mut run_pool, mut extras, fonts, images,
+        mut cmds, fixed_boxes, style_pool, edge_pool, mut run_pool, mut extras, fonts, images, fixed_ox, fixed_oy,
     )
 
     // Paint @page margin boxes with live counter(page), counter(pages), and string() values

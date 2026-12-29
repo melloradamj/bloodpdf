@@ -756,7 +756,7 @@ test "paginate multi-page css grid keeps horizontal bands intact across page bre
 // 7. Wave 2 Paged Media & Visuals Conformance Tests
 // ============================================================================
 
-test "paginate wave2 position fixed renders in page-box coordinates without margin shift" {
+test "paginate wave2 position fixed renders against the page area on every page" {
     let html = """
     <html><head><style>
       @page { size: A4; margin: 60pt; }
@@ -772,9 +772,10 @@ test "paginate wave2 position fixed renders in page-box coordinates without marg
     assert out.pages.len() == 2u64
     let .Some(f0) = pt_page_find_text_run(out.pages[0], "EDGE-FIXED") else { assert false; return }
     let .Some(f1) = pt_page_find_text_run(out.pages[1], "EDGE-FIXED") else { assert false; return }
-    // Fixed element MUST be at page-box x=15pt (NOT 60 + 15 = 75pt!) and y near 10+ascent (~17pt, NOT 77pt!)
-    assert pt_approx(f0.x, 15.0, 0.5)
-    assert f0.y >= 10.0 && f0.y <= 25.0
+    // Chrome prints fixed boxes against the page area (its print viewport):
+    // x = 60 + 15pt, y near 60 + 10pt + ascent.
+    assert pt_approx(f0.x, 75.0, 0.5)
+    assert f0.y >= 70.0 && f0.y <= 85.0
     assert pt_approx(f0.x, f1.x, 0.1) && pt_approx(f0.y, f1.y, 0.1)
 }
 
@@ -1452,3 +1453,91 @@ test "gh12 break-inside avoid pushes tall row to fresh page before splitting and
 
 
 
+
+test "paginate a content-less or set-height block taller than the page space continues on the next page" {
+    let html = """
+    <html><head><style>
+      @page { size: A4; margin: 0; }
+      body { margin: 0; }
+    </style></head><body>
+      <div style="height: 1000pt; background: #ff0000"></div>
+      <p style="margin: 0">AFTER-EMPTY</p>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let .Some(a) = pt_page_find_text_run(out.pages[1], "AFTER-EMPTY") else { assert false; return }
+    // 1000 - 841.89 = ~158pt of the block are on page 2, before the text
+    assert a.y > 150.0 && a.y < 180.0
+
+    let html2 = """
+    <html><head><style>
+      @page { size: A4; margin: 0; }
+      body { margin: 0; }
+    </style></head><body>
+      <div style="height: 1000pt"><p style="margin: 0">INSIDE</p></div>
+      <p style="margin: 0">AFTER-SET</p>
+    </body></html>
+    """
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert out2.pages.len() == 2u64
+    let .Some(b) = pt_page_find_text_run(out2.pages[1], "AFTER-SET") else { assert false; return }
+    assert b.y > 150.0 && b.y < 180.0
+}
+
+priv fn pt_fill_index(page: PageDisplayList, r: u8, g: u8, b: u8) -> i64 {
+    let i: i64 = 0
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { color, .. } => {
+                if color.r == r && color.g == g && color.b == b {
+                    return i
+                }
+            }
+            _ => ()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+test "paginate floats paint over the backgrounds of blocks beside them" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .f { float: left; width: 50pt; height: 50pt; background: #ff0000; }
+      .b { background: #0000ff; height: 30pt; }
+      .w .b { background: #00ff00; }
+    </style></head><body>
+      <div class="f"></div><div class="b"></div>
+      <div class="w"><div class="f" style="background: #ffff00"></div><div class="b"></div></div>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let red = pt_fill_index(out.pages[0], 255u8, 0u8, 0u8)
+    let blue = pt_fill_index(out.pages[0], 0u8, 0u8, 255u8)
+    let yellow = pt_fill_index(out.pages[0], 255u8, 255u8, 0u8)
+    let green = pt_fill_index(out.pages[0], 0u8, 255u8, 0u8)
+    assert red >= 0 && blue >= 0 && yellow >= 0 && green >= 0
+    assert red > blue
+    assert yellow > green
+}
+
+test "paginate content overflowing a set-height box at the page end continues on the next page" {
+    let html = """
+    <html><head><style>
+      @page { size: A4; margin: 0; }
+      html, body { margin: 0; height: 100%; }
+      .label { height: 100%; display: flex; flex-direction: column; }
+      .grow { flex: 1; }
+      .big { height: 835pt; }
+    </style></head><body>
+      <div class="label"><div class="grow"><div class="big"></div><p style="margin: 0">MIDDLE</p></div><p style="margin: 0">BOTTOM-OVERFLOW</p></div>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    // .grow keeps its content height (min-height: auto), so BOTTOM-OVERFLOW
+    // falls below the page: Chrome prints it on page 2 instead of losing it
+    assert out.pages.len() == 2u64
+    assert pt_page_find_text_run(out.pages[1], "BOTTOM-OVERFLOW") is .Some(_)
+}

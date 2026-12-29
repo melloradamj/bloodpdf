@@ -6131,7 +6131,11 @@ priv struct BlockFrame {
     pending_prevent_top_collapse: bool
     pending_float_extra_x: f64
     pending_float_min_y: f64
+    pending_clear_y: f64
     escaped_floats: Vec<FloatExclusion>
+    // Float boxes in children_boxes: they do not separate a parent's top
+    // margin from its first in-flow child's (CSS 2.1 §8.3.1).
+    float_boxes: u64
 }
 
 priv fn is_plain_block_element(state: LayoutState, node_id: u32) -> bool {
@@ -6168,6 +6172,7 @@ priv fn finish_block_child(
     prevent_top_collapse: bool,
     float_extra_x: f64,
     float_min_y: f64,
+    clear_y: f64,
 ) -> () {
     if float_min_y > f.cursor_y {
         f.cursor_y = float_min_y
@@ -6202,7 +6207,30 @@ priv fn finish_block_child(
         && cs.height.is_auto()
         && cs.min_height.resolve(f.setup.child_avail_h) <= 0.0
 
-    if child_is_self_collapsing {
+    // CSS 2.1 §9.5.2: clearance is introduced only when the block's
+    // hypothetical top border edge (margins collapsed as if `clear: none`)
+    // is above the floats' bottom; the border edge then sits exactly at the
+    // floats' bottom, and the top margin no longer collapses with the
+    // previous sibling's bottom margin or the parent's top margin.
+    let hyp_mt = if child_is_self_collapsing { collapse_margins(mt, mb) } else { mt }
+    let hyp_adv = if f.has_prev_block {
+        collapse_margins(f.prev_margin_bottom, hyp_mt)
+    } else if prevent_top_collapse {
+        hyp_mt
+    } else {
+        0.0
+    }
+    let has_clearance = clear_y > f.cursor_y + hyp_adv + 0.001
+    if has_clearance {
+        let child_x = f.setup.content_x + float_extra_x + ml
+        let dx = child_x - f.children_boxes[last_idx].rect.x
+        let dy = clear_y - f.children_boxes[last_idx].rect.y
+        shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
+        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, f.setup.child_avail_h)
+        f.cursor_y = clear_y + f.children_boxes[last_idx].rect.h
+        f.has_prev_block = true
+        f.prev_margin_bottom = if child_is_self_collapsing { hyp_mt } else { mb }
+    } else if child_is_self_collapsing {
         let self_m = collapse_margins(mt, mb)
         let child_x = f.setup.content_x + float_extra_x + ml
         let dx = child_x - f.children_boxes[last_idx].rect.x
@@ -6397,7 +6425,9 @@ priv fn push_block_frame_or_leaf(
         pending_prevent_top_collapse: false
         pending_float_extra_x: 0.0
         pending_float_min_y: 0.0
+        pending_clear_y: NO_CLEARANCE
         escaped_floats: []
+        float_boxes: 0u64
     })
 }
 
@@ -6412,6 +6442,7 @@ priv fn prepare_block_child_floats(
     prev_margin_bottom: f64,
     prevent_top_collapse: bool,
     active_floats: [FloatExclusion],
+    clear_y: f64,
 ) -> (f64, f64, f64, Vec<FloatExclusion>) {
     let cn = state.dom.nodes[cid.to_u64()]
     let ctag = state.dom.node_tag(cid)
@@ -6437,7 +6468,7 @@ priv fn prepare_block_child_floats(
     } else {
         0.0
     }
-    let est_y = cursor_y + est_y_adv
+    let est_y = std.f64.max(cursor_y + est_y_adv, clear_y)
 
     if is_bfc_child {
         let (bl, br) = float_band_edges(active_floats, content_x, flow_w, est_y, est_y + 12.0)
@@ -6651,11 +6682,87 @@ priv fn split_inline_after_block(
     }
 }
 
-priv fn apply_block_clear_floats(mut frame: BlockFrame, cs_clear: ClearKind) -> () {
-    if cs_clear == ClearKind.None || frame.active_floats.is_empty() {
+priv const NO_CLEARANCE: f64 = -1.0e18
+
+// The clearfix pattern `::after { content: ""; display: table; clear: both }`:
+// a block-level ::after with `clear` moves below the floats before it, so
+// the parent's height takes them in (CSS 2.1 §9.5.2).
+priv fn apply_after_pseudo_clearance(mut state: LayoutState, mut fonts: FontRegistry, mut frame: BlockFrame, f_sid: u32) -> () {
+    let .Some(ps_sid) = get_after_style_id(state.styled, frame.node_id) else { return }
+    let ps = state.styled.pool.styles[ps_sid.to_u64()]
+    if !ps.has_content
+        || ps.clear == ClearKind.None
+        || ps.display == Display.None
+        || is_inline_level_display(ps.display)
+        || ps.float != FloatKind.None
+        || ps.position == Position.Absolute
+        || ps.position == Position.Fixed
+    {
         return
     }
-    let cleared_y = frame.cursor_y
+    let clear_kind = ps.clear
+    flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
+    let clear_y = block_clear_y(frame, clear_kind)
+    let hyp_y = if frame.has_prev_block { frame.cursor_y + frame.prev_margin_bottom } else { frame.cursor_y }
+    if clear_y > hyp_y + 0.001 {
+        frame.cursor_y = clear_y
+        frame.has_prev_block = false
+        frame.prev_margin_bottom = 0.0
+    }
+}
+
+// The top margin that the first in-flow block from `start_id` on (skipping
+// floats, out-of-flow boxes and white space) carries up through margin
+// collapsing (CSS 2.1 §8.3.1): its own top margin collapsed with that of its
+// own first child, while no border, padding or new formatting context stands
+// between them. 0 when inline content comes first.
+priv fn first_inflow_collapsed_margin_top(state: LayoutState, start_id: u32, cb_w: f64, depth: u32) -> f64 {
+    let cid = start_id
+    while cid != DOM_NONE && depth < 8u32 {
+        let n = state.dom.nodes[cid.to_u64()]
+        if n.kind == NodeKind.Text {
+            if !is_ascii_whitespace_only(state.dom.node_text(cid)) {
+                return 0.0
+            }
+            cid = state.dom.next_sibling(cid)
+            continue
+        }
+        if n.kind != NodeKind.Element || is_skipped_tag(state.dom.node_tag(cid)) {
+            cid = state.dom.next_sibling(cid)
+            continue
+        }
+        let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+        if cs.display == Display.None
+            || cs.position == Position.Absolute
+            || cs.position == Position.Fixed
+            || cs.float != FloatKind.None
+        {
+            cid = state.dom.next_sibling(cid)
+            continue
+        }
+        if is_inline_level_display(cs.display) {
+            return 0.0
+        }
+        let mt = if cs.margin_top.is_auto() { 0.0 } else { cs.margin_top.resolve(cb_w) }
+        let pad = resolve_padding(cs, cb_w)
+        let bdr = resolve_border(cs)
+        if cs.display != Display.Block || cs.overflow != Overflow.Visible || pad.top > 0.0 || bdr.top > 0.0 {
+            return mt
+        }
+        return collapse_margins(mt, first_inflow_collapsed_margin_top(state, state.dom.first_child(cid), cb_w, depth + 1u32))
+    }
+    0.0
+}
+
+// CSS 2.1 §9.5.2: the y the border edge of a block with `clear` must reach
+// (the bottom outer edge of the lowest float it clears), or NO_CLEARANCE.
+// Whether clearance is introduced depends on the block's hypothetical
+// position, known only once its collapsed top margin is (finish_block_child).
+priv fn block_clear_y(frame: BlockFrame, cs_clear: ClearKind) -> f64 {
+    let cleared_y = NO_CLEARANCE
+    if cs_clear == ClearKind.None {
+        return cleared_y
+    }
     for fi in 0..frame.active_floats.len() {
         let fl = frame.active_floats[fi]
         if cs_clear == ClearKind.Both
@@ -6665,11 +6772,7 @@ priv fn apply_block_clear_floats(mut frame: BlockFrame, cs_clear: ClearKind) -> 
             cleared_y = std.f64.max(cleared_y, fl.rect.y + fl.rect.h)
         }
     }
-    if cleared_y > frame.cursor_y {
-        frame.cursor_y = cleared_y
-        frame.has_prev_block = false
-        frame.prev_margin_bottom = 0.0
-    }
+    cleared_y
 }
 
 priv fn layout_block_handle_oof_or_float(
@@ -6693,11 +6796,26 @@ priv fn layout_block_handle_oof_or_float(
     }
     if cs_float != FloatKind.None {
         flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, false)
-        let cy_now = frame.cursor_y
+        // A float sits below the bottom margins collapsed so far (Chrome's
+        // margin strut); a later sibling's top margin does not move it.
+        let cy_now = if frame.has_prev_block { frame.cursor_y + frame.prev_margin_bottom } else { frame.cursor_y }
+        // <body> is laid out as the root here, so its first in-flow child's top
+        // margin stays inside it instead of collapsing through it as in Chrome
+        // (where the body box itself moves down). A float met before that child
+        // sits at the body's top, i.e. level with the child's top border edge.
+        if frame.children_boxes.len() == frame.float_boxes
+            && !frame.has_prev_block
+            && frame.setup.pad.top == 0.0
+            && frame.setup.border.top == 0.0
+            && state.dom.node_tag_is(frame.node_id, "body")
+        {
+            cy_now = cy_now + std.f64.max(0.0, first_inflow_collapsed_margin_top(state, state.dom.next_sibling(cid), frame.setup.flow_w, 0u32))
+        }
         layout_block_float_child(
             mut state, mut fonts, cid, cs_float, cs_clear, frame.setup.content_x, frame.setup.flow_w,
             frame.setup.child_avail_h, cy_now, href, mut frame.active_floats, mut frame.children_boxes,
         )
+        frame.float_boxes = frame.float_boxes + 1u64
         return true
     }
     false
@@ -6791,8 +6909,8 @@ priv fn layout_split_inline_node(
         flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, true)
         split_inline_after_block(mut state, sid, has_chrome, mut cur_sid, mut cur_chrome, mut seen_block)
 
-        apply_block_clear_floats(mut frame, cs_clear)
-        let prevent_top_collapse = !frame.children_boxes.is_empty() || frame.setup.has_top_collapse_barrier
+        let clear_y = block_clear_y(frame, cs_clear)
+        let prevent_top_collapse = frame.children_boxes.len() > frame.float_boxes || frame.setup.has_top_collapse_barrier
         let child_w = frame.setup.flow_w
         let float_extra_x = 0.0
         let float_min_y = frame.cursor_y
@@ -6801,7 +6919,7 @@ priv fn layout_split_inline_node(
             let (cw_f, fx, fy, fls) = prepare_block_child_floats(
                 state, cid, cs_disp, frame.setup.content_x, frame.setup.flow_w, frame.cursor_y,
                 frame.has_prev_block, frame.prev_margin_bottom, prevent_top_collapse,
-                frame.active_floats.view_of(),
+                frame.active_floats.view_of(), clear_y,
             )
             child_w = cw_f
             float_extra_x = fx
@@ -6811,7 +6929,7 @@ priv fn layout_split_inline_node(
         layout_element_into_floats(
             mut state, mut fonts, cid, child_w, frame.setup.child_avail_h, href, .None, move tr_fl, mut frame.children_boxes,
         )
-        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y)
+        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y, clear_y)
         seg_start = frame.pending_inline.len()
         cid = state.dom.next_sibling(cid)
     }
@@ -6916,8 +7034,8 @@ priv fn layout_block_step_children(
 
         flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
 
-        apply_block_clear_floats(mut frame, cs_clear)
-        let prevent_top_collapse = !frame.children_boxes.is_empty() || frame.setup.has_top_collapse_barrier
+        let clear_y = block_clear_y(frame, cs_clear)
+        let prevent_top_collapse = frame.children_boxes.len() > frame.float_boxes || frame.setup.has_top_collapse_barrier
         let child_w = frame.setup.flow_w
         let float_extra_x = 0.0
         let float_min_y = frame.cursor_y
@@ -6926,7 +7044,7 @@ priv fn layout_block_step_children(
             let (cw_f, fx, fy, tr_fl) = prepare_block_child_floats(
                 state, cid, cs_disp, frame.setup.content_x, frame.setup.flow_w, frame.cursor_y,
                 frame.has_prev_block, frame.prev_margin_bottom, prevent_top_collapse,
-                frame.active_floats.view_of(),
+                frame.active_floats.view_of(), clear_y,
             )
             child_w = cw_f
             float_extra_x = fx
@@ -6947,6 +7065,7 @@ priv fn layout_block_step_children(
             frame.pending_prevent_top_collapse = prevent_top_collapse
             frame.pending_float_extra_x = float_extra_x
             frame.pending_float_min_y = float_min_y
+            frame.pending_clear_y = clear_y
             return .Some((cid, eff_w, eff_h, frame.href.clone(), move child_floats))
         }
         let saved_d = state.layout_depth
@@ -6966,7 +7085,7 @@ priv fn layout_block_step_children(
             state.allow_lazy_table_here = saved_lazy
         }
         state.layout_depth = saved_d
-        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y)
+        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y, clear_y)
     }
     .None
 }
@@ -7003,7 +7122,8 @@ priv fn layout_block_push_into(
             let pprev = frame.pending_prevent_top_collapse
             let pfx = frame.pending_float_extra_x
             let pfy = frame.pending_float_min_y
-            finish_block_child(mut state, mut fonts, mut frame, pcid, pdisp, pprev, pfx, pfy)
+            let pcy = frame.pending_clear_y
+            finish_block_child(mut state, mut fonts, mut frame, pcid, pdisp, pprev, pfx, pfy, pcy)
             if !frame.escaped_floats.is_empty() {
                 let escaped = std.mem.take(mut frame.escaped_floats)
                 if !frame.children_boxes.is_empty() {
@@ -7032,6 +7152,7 @@ priv fn layout_block_push_into(
 
         // All children of `frame` are finished — finalize!
         if frame.setup.has_after {
+            apply_after_pseudo_clearance(mut state, mut fonts, mut frame, f_sid)
             layout_block_push_pseudo_by_id(
                 mut state, mut fonts, frame.node_id, false, frame.href, frame.setup.content_x, frame.setup.flow_w, frame.setup.child_avail_h,
                 mut frame.cursor_y, mut frame.pending_inline, mut frame.children_boxes, frame.active_floats.view_of(),
@@ -7098,7 +7219,13 @@ priv struct FlexItemInfo {
     style_id: u32
     order: i32
     dom_index: u64
+    // Flex base size (CSS Flexbox §9.2.3), not clamped by min/max.
     base_main: f64
+    // Hypothetical main size: the base size clamped by min/max sizes.
+    hyp_main: f64
+    // Padding and border on the main axis: shrinking is weighted by the
+    // inner (content-box) flex base size (CSS Flexbox §9.7 step 4c).
+    main_chrome: f64
     target_main: f64
     min_main: f64
     max_main: f64
@@ -7322,6 +7449,31 @@ priv fn flex_cross_offset(
     }
 }
 
+// Gives `node_id` a style whose size on one axis (preferred, min and max) is
+// auto, so measuring or laying it out yields its content size, as the flex
+// automatic minimum size needs (CSS Flexbox §4.5). Returns the style to put
+// back with restore_node_style.
+priv fn swap_in_auto_size_style(mut state: LayoutState, node_id: u32, horizontal: bool) -> u32 {
+    let old = state.styled.node_style_id(node_id)
+    let ms = state.styled.pool.get(old)
+    if horizontal {
+        ms.width = Length.auto()
+        ms.min_width = Length.auto()
+        ms.max_width = Length.none()
+    } else {
+        ms.height = Length.auto()
+        ms.min_height = Length.auto()
+        ms.max_height = Length.none()
+    }
+    let nsid = state.styled.pool.intern(move ms)
+    state.styled.node_style[node_id.to_u64()] = nsid
+    old
+}
+
+priv fn restore_node_style(mut state: LayoutState, node_id: u32, sid: u32) -> () {
+    state.styled.node_style[node_id.to_u64()] = sid
+}
+
 priv fn layout_flex_box_impl(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -7387,6 +7539,8 @@ priv fn layout_flex_box_impl(
             let iw = measure_text_intrinsic(fonts, ctxt, st_now)
             let tfid = fonts.resolve(st_now.font_family, st_now.font_weight, st_now.font_style)
             let base = if is_row { iw.max_w } else { resolve_line_height_for_font(fonts, tfid, st_now) }
+            // min-width: auto of an anonymous item is its min-content width.
+            let anon_min = if is_row { std.f64.min(iw.min_w, base) } else { 0.0 }
             items.push(FlexItemInfo {
                 node_id: cid
                 is_anon_text: true
@@ -7395,8 +7549,10 @@ priv fn layout_flex_box_impl(
                 order: 0
                 dom_index: dom_idx
                 base_main: base
+                hyp_main: std.f64.max(base, anon_min)
+                main_chrome: 0.0
                 target_main: base
-                min_main: 0.0
+                min_main: anon_min
                 max_main: 1.0e9
                 margin_main_start: 0.0
                 margin_main_end: 0.0
@@ -7467,52 +7623,97 @@ priv fn layout_flex_box_impl(
                 measure_node_intrinsic(state, fonts, cid, 0u32)
             }
             let intrinsic_outer = std.f64.max(0.0, iw.max_w - std.f64.max(0.0, cm.left) - std.f64.max(0.0, cm.right))
+            let specified_w: Option<f64> = if cs.width.resolve_opt(cw) is .Some(w_v) {
+                .Some(if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(w_v, h_ch) } else { w_v + h_ch })
+            } else {
+                .None
+            }
             if cs.flex_basis.resolve_opt(cw) is .Some(fb_v) {
                 base_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(fb_v, h_ch) } else { fb_v + h_ch }
-            } else if cs.width.resolve_opt(cw) is .Some(w_v) {
-                base_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(w_v, h_ch) } else { w_v + h_ch }
+            } else if specified_w is .Some(sw) {
+                base_main = sw
             } else {
-                base_main = std.f64.min(intrinsic_outer, cw)
+                // flex-basis: content sizes the item at its max-content width,
+                // even when that is wider than the container.
+                base_main = intrinsic_outer
+            }
+            if cs.max_width.resolve_opt(cw) is .Some(mx) {
+                max_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(mx, h_ch) } else { mx + h_ch }
             }
             if cs.min_width.resolve_opt(cw) is .Some(mn) {
                 min_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(mn, h_ch) } else { mn + h_ch }
             } else if cs.overflow != Overflow.Visible || is_svg_tag(ctag, cn.is_svg) {
                 min_main = h_ch
             } else {
-                min_main = std.f64.max(h_ch, std.f64.min(std.f64.max(0.0, iw.min_w - std.f64.max(0.0, cm.left) - std.f64.max(0.0, cm.right)), base_main))
+                // min-width: auto (CSS Flexbox §4.5): the content size suggestion
+                // (min-content width), or the specified width if smaller, never
+                // above the max-width.
+                // An item's own width would stand in for its content's width.
+                let content_iw = if specified_w.is_some() && !state.dom.node_tag_is(cid, "img") {
+                    let saved_sid = swap_in_auto_size_style(mut state, cid, true)
+                    let ciw = measure_node_intrinsic(state, fonts, cid, 0u32)
+                    restore_node_style(mut state, cid, saved_sid)
+                    ciw
+                } else {
+                    iw
+                }
+                let content_min = std.f64.max(0.0, content_iw.min_w - std.f64.max(0.0, cm.left) - std.f64.max(0.0, cm.right))
+                let sugg = if specified_w is .Some(sw) { std.f64.min(content_min, sw) } else { content_min }
+                min_main = std.f64.max(h_ch, std.f64.min(sugg, max_main))
             }
-            if cs.max_width.resolve_opt(cw) is .Some(mx) {
-                max_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(mx, h_ch) } else { mx + h_ch }
-            }
-            base_main = std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
         } else {
             let cs_box_sizing = cs.box_sizing
             let cs_fb_opt = cs.flex_basis.resolve_opt(child_avail_h)
             let cs_h_opt = cs.height.resolve_opt(child_avail_h)
             let cs_min_h_opt = cs.min_height.resolve_opt(child_avail_h)
             let cs_max_h_opt = cs.max_height.resolve_opt(child_avail_h)
+            let cs_overflow = cs.overflow
+            // min-height: auto raises a flex-basis below the content height
+            // (the hypothetical size), and stops shrinking when the container's
+            // height is definite; a set height alone is never below it.
+            let needs_auto_min = cs_min_h_opt.is_none()
+                && cs_overflow == Overflow.Visible
+                && (cs_fb_opt.is_some() || definite_ch.is_some() || cs_h_opt.is_none())
+            let content_h = -1.0
             if cs_fb_opt is .Some(fb_v) {
                 base_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(fb_v, v_ch) } else { fb_v + v_ch }
             } else if cs_h_opt is .Some(h_v) {
                 base_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(h_v, v_ch) } else { h_v + v_ch }
-            } else {
-                // Measure-only pass: restore CSS counters after it, or the real
-                // layout below counts every counter-increment a second time.
+            }
+            if (cs_fb_opt.is_none() && cs_h_opt.is_none()) || needs_auto_min {
+                // Measure-only pass (with height auto: the content height):
+                // restore CSS counters after it, or the real layout below
+                // counts every counter-increment a second time.
                 let saved_counters = state.counters.clone()
                 let saved_cdepth = state.counter_depth
+                let saved_sid = swap_in_auto_size_style(mut state, cid, false)
                 let probe = layout_element(mut state, mut fonts, cid, cw, child_avail_h, href, .None)
+                restore_node_style(mut state, cid, saved_sid)
                 state.counters = move saved_counters
                 state.counter_depth = saved_cdepth
-                base_main = probe.rect.h
-            }
-            if cs_min_h_opt is .Some(mn) {
-                min_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mn, v_ch) } else { mn + v_ch }
+                content_h = probe.rect.h
+                if cs_fb_opt.is_none() && cs_h_opt.is_none() {
+                    // With no height, min/max-height clamp it below (hyp_main).
+                    base_main = probe.rect.h
+                }
             }
             if cs_max_h_opt is .Some(mx) {
                 max_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mx, v_ch) } else { mx + v_ch }
             }
-            base_main = std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
+            if cs_min_h_opt is .Some(mn) {
+                min_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mn, v_ch) } else { mn + v_ch }
+            } else if needs_auto_min && content_h >= 0.0 {
+                // min-height: auto: the content height, or the specified height
+                // if smaller, never above the max-height.
+                let spec_h = if cs_h_opt is .Some(h_v) {
+                    if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(h_v, v_ch) } else { h_v + v_ch }
+                } else {
+                    content_h
+                }
+                min_main = std.f64.max(v_ch, std.f64.min(std.f64.min(content_h, spec_h), max_main))
+            }
         }
+        let hyp_main = std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
 
         items.push(FlexItemInfo {
             node_id: cid
@@ -7522,7 +7723,9 @@ priv fn layout_flex_box_impl(
             order: cs_order
             dom_index: dom_idx
             base_main
-            target_main: base_main
+            hyp_main
+            main_chrome: if is_row { h_ch } else { v_ch }
+            target_main: hyp_main
             min_main
             max_main
             margin_main_start: m_start
@@ -7559,7 +7762,7 @@ priv fn layout_flex_box_impl(
             let ls: u64 = 0
             let used = 0.0
             for i in 0..n_items {
-                let item_outer = items[i].base_main + items[i].margin_main_start + items[i].margin_main_end
+                let item_outer = items[i].hyp_main + items[i].margin_main_start + items[i].margin_main_end
                 let gap = if i > ls { main_gap } else { 0.0 }
                 if i > ls && used + gap + item_outer > main_avail + 0.5 {
                     flex_lines.push((ls, i))
@@ -7599,16 +7802,21 @@ priv fn layout_flex_box_impl(
         let count = le - ls
         let total_gaps = if count > 1u64 { main_gap * (count - 1u64).to_f64() } else { 0.0 }
 
+        // CSS Flexbox §9.7: grow or shrink from the hypothetical main sizes;
+        // items with a zero factor, or whose base size is already past their
+        // hypothetical size in that direction, are frozen at it.
         let init_sum = total_gaps
         for i in ls..le {
-            items[i].target_main = items[i].base_main
+            items[i].target_main = items[i].hyp_main
             items[i].frozen = false
-            init_sum = init_sum + items[i].base_main + items[i].margin_main_start + items[i].margin_main_end
+            init_sum = init_sum + items[i].hyp_main + items[i].margin_main_start + items[i].margin_main_end
         }
         let growing = (main_avail - init_sum) > 0.01
 
         for i in ls..le {
-            if (growing && items[i].flex_grow <= 0.0) || (!growing && items[i].flex_shrink <= 0.0) {
+            if (growing && (items[i].flex_grow <= 0.0 || items[i].base_main > items[i].hyp_main + 0.001))
+                || (!growing && (items[i].flex_shrink <= 0.0 || items[i].base_main < items[i].hyp_main - 0.001))
+            {
                 items[i].frozen = true
             }
         }
@@ -7630,7 +7838,7 @@ priv fn layout_flex_box_impl(
                         sum_unfrozen_base = sum_unfrozen_base + items[i].base_main + m_sum
                         sum_grow = sum_grow + items[i].flex_grow
                         sum_shrink = sum_shrink + items[i].flex_shrink
-                        sum_scaled_shrink = sum_scaled_shrink + items[i].flex_shrink * std.f64.max(items[i].base_main, 1.0)
+                        sum_scaled_shrink = sum_scaled_shrink + items[i].flex_shrink * std.f64.max(items[i].base_main - items[i].main_chrome, 1.0)
                     }
                 }
                 if unfrozen_cnt == 0u64 {
@@ -7656,7 +7864,7 @@ priv fn layout_flex_box_impl(
                     let eff_def = if sum_shrink < 1.0 { (-rem_free) * sum_shrink } else { -rem_free }
                     for i in ls..le {
                         if !items[i].frozen {
-                            let weight = items[i].flex_shrink * std.f64.max(items[i].base_main, 1.0)
+                            let weight = items[i].flex_shrink * std.f64.max(items[i].base_main - items[i].main_chrome, 1.0)
                             let raw = items[i].base_main - eff_def * (weight / sum_scaled_shrink)
                             let clamped = std.f64.clamp(raw, items[i].min_main, std.f64.max(items[i].min_main, items[i].max_main))
                             items[i].target_main = clamped
@@ -11578,6 +11786,133 @@ priv fn layout_element(
 }
 
 // ============================================================================
+// position: sticky
+// ============================================================================
+//
+// Chrome prints a sticky box where it would be with every scroll container
+// scrolled to its start (CSS Positioned Layout 3 §3.4): the box moves by the
+// least amount that puts it `top`/`left` inside its nearest scrollport (the
+// content box of the nearest ancestor with `overflow` other than visible, else
+// the viewport, whose origin is the top-left of the first page area), or, in a
+// scroll container, also `bottom`/`right` inside it, without leaving its
+// containing block's content box. It moves only visually, like a relatively
+// positioned box. `bottom`/`right` against the viewport are not applied: in
+// Chrome they depend on the browser window's size, not on the page.
+
+priv fn apply_sticky_offsets(mut state: LayoutState, mut root: LayoutBox, viewport_h: f64) -> () {
+    let any_sticky = for i in 0..state.styled.pool.styles.len() {
+        if state.styled.pool.styles[i].position == Position.Sticky {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_sticky {
+        return
+    }
+    // Where the paginator puts the root's content on page 1 (see the root
+    // placement in paginate): body's top margin collapses with the gap above
+    // its first in-flow child when nothing separates them.
+    let e = state.edges.edges[root.edges_id.to_u64()]
+    let root_mt = if e.margin.top > 0.0 && e.margin.top < viewport_h * 0.5 { e.margin.top } else { 0.0 }
+    let content = box_content_rect(root, state.edges, state.extras.view_of())
+    let vp_top = if e.border.top == 0.0 && e.padding.top == 0.0 {
+        let gap0 = for i in 0..root.children.len() {
+            let cp = state.styled.pool.styles[root.children[i].style_id.to_u64()].position
+            if cp != Position.Absolute && cp != Position.Fixed {
+                break root.children[i].rect.y - content.y
+            }
+        } else {
+            0.0
+        }
+        let first_top = if gap0 >= 0.0 { std.f64.max(root_mt, gap0) } else { std.f64.max(0.0, root_mt + gap0) }
+        content.y - (first_top - gap0)
+    } else {
+        root.rect.y - root_mt
+    }
+    let vp = Rect { x: root.rect.x - e.margin.left, y: vp_top, w: state.viewport_w, h: viewport_h }
+    sticky_walk(mut state, mut root, content, vp, true, 0u32)
+}
+
+priv fn box_kind_is_formatting_parent(k: BoxKind) -> bool {
+    k != BoxKind.TextLine
+        && k != BoxKind.Inline
+        && k != BoxKind.Anonymous
+        && k != BoxKind.TableRow
+        && k != BoxKind.TableHeaderGroup
+        && k != BoxKind.TableBodyGroup
+        && k != BoxKind.TableFooterGroup
+}
+
+priv fn sticky_walk(mut state: LayoutState, mut b: LayoutBox, cb: Rect, sp: Rect, sp_is_viewport: bool, depth: u32) -> () {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return
+    }
+    // The containing block of a sticky box is its nearest block container;
+    // table parts are constrained by the table.
+    let child_cb = if box_kind_is_formatting_parent(b.kind) {
+        box_content_rect(b, state.edges, state.extras.view_of())
+    } else {
+        cb
+    }
+    for i in 0..b.children.len() {
+        let c_sid = b.children[i].style_id
+        let c_kind = b.children[i].kind
+        let st = state.styled.pool.styles[c_sid.to_u64()]
+        let is_element_box = c_kind != BoxKind.TextLine && c_kind != BoxKind.Inline && c_kind != BoxKind.Anonymous && c_sid != b.style_id
+        if st.position == Position.Sticky && is_element_box {
+            let (dx, dy) = sticky_offset(state, b.children[i], st, child_cb, sp, sp_is_viewport)
+            if dx != 0.0 || dy != 0.0 {
+                shift_box_tree(mut state, mut b.children[i], dx, dy)
+            }
+        }
+        if st.overflow != Overflow.Visible && is_element_box {
+            // Blink insets the scrollport by the scroll container's padding.
+            let port = box_content_rect(b.children[i], state.edges, state.extras.view_of())
+            sticky_walk(mut state, mut b.children[i], child_cb, port, false, depth + 1u32)
+        } else {
+            sticky_walk(mut state, mut b.children[i], child_cb, sp, sp_is_viewport, depth + 1u32)
+        }
+    }
+}
+
+priv fn sticky_offset(state: LayoutState, c: LayoutBox, st: ComputedStyle, cb: Rect, sp: Rect, sp_is_viewport: bool) -> (f64, f64) {
+    let m = state.edges.edges[c.edges_id.to_u64()].margin
+    let r = c.rect
+    let dy = 0.0
+    if !st.top.is_auto() {
+        let want = sp.y + st.top.resolve(sp.h) - r.y
+        if want > 0.0 {
+            let room = (cb.y + cb.h) - (r.y + r.h + std.f64.max(0.0, m.bottom))
+            dy = std.f64.max(0.0, std.f64.min(want, room))
+        }
+    }
+    if dy == 0.0 && !sp_is_viewport && !st.bottom.is_auto() {
+        let want = (r.y + r.h) - (sp.y + sp.h - st.bottom.resolve(sp.h))
+        if want > 0.0 {
+            let room = r.y - std.f64.max(0.0, m.top) - cb.y
+            dy = -std.f64.max(0.0, std.f64.min(want, room))
+        }
+    }
+    let dx = 0.0
+    if !st.left.is_auto() {
+        let want = sp.x + st.left.resolve(sp.w) - r.x
+        if want > 0.0 {
+            let room = (cb.x + cb.w) - (r.x + r.w + std.f64.max(0.0, m.right))
+            dx = std.f64.max(0.0, std.f64.min(want, room))
+        }
+    }
+    if dx == 0.0 && !sp_is_viewport && !st.right.is_auto() {
+        let want = (r.x + r.w) - (sp.x + sp.w - st.right.resolve(sp.w))
+        if want > 0.0 {
+            let room = r.x - std.f64.max(0.0, m.left) - cb.x
+            dx = -std.f64.max(0.0, std.f64.min(want, room))
+        }
+    }
+    (dx, dy)
+}
+
+// ============================================================================
 // Public Layout Entrypoints
 // ============================================================================
 
@@ -12104,6 +12439,7 @@ priv fn layout_state_root(
         "",
         .None,
     )
+    apply_sticky_offsets(mut state, mut root_box, content_h)
     // CSS Backgrounds 3 §2.11.2: propagate <html> background to root_box when <body> is transparent
     if state.styled.pool.styles[root_box.style_id.to_u64()].background_color.is_transparent() {
         if state.dom.node_parent(body_id) is .Some(hid) {

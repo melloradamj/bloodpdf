@@ -3070,3 +3070,257 @@ test "document overflow right counts what Chrome's print shrink-to-fit counts" {
     assert lt_approx(lt_doc_right("$pre<div style=\"width:400pt;margin-right:300pt\"></div></body></html>"), 500.0, 0.01)
     assert lt_approx(lt_doc_right("$pre<div style=\"width:600pt;margin-left:-300pt\"></div></body></html>"), 500.0, 0.01)
 }
+
+// ============================================================================
+// Floats, clearance and margins (CSS 2.1 §9.5.2), as Chrome prints them
+// ============================================================================
+
+test "layout cleared block border edge sits at the float bottom without its margin" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #f { float: left; width: 100pt; height: 80pt; }
+      p { margin: 0 0 12pt; height: 10pt; }
+      #c { clear: both; margin-top: 12pt; }
+    </style></head><body>
+      <div id="f"></div><p id="p1"></p><p id="c"></p><p id="d"></p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let f = lt_must_id(lo, "f")
+    let c = lt_must_id(lo, "c")
+    let d = lt_must_id(lo, "d")
+    assert lt_approx(f.rect.y, 0.0, 0.1)
+    // hypothetical position 10 + 12 = 22 is above the float: clearance puts
+    // the border edge at the float's bottom, 80, not 80 + 12.
+    assert lt_approx(c.rect.y, 80.0, 0.1)
+    assert lt_approx(d.rect.y, 102.0, 0.1)
+}
+
+test "layout clear with a top margin already past the float adds no clearance" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #a { height: 10pt; }
+      #f { float: left; width: 50pt; height: 20pt; }
+      #c { clear: left; margin-top: 40pt; height: 10pt; }
+    </style></head><body>
+      <div id="a"></div><div id="f"></div><div id="c"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // float bottom 30 is above the hypothetical position 10 + 40 = 50
+    assert lt_approx(lt_must_id(lo, "c").rect.y, 50.0, 0.1)
+}
+
+test "layout float sits below the previous block's bottom margin" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #a { height: 10pt; margin-bottom: 20pt; }
+      #f { float: left; width: 50pt; height: 10pt; }
+      #b { margin-top: 5pt; margin-left: 60pt; height: 10pt; }
+      #g { float: left; width: 50pt; height: 10pt; }
+      #e { margin-top: 30pt; height: 10pt; }
+    </style></head><body>
+      <div id="a"></div><div id="f"></div><div id="b"></div><div id="g"></div><div id="e"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "f").rect.y, 30.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.y, 30.0, 0.1)
+    // Chrome's margin strut: the float takes the margins before it (b's
+    // bottom margin is 0), not the 30pt top margin of the block after it.
+    assert lt_approx(lt_must_id(lo, "g").rect.y, 40.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e").rect.y, 70.0, 0.1)
+}
+
+test "layout leading float does not stop the parent and first child margins collapsing" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #pad { padding-top: 1pt; }
+      #w { margin-top: 10pt; }
+      #f { float: left; width: 20pt; height: 5pt; }
+      #i { margin-top: 30pt; height: 10pt; }
+    </style></head><body>
+      <div id="pad"><div id="w"><div id="f"></div><div id="i"></div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // w's 10pt and i's 30pt top margins collapse into one 30pt margin above w
+    assert lt_approx(lt_must_id(lo, "w").rect.y, 31.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "i").rect.y, 31.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f").rect.y, 31.0, 0.1)
+}
+
+test "layout float before body's first block sits level with that block" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #f { float: left; width: 20pt; height: 5pt; }
+      #p { margin-top: 12pt; height: 10pt; }
+    </style></head><body><div id="f"></div><div id="p"></div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "p").rect.y, 12.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f").rect.y, 12.0, 0.1)
+}
+
+test "layout clearfix after pseudo-element makes the parent contain its floats" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .cf::after { content: ""; display: table; clear: both; }
+      .fl { float: left; width: 50pt; height: 60pt; }
+      #after { height: 10pt; }
+    </style></head><body>
+      <div id="row" class="cf"><div class="fl"></div><div class="fl" style="height: 70pt"></div></div>
+      <div id="after"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "row").rect.h, 70.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "after").rect.y, 70.0, 0.1)
+}
+
+// ============================================================================
+// position: sticky (offsets as printed with every scroller at its start)
+// ============================================================================
+
+test "layout sticky top offset against the viewport is limited by its containing block" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .s { position: sticky; height: 30pt; width: 50pt; }
+    </style></head><body>
+      <div id="s1" class="s" style="top: 20pt"></div>
+      <div id="box" style="height: 40pt"><div id="s2" class="s" style="top: 100pt; left: 15pt"></div></div>
+      <div id="far" style="height: 50pt"><div id="s3" class="s" style="top: 20pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "s1").rect.y, 20.0, 0.1)
+    // s2's static top 30 wants to move to 100, but only 10 fits in its 40pt parent;
+    // left: 15pt moves it right
+    let box = lt_must_id(lo, "box")
+    let s2 = lt_must_id(lo, "s2")
+    assert lt_approx(s2.rect.y, box.rect.y + 10.0, 0.1)
+    assert lt_approx(s2.rect.x, 15.0, 0.1)
+    // already below 20pt: not moved
+    assert lt_approx(lt_must_id(lo, "s3").rect.y, lt_must_id(lo, "far").rect.y, 0.1)
+}
+
+test "layout sticky inside a scroll container uses its content box and bottom" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .sc { height: 100pt; overflow: hidden; padding-top: 10pt; }
+      .s { position: sticky; height: 20pt; }
+    </style></head><body>
+      <div id="sc1" class="sc"><div id="t" class="s" style="top: 30pt"></div></div>
+      <div id="sc2" class="sc" style="padding-top: 0"><div style="height: 150pt"></div><div id="b" class="s" style="bottom: 10pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let sc1 = lt_must_id(lo, "sc1")
+    assert lt_approx(lt_must_id(lo, "t").rect.y, sc1.rect.y + 10.0 + 30.0, 0.1)
+    let sc2 = lt_must_id(lo, "sc2")
+    // pulled up from 150 so its bottom is 10pt above the scrollport's bottom
+    assert lt_approx(lt_must_id(lo, "b").rect.y, sc2.rect.y + 100.0 - 10.0 - 20.0, 0.1)
+}
+
+// ============================================================================
+// Flexbox sizing (CSS Flexbox §4.5, §9.2, §9.7)
+// ============================================================================
+
+test "layout flex item min-width auto keeps its min-content width" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .r { display: flex; width: 200pt; }
+      .w { display: inline-block; width: 150pt; height: 10pt; }
+    </style></head><body>
+      <div class="r"><div id="a"><span class="w"></span></div><div id="b" style="width: 150pt"></div></div>
+      <div class="r"><div id="c" style="min-width: 0"><span class="w"></span></div><div id="d" style="width: 150pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // a cannot go below its 150pt content, b (empty) takes all the shrinking
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 50.0, 0.1)
+    // min-width: 0 lets c shrink with b in proportion to their base sizes
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, 100.0, 0.1)
+}
+
+test "layout flex shrink is scaled by flex base size and a set width is not a minimum" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .r { display: flex; width: 200pt; }
+      .w { display: inline-block; width: 150pt; height: 10pt; }
+    </style></head><body>
+      <div class="r"><div id="a" style="width: 300pt"></div><div id="b" style="width: 100pt"></div></div>
+      <div class="r"><div id="c" style="width: 100pt; flex-shrink: 3"></div><div id="d" style="width: 200pt"></div></div>
+      <div class="r"><div id="e"><span class="w"></span> <span class="w"></span></div><div id="g" style="min-width: 0"><span class="w" style="width: 100pt"></span></div></div>
+      <div class="r"><div id="h" style="width: 100pt; padding-left: 100pt"></div><div id="k" style="width: 200pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // 200pt too much: 300 * 200/400 and 100 * 200/400 come off
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 50.0, 0.1)
+    // weights 3 * 100 and 1 * 200: c loses 60, d loses 40
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 40.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, 160.0, 0.1)
+    // e's base size is its max-content width (300pt and a space), wider than
+    // the container, not the container width: e ~150, g ~50 (was 133 / 67)
+    let e = lt_must_id(lo, "e")
+    let g = lt_must_id(lo, "g")
+    assert e.rect.w > 148.0 && e.rect.w < 153.0
+    assert lt_approx(e.rect.w + g.rect.w, 200.0, 0.1)
+    // shrinking is weighted by the inner (content-box) base size: 100 vs 200,
+    // so h loses 66.7 and k 133.3 (padding does not count)
+    assert lt_approx(lt_must_id(lo, "h").rect.w, 133.33, 0.1)
+    assert lt_approx(lt_must_id(lo, "k").rect.w, 66.67, 0.1)
+}
+
+test "layout flex 1 grows from a zero basis but not below min-content" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .r { display: flex; width: 300pt; }
+      .r > div { flex: 1; }
+      .w { display: inline-block; width: 150pt; height: 10pt; }
+    </style></head><body>
+      <div class="r"><div id="a"></div><div id="b"></div><div id="c"></div></div>
+      <div class="r"><div id="d"></div><div id="e"><span class="w"></span></div><div id="f"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e").rect.w, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, 75.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f").rect.w, 75.0, 0.1)
+}
+
+test "layout column flex item min-height auto keeps its content height" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .col { display: flex; flex-direction: column; width: 100pt; height: 100pt; }
+      .tall { display: block; height: 60pt; }
+    </style></head><body>
+      <div class="col"><div id="a"><span class="tall"></span></div><div id="b" style="height: 80pt"></div></div>
+      <div style="display: flex; flex-direction: column; width: 100pt"><div id="c" style="flex: 1"><span class="tall"></span></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // a cannot shrink below its 60pt content; b has no content and takes the rest
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 60.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.h, 40.0, 0.1)
+    // flex: 1 (basis 0) in an auto-height column is still as tall as its content
+    assert lt_approx(lt_must_id(lo, "c").rect.h, 60.0, 0.1)
+}

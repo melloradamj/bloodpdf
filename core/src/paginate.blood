@@ -531,6 +531,8 @@ priv fn paint_fixed_boxes_into(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    origin_x: f64,
+    origin_y: f64,
 ) -> () {
     if fixed_boxes.is_empty() {
         return
@@ -539,6 +541,11 @@ priv fn paint_fixed_boxes_into(
     let saved_extras = extras.len()
     for fi in 0..fixed_boxes.len() {
         let fb = clone_box_tree_pools(fixed_boxes[fi], mut run_pool, mut extras)
+        // position: fixed boxes are laid out against the page area (the viewport in print), so
+        // they sit at the page's content origin, like Chrome, not at the page box corner.
+        if std.f64.abs(origin_x) > 0.001 || std.f64.abs(origin_y) > 0.001 {
+            shift_box_tree_pools(mut fb, origin_x, origin_y, mut run_pool, mut extras)
+        }
         paint_box(mut cmds, move fb, style_pool, edge_pool, run_pool, mut extras, fonts, images)
     }
     run_pool.truncate(saved_runs)
@@ -856,6 +863,7 @@ priv fn flush_ready_pages(
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
+                p.pages[pg_u].content_x, p.pages[pg_u].content_y,
             )
             let fb_cmds = std.mem.take(mut p.stream_cmds)
             p.stream_pages[pg_u] = .Some(CompressedPage {
@@ -937,6 +945,7 @@ priv fn flush_ready_pages(
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
+                p.pages[pg_u].content_x, p.pages[pg_u].content_y,
             )
             p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
             let empty_links: Vec<LinkAnnotation> = []
@@ -5267,9 +5276,10 @@ priv fn paint_single_page_builder(
     // Paint page flow boxes in z-index order (moves boxes & text runs with 0 clones!)
     paint_children_z_ordered(mut cmds, move pb.boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images)
 
-    // Paint position: fixed elements in page-box coordinates on EVERY page
+    // Paint position: fixed elements on EVERY page, relative to the page area
     paint_fixed_boxes_into(
         mut cmds, fixed_boxes, style_pool, edge_pool, mut run_pool, mut extras, fonts, images,
+        pb.content_x, pb.content_y,
     )
 
     // Paint @page margin boxes with live counter(page), counter(pages), and string() values

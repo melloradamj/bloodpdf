@@ -16,8 +16,13 @@ priv fn parse_and_resolve_sheets(
     mut dom: DomTree,
     mut options: RenderOptions,
 ) -> (Stylesheet, f64, f64, f64, f64) {
-    let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
-    let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
+    // Viewport units and media queries resolve against the page area (the page box minus its
+    // margins), as in Chrome's print layout: 100vh is one page of content, 100vw the content width.
+    // First guess from the options; re-parsed below once @page rules give the real page area.
+    let opt_pw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
+    let opt_ph = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
+    let init_vw = std.f64.max(36.0, opt_pw - options.margin_left - options.margin_right)
+    let init_vh = std.f64.max(36.0, opt_ph - options.margin_top - options.margin_bottom)
     let sheet = {
         let sheets: Vec<Stylesheet> = []
         let next_order: u32 = 1000u32
@@ -36,10 +41,8 @@ priv fn parse_and_resolve_sheets(
         merge_stylesheets(sheets)
     }
 
-    let page0 = resolve_page_geometry(sheet, options, 0u32)
-    let viewport_w = page0.width
-    let viewport_h = page0.height
-    if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
+    let (viewport_w, viewport_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
+    if std.f64.abs(viewport_w - init_vw) > 0.01 || std.f64.abs(viewport_h - init_vh) > 0.01 {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
         for i in 0..dom.styles.len() {

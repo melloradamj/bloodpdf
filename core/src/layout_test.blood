@@ -2637,3 +2637,27 @@ test "gh15 block-in-inline splitting exact repro, nesting, links, tables, chrome
 
 
 
+
+priv fn lt_doc_right(html: str) -> f64 {
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    document_overflow_right(lo.root, lo.style_pool, lo.edge_pool, lo.run_pool)
+}
+
+test "document overflow right counts what Chrome's print shrink-to-fit counts" {
+    let pre = "<html><head><style>body{margin:0} div{height:10pt}</style></head><body>"
+    // Content that fits: the page area width.
+    assert lt_approx(lt_doc_right("$pre<p>short text</p></body></html>"), 500.0, 0.01)
+    // A wide box, after the body's left margin (the paginator adds that margin).
+    assert lt_approx(lt_doc_right("<html><head><style>body{margin:0 0 0 6pt}</style></head><body><div style=\"width:700pt;height:5pt\"></div></body></html>"), 706.0, 0.01)
+    // Absolute boxes, relative offsets and transforms count.
+    assert lt_approx(lt_doc_right("$pre<div style=\"position:relative\"><div style=\"position:absolute;left:600pt;width:50pt\"></div></div></body></html>"), 650.0, 0.01)
+    assert lt_approx(lt_doc_right("$pre<div style=\"width:400pt;position:relative;left:300pt\"></div></body></html>"), 700.0, 0.01)
+    assert lt_approx(lt_doc_right("$pre<div style=\"width:400pt;transform:translateX(200pt)\"></div></body></html>"), 600.0, 0.01)
+    // An unbreakable line of text overflowing its block counts.
+    assert lt_doc_right("$pre<p style=\"white-space:nowrap\">a very long line of text that does not wrap at all and runs on and on past the right edge of the page, much further than the page is wide</p></body></html>") > 550.0
+    // Clipped overflow, fixed boxes, right margins and left overflow do not.
+    assert lt_approx(lt_doc_right("$pre<div style=\"overflow:hidden\"><div style=\"width:900pt\"></div></div></body></html>"), 500.0, 0.01)
+    assert lt_approx(lt_doc_right("$pre<div style=\"position:fixed;left:600pt;width:50pt\"></div></body></html>"), 500.0, 0.01)
+    assert lt_approx(lt_doc_right("$pre<div style=\"width:400pt;margin-right:300pt\"></div></body></html>"), 500.0, 0.01)
+    assert lt_approx(lt_doc_right("$pre<div style=\"width:600pt;margin-left:-300pt\"></div></body></html>"), 500.0, 0.01)
+}

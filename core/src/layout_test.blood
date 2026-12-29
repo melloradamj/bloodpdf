@@ -3879,3 +3879,153 @@ test "layout rtl overflowing line is start aligned and its ellipsis goes on the 
     // The first word (logically) is still whole at the right edge
     assert lt_run_x_with(e, lo, "אאאא") is .Some(_)
 }
+
+priv fn lt_text_of(lo: LayoutOutput, id: str) -> str {
+    let ts: Vec<str> = []
+    lt_collect_texts(lt_must_id(lo, id), lo, mut ts)
+    let out = ""
+    for t in ts { out.push(t) }
+    out
+}
+
+test "layout inset shorthand stretches an absolute box between its offsets" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .cb { position: relative; width: 400px; height: 200px; }
+      #a { position: absolute; inset: 20px 40px; }
+      #b { position: absolute; inset: 10px; padding: 5px; border: 2px solid #000; }
+      #c { position: absolute; inset: 10px; max-height: 40px; }
+      .ov::after { content: ""; position: absolute; inset: 0; background: #00f; }
+    </style></head><body>
+      <div class="cb"><div id="a"></div></div>
+      <div class="cb"><div id="b"></div></div>
+      <div class="cb"><div id="c"></div></div>
+      <div class="cb ov" id="ov"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 600.0, 800.0)
+    let a = lt_must_id(lo, "a").rect
+    assert lt_approx(a.w, 240.0, 0.1) && lt_approx(a.h, 120.0, 0.1)
+    assert lt_approx(a.x, 30.0, 0.1) && lt_approx(a.y, 15.0, 0.1)
+    let b = lt_must_id(lo, "b").rect
+    assert lt_approx(b.w, 285.0, 0.1) && lt_approx(b.h, 135.0, 0.1)
+    let c = lt_must_id(lo, "c").rect
+    assert lt_approx(c.h, 30.0, 0.1)
+}
+
+test "layout quotes open-quote close-quote nesting and quotes property" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .fr q { quotes: "<<" ">>" "<" ">"; }
+    </style></head><body>
+      <p id="en"><q>outer <q>inner</q> end</q></p>
+      <p id="fr" class="fr"><q>a <q>b</q></q></p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let en = lt_text_of(lo, "en")
+    assert en.contains("“outer") && en.contains("‘inner’") && en.contains("end”")
+    let fr = lt_text_of(lo, "fr")
+    assert fr.contains("<<a") && fr.contains("<b>>>")
+}
+
+test "layout counter with a style gives no list suffix and new list marker styles" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; counter-reset: c 5; }
+      .r { counter-increment: c; }
+      .r::before { content: counter(c, upper-roman) ". "; }
+      .g::before { content: counter(c, lower-greek) ") "; }
+      .s::before { content: counters(c, "-", lower-alpha) " "; }
+      ol { list-style-type: decimal-leading-zero; }
+      .str { list-style-type: "-> "; }
+      .mk li::marker { content: "[" counter(list-item, upper-roman) "] "; }
+      .none li::marker { content: none; }
+    </style></head><body>
+      <div id="r" class="r">x</div>
+      <div id="g" class="g">y</div>
+      <div id="s" class="s">z</div>
+      <ol><li id="z1">a</li></ol>
+      <ul class="str"><li id="st">b</li></ul>
+      <ol class="mk" start="4"><li id="mk">c</li></ol>
+      <ol class="none"><li id="nm">d</li></ol>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let r = lt_text_of(lo, "r")
+    assert r.contains("VI. ") && !r.contains(". .")
+    assert lt_text_of(lo, "g").contains("ζ) ")
+    assert lt_text_of(lo, "s").contains("f ")
+    assert lt_text_of(lo, "z1").contains("01.")
+    assert lt_text_of(lo, "st").contains("-> ")
+    assert lt_text_of(lo, "mk").contains("[IV] ")
+    let nm = lt_text_of(lo, "nm")
+    assert !nm.contains("1.")
+}
+
+test "layout legacy align centers block children like Chrome" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .w { width: 100pt; height: 10pt; }
+    </style></head><body>
+      <div align="center"><div id="c1" class="w"></div><table id="t1" style="width:200pt"><tr><td>x</td></tr></table></div>
+      <div align="right"><div id="r1" class="w"></div></div>
+      <table id="t2" align="center" style="width:100pt"><tr><td>y</td></tr></table>
+      <center><div id="c2" class="w"></div></center>
+      <div style="text-align:center"><div id="n1" class="w"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "c1").rect.x, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "t1").rect.x, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "r1").rect.x, 300.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "t2").rect.x, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "c2").rect.x, 150.0, 0.1)
+    // Plain text-align: center does not move block children
+    assert lt_approx(lt_must_id(lo, "n1").rect.x, 0.0, 0.1)
+}
+
+test "layout disclosure markers draw triangles and inside bullets move text like Chrome" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 12pt; }
+      ul { margin: 0; padding-left: 40pt; }
+    </style></head><body>
+      <ul style="list-style-type: disclosure-open"><li id="op">open</li></ul>
+      <ul style="list-style-type: disclosure-closed"><li id="cl">closed</li></ul>
+      <ul style="list-style: disc inside"><li id="in">inside</li></ul>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_svg_len(lt_must_id(lo, "op"), lo) > 0u64
+    assert lt_svg_len(lt_must_id(lo, "cl"), lo) > 0u64
+    let op_t = lt_text_of(lo, "op")
+    assert !op_t.contains("▾") && !op_t.contains("1.")
+    // Inside disc: text moves by the bullet + 1em + 1px (12pt font: more than 12.75pt)
+    let in_li = lt_must_id(lo, "in")
+    let r: Vec<TextRun> = []
+    lt_all_runs(in_li, lo, mut r)
+    let cx = box_content_rect(in_li, lo.edge_pool, lo.extras.view_of()).x
+    assert !r.is_empty() && r[0].x - cx > 14.0 && r[0].x - cx < 20.0
+}
+
+
+test "layout width 100 percent table rows stay inside the table with border-spacing" {
+    let html = """
+    <html><head><style>body { margin: 0; } table { width: 100%; border-spacing: 4pt; }</style></head><body>
+      <table id="t"><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>cell one</td><td>right end</td></tr></tbody></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "t").rect.w, 400.0, 0.01)
+    let doc_w = document_overflow_right(lo.root, lo.style_pool, lo.edge_pool, lo.run_pool)
+    assert doc_w <= 400.01
+    // Tables are box-sizing: border-box (Chrome's UA style), also <table width=100% border=1>;
+    // an author box-sizing still applies
+    let lo2 = lt_run_layout("<html><body style=\"margin:0\"><table id=\"t2\" width=\"100%\" border=\"1\" style=\"border-width:6pt\"><tr><td>x</td></tr></table><table id=\"t3\" style=\"width:100pt;border:6pt solid;box-sizing:content-box\"><tr><td>x</td></tr></table></body></html>", 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo2, "t2").rect.w, 400.0, 0.01)
+    assert lt_approx(lt_must_id(lo2, "t3").rect.w, 112.0, 0.01)
+}

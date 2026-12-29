@@ -1945,37 +1945,211 @@ priv fn text_format_roman_bare(index: u32, upper: bool) -> str {
     out.into_str_lossy()
 }
 
-// Format a signed counter value (for CSS counter()/counters() without trailing ". ")
-pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
+// Alphabetic counter system (CSS Counter Styles 3 §3.1.3): 1 -> sym[0], n+1 -> two symbols, ...
+priv fn text_format_alphabetic(index: u32, syms: [str]) -> str {
+    let base = syms.len().to_u32()
+    let n = index
+    let rev: Vec<u32> = []
+    while n > 0 {
+        n -= 1
+        rev.push(n % base)
+        n = n / base
+    }
+    let out = ""
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        out.push(syms[rev[k].to_u64()])
+    }
+    out
+}
+
+// Additive counter system (CSS Counter Styles 3 §3.1.6): greedy over (weight, symbol) pairs.
+priv fn text_format_additive(index: u32, weights: [u32], syms: [str]) -> str {
+    let n = index
+    let out = ""
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if w == 0 { continue }
+        while n >= w {
+            out.push(syms[i])
+            n -= w
+        }
+    }
+    out
+}
+
+// Hebrew numbering as Chrome draws it (1..999999): the thousands as a Hebrew number followed by
+// geresh (11000 is יא׳), then the rest; 15 and 16 are written טו and טז.
+priv fn text_format_hebrew(index: u32) -> str {
+    let out = ""
+    let th = index / 1000
+    let rest = index % 1000
+    if th > 0 {
+        out.push(text_format_additive(th, TEXT_HEBREW_W, TEXT_HEBREW_S))
+        out.push("׳")
+    }
+    if rest > 0 {
+        out.push(text_format_additive(rest, TEXT_HEBREW_W, TEXT_HEBREW_S))
+    }
+    out
+}
+
+// Armenian numbering as Chrome draws it (1..99999999): the ten-thousands are written like a
+// number below 10000 with U+0302 after each letter, then the rest.
+priv fn text_format_armenian(index: u32, upper: bool) -> str {
+    let syms = if upper { TEXT_ARMENIAN_U } else { TEXT_ARMENIAN_L }
+    let out = ""
+    let hi = index / 10000
+    let lo = index % 10000
+    if hi > 0 {
+        let n = hi
+        for i in 0..TEXT_ARMENIAN_W.len() {
+            let w = TEXT_ARMENIAN_W[i]
+            while n >= w {
+                out.push(syms[i])
+                out.push("\u{302}")
+                n -= w
+            }
+        }
+    }
+    if lo > 0 {
+        out.push(text_format_additive(lo, TEXT_ARMENIAN_W, syms))
+    }
+    out
+}
+
+// Numeric counter system with a contiguous run of ten digit code points starting at `zero`.
+priv fn text_format_native_digits(index: u32, zero: u32) -> str {
+    let digits = std.text.show(index)
+    let cps: Vec<u32> = []
+    for i in 0..digits.len() {
+        cps.push(zero + (digits.byte(i) - 48u8).to_u32())
+    }
+    encode_utf8_codepoints(cps)
+}
+
+priv fn text_native_digit_zero(style_type: ListStyleType) -> u32 {
     match style_type {
-        ListStyleType.None => ""
+        ListStyleType.ArabicIndic => 0x0660u32
+        ListStyleType.Persian => 0x06F0u32
+        ListStyleType.Devanagari => 0x0966u32
+        ListStyleType.Bengali => 0x09E6u32
+        ListStyleType.Gujarati => 0x0AE6u32
+        ListStyleType.Gurmukhi => 0x0A66u32
+        ListStyleType.Kannada => 0x0CE6u32
+        ListStyleType.Khmer => 0x17E0u32
+        ListStyleType.Lao => 0x0ED0u32
+        ListStyleType.Malayalam => 0x0D66u32
+        ListStyleType.Myanmar => 0x1040u32
+        ListStyleType.Oriya => 0x0B66u32
+        ListStyleType.Telugu => 0x0C66u32
+        ListStyleType.Thai => 0x0E50u32
+        ListStyleType.Tibetan => 0x0F20u32
+        ListStyleType.Mongolian => 0x1810u32
+        ListStyleType.Tamil => 0x0BE6u32
+        _ => 0u32
+    }
+}
+
+const TEXT_GREEK_LOWER: [str; 24] = ["α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω"]
+const TEXT_ARMENIAN_W: [u32; 36] = [9000, 8000, 7000, 6000, 5000, 4000, 3000, 2000, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+const TEXT_ARMENIAN_U: [str; 36] = ["Ք", "Փ", "Ւ", "Ց", "Ր", "Տ", "Վ", "Ս", "Ռ", "Ջ", "Պ", "Չ", "Ո", "Շ", "Ն", "Յ", "Մ", "Ճ", "Ղ", "Ձ", "Հ", "Կ", "Ծ", "Խ", "Լ", "Ի", "Ժ", "Թ", "Ը", "Է", "Զ", "Ե", "Դ", "Գ", "Բ", "Ա"]
+const TEXT_ARMENIAN_L: [str; 36] = ["ք", "փ", "ւ", "ց", "ր", "տ", "վ", "ս", "ռ", "ջ", "պ", "չ", "ո", "շ", "ն", "յ", "մ", "ճ", "ղ", "ձ", "հ", "կ", "ծ", "խ", "լ", "ի", "ժ", "թ", "ը", "է", "զ", "ե", "դ", "գ", "բ", "ա"]
+const TEXT_GEORGIAN_W: [u32; 37] = [10000, 9000, 8000, 7000, 6000, 5000, 4000, 3000, 2000, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+const TEXT_GEORGIAN_S: [str; 37] = ["ჵ", "ჰ", "ჯ", "ჴ", "ხ", "ჭ", "წ", "ძ", "ც", "ჩ", "შ", "ყ", "ღ", "ქ", "ფ", "ჳ", "ტ", "ს", "რ", "ჟ", "პ", "ო", "ჲ", "ნ", "მ", "ლ", "კ", "ი", "თ", "ჱ", "ზ", "ვ", "ე", "დ", "გ", "ბ", "ა"]
+const TEXT_HEBREW_W: [u32; 27] = [400, 300, 200, 100, 90, 80, 70, 60, 50, 40, 30, 20, 19, 18, 17, 16, 15, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+const TEXT_HEBREW_S: [str; 27] = ["ת", "ש", "ר", "ק", "צ", "פ", "ע", "ס", "נ", "מ", "ל", "כ", "יט", "יח", "יז", "טז", "טו", "י", "ט", "ח", "ז", "ו", "ה", "ד", "ג", "ב", "א"]
+const TEXT_CJK_DIGITS: [str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+const TEXT_EARTHLY: [str; 12] = ["子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥"]
+const TEXT_HEAVENLY: [str; 10] = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"]
+const TEXT_HIRAGANA: [str; 48] = ["あ", "い", "う", "え", "お", "か", "き", "く", "け", "こ", "さ", "し", "す", "せ", "そ", "た", "ち", "つ", "て", "と", "な", "に", "ぬ", "ね", "の", "は", "ひ", "ふ", "へ", "ほ", "ま", "み", "む", "め", "も", "や", "ゆ", "よ", "ら", "り", "る", "れ", "ろ", "わ", "ゐ", "ゑ", "を", "ん"]
+const TEXT_KATAKANA: [str; 48] = ["ア", "イ", "ウ", "エ", "オ", "カ", "キ", "ク", "ケ", "コ", "サ", "シ", "ス", "セ", "ソ", "タ", "チ", "ツ", "テ", "ト", "ナ", "ニ", "ヌ", "ネ", "ノ", "ハ", "ヒ", "フ", "ヘ", "ホ", "マ", "ミ", "ム", "メ", "モ", "ヤ", "ユ", "ヨ", "ラ", "リ", "ル", "レ", "ロ", "ワ", "ヰ", "ヱ", "ヲ", "ン"]
+const TEXT_HIRAGANA_IROHA: [str; 47] = ["い", "ろ", "は", "に", "ほ", "へ", "と", "ち", "り", "ぬ", "る", "を", "わ", "か", "よ", "た", "れ", "そ", "つ", "ね", "な", "ら", "む", "う", "ゐ", "の", "お", "く", "や", "ま", "け", "ふ", "こ", "え", "て", "あ", "さ", "き", "ゆ", "め", "み", "し", "ゑ", "ひ", "も", "せ", "す"]
+const TEXT_KATAKANA_IROHA: [str; 47] = ["イ", "ロ", "ハ", "ニ", "ホ", "ヘ", "ト", "チ", "リ", "ヌ", "ル", "ヲ", "ワ", "カ", "ヨ", "タ", "レ", "ソ", "ツ", "ネ", "ナ", "ラ", "ム", "ウ", "ヰ", "ノ", "オ", "ク", "ヤ", "マ", "ケ", "フ", "コ", "エ", "テ", "ア", "サ", "キ", "ユ", "メ", "ミ", "シ", "ヱ", "ヒ", "モ", "セ", "ス"]
+
+// The text a counter style gives for one value, without prefix or suffix, falling back to
+// decimal outside the style's range like Chrome's predefined @counter-style rules.
+// Used by counter()/counters() and (with the suffix) by list markers.
+pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
+    let dec = std.text.show(index)
+    let pos = index > 0
+    let u = if pos { index.to_u32() } else { 0u32 }
+    match style_type {
+        ListStyleType.None | ListStyleType.StringMarker => ""
         ListStyleType.Disc => "•"
         ListStyleType.Circle => "◦"
         ListStyleType.Square => "▪"
-        ListStyleType.Decimal => std.text.show(index)
-        ListStyleType.LowerAlpha => {
-            if index <= 0 { std.text.show(index) } else { text_format_alpha_bare(index.to_u32(), false) }
+        ListStyleType.DisclosureOpen => "▾"
+        ListStyleType.DisclosureClosed => "▸"
+        ListStyleType.Decimal => dec
+        ListStyleType.DecimalLeadingZero => {
+            // pad 2 "0"; the pad counts the minus sign, so -3 stays "-3"
+            if index >= 0 && index < 10 { "0$dec" } else { dec }
         }
-        ListStyleType.UpperAlpha => {
-            if index <= 0 { std.text.show(index) } else { text_format_alpha_bare(index.to_u32(), true) }
+        ListStyleType.LowerAlpha => if pos { text_format_alpha_bare(u, false) } else { dec }
+        ListStyleType.UpperAlpha => if pos { text_format_alpha_bare(u, true) } else { dec }
+        ListStyleType.LowerRoman => if pos { text_format_roman_bare(u, false) } else { dec }
+        ListStyleType.UpperRoman => if pos { text_format_roman_bare(u, true) } else { dec }
+        ListStyleType.LowerGreek => if pos { text_format_alphabetic(u, TEXT_GREEK_LOWER) } else { dec }
+        ListStyleType.UpperArmenian => if pos && u <= 99999999 { text_format_armenian(u, true) } else { dec }
+        ListStyleType.LowerArmenian => if pos && u <= 99999999 { text_format_armenian(u, false) } else { dec }
+        ListStyleType.Georgian => if pos && u <= 19999 { text_format_additive(u, TEXT_GEORGIAN_W, TEXT_GEORGIAN_S) } else { dec }
+        ListStyleType.Hebrew => if pos && u <= 999999 { text_format_hebrew(u) } else { dec }
+        ListStyleType.CjkDecimal => {
+            if index >= 0 {
+                let out = ""
+                for i in 0..dec.len() { out.push(TEXT_CJK_DIGITS[(dec.byte(i) - 48u8).to_u64()]) }
+                out
+            } else { dec }
         }
-        ListStyleType.LowerRoman => {
-            if index <= 0 { std.text.show(index) } else { text_format_roman_bare(index.to_u32(), false) }
+        // Fixed systems; outside 1..12 / 1..10 Chrome falls back to cjk-decimal
+        ListStyleType.CjkEarthlyBranch => if pos && u <= 12 { TEXT_EARTHLY[(u - 1).to_u64()].clone() } else { format_counter_value(ListStyleType.CjkDecimal, index) }
+        ListStyleType.CjkHeavenlyStem => if pos && u <= 10 { TEXT_HEAVENLY[(u - 1).to_u64()].clone() } else { format_counter_value(ListStyleType.CjkDecimal, index) }
+        ListStyleType.Hiragana => if pos { text_format_alphabetic(u, TEXT_HIRAGANA) } else { dec }
+        ListStyleType.Katakana => if pos { text_format_alphabetic(u, TEXT_KATAKANA) } else { dec }
+        ListStyleType.HiraganaIroha => if pos { text_format_alphabetic(u, TEXT_HIRAGANA_IROHA) } else { dec }
+        ListStyleType.KatakanaIroha => if pos { text_format_alphabetic(u, TEXT_KATAKANA_IROHA) } else { dec }
+        _ => {
+            let zero = text_native_digit_zero(style_type)
+            if zero != 0u32 && index >= 0 {
+                text_format_native_digits(index.to_u32(), zero)
+            } else {
+                dec
+            }
         }
-        ListStyleType.UpperRoman => {
-            if index <= 0 { std.text.show(index) } else { text_format_roman_bare(index.to_u32(), true) }
-        }
+    }
+}
+
+// Whether a list style is drawn as a symbol (bullet or disclosure triangle) rather than text.
+pub fn list_style_is_symbol(style_type: ListStyleType) -> bool {
+    style_type == ListStyleType.Disc || style_type == ListStyleType.Circle || style_type == ListStyleType.Square
+        || style_type == ListStyleType.DisclosureOpen || style_type == ListStyleType.DisclosureClosed
+}
+
+// The suffix a list marker puts after the counter text (Chrome's predefined counter styles).
+// The suffix a list marker puts after the counter text (Chrome's predefined counter styles). It
+// stays when the value is out of range and the text falls back (cjk-decimal -2 is "-2、").
+priv fn text_list_marker_suffix(style_type: ListStyleType) -> str {
+    match style_type {
+        ListStyleType.CjkDecimal | ListStyleType.CjkEarthlyBranch | ListStyleType.CjkHeavenlyStem
+        | ListStyleType.Hiragana | ListStyleType.Katakana
+        | ListStyleType.HiraganaIroha | ListStyleType.KatakanaIroha => "、"
+        _ => ". "
     }
 }
 
 // Signed list marker formatter supporting ol[reversed], 0, and negative values (CSS Counter Styles L3)
 pub fn format_list_marker_signed(style_type: ListStyleType, index: i32) -> str {
     match style_type {
-        ListStyleType.None => ""
-        ListStyleType.Disc => "• "
-        ListStyleType.Circle => "◦ "
-        ListStyleType.Square => "▪ "
-        _ => "${format_counter_value(style_type, index)}. "
+        ListStyleType.None | ListStyleType.StringMarker => ""
+        ListStyleType.Disc | ListStyleType.Circle | ListStyleType.Square
+        | ListStyleType.DisclosureOpen | ListStyleType.DisclosureClosed => "${format_counter_value(style_type, index)} "
+        _ => {
+            let v = format_counter_value(style_type, index)
+            let sfx = text_list_marker_suffix(style_type)
+            "$v$sfx"
+        }
     }
 }
 

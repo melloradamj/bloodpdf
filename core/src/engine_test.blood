@@ -1352,3 +1352,16 @@ test "engine viewport units and media queries use the page area" {
     assert res.page_count == 1u32
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "VP-NARROW")
 }
+
+test "engine renders font element attributes and legacy table border" {
+    let html = "<html><body><font color=\"#ff0000\" size=\"7\">BIGRED</font><table border=\"1\"><tr><td>CELLX</td></tr></table></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "BIGRED")
+    assert engine_test_bytes_contains_ascii(b, "1 0 0 rg")
+    // size=7 is xxx-large (48px = 36pt)
+    assert engine_test_bytes_contains_ascii(b, " 36 Tf")
+    assert engine_test_bytes_contains_ascii(b, "CELLX")
+}

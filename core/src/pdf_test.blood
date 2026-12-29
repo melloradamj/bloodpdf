@@ -1979,3 +1979,18 @@ test "pdf conic and repeating gradients use function shadings sized to the box" 
     // Repeating stripes: period 15pt on a 300pt line = 0.05 of the line, wrapped exactly.
     assert bytes_contains_ascii(b, "0 sub 20 mul dup floor sub 0.05 mul 0 add")
 }
+
+test "pdf inset outset bevel colors match Chrome" {
+    // Chrome Color::Light / Dark; black (too dark to darken) is shaded from #545454
+    assert lighten_bevel_color(Color.rgb(0, 0, 0)) == Color.rgb(168, 168, 168)
+    assert darken_bevel_color(Color.rgb(0, 0, 0)) == Color.rgb(84, 84, 84)
+    assert lighten_bevel_color(Color.rgb(51, 51, 153)) == Color.rgb(79, 79, 238)
+    assert darken_bevel_color(Color.rgb(51, 51, 153)) == Color.rgb(23, 23, 69)
+    assert lighten_bevel_color(Color.rgb(255, 0, 0)) == Color.rgb(255, 0, 0)
+    assert darken_bevel_color(Color.rgb(255, 0, 0)) == Color.rgb(171, 0, 0)
+    assert lighten_bevel_color(Color.rgb(128, 128, 128)) == Color.rgb(212, 212, 212)
+    assert darken_bevel_color(Color.rgb(128, 128, 128)) == Color.rgb(44, 44, 44)
+    assert lighten_bevel_color(Color.rgb(32, 32, 32)) == Color.rgb(200, 200, 200)
+    assert darken_bevel_color(Color.rgb(32, 32, 32)) == Color.rgb(116, 116, 116)
+    assert darken_bevel_color(Color.rgb(84, 84, 84)) == Color.rgb(0, 0, 0)
+}

@@ -1476,7 +1476,9 @@ test "engine renders font element attributes and legacy table border" {
 // A long table with an unbreakable cell wider than the page, with and without an explicit
 // <body> (only the explicit one takes the streaming path).
 priv fn engine_test_wide_long_table(with_body: bool, wide: bool, wide_row: u64) -> str {
-    let s = "<!DOCTYPE html><html><head><style>table{width:100%;border-collapse:collapse} td{padding:4px;border-bottom:1px solid #ccc}</style></head>"
+    // body{margin:0}: without a <body> tag the table gets no body margin, so both variants
+    // must be the same document for their shrink factors to agree.
+    let s = "<!DOCTYPE html><html><head><style>body{margin:0} table{width:100%;border-collapse:collapse} td{padding:4px;border-bottom:1px solid #ccc}</style></head>"
     if with_body { s.push("<body>") }
     s.push("<table><tbody>")
     for i in 0..200u64 {

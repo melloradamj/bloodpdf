@@ -139,7 +139,34 @@ priv fn render_dom_impl(
     let warnings: Vec<str> = []
     let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(mut dom, mut options)
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
+    let setup = WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h }
+    render_dom_with_sheet(move dom, move options, move setup, mut fonts, mut ext_images, register_option_fonts, move warnings)
+}
 
+// A document's resolved style sheet and page area (parse_and_resolve_sheets), its fonts
+// registered (register_doc_fonts).
+priv struct WholeDocSheet {
+    sheet: Stylesheet
+    viewport_w: f64
+    viewport_h: f64
+    content_w: f64
+    content_h: f64
+}
+
+priv fn render_dom_with_sheet(
+    move dom: DomTree,
+    move options: RenderOptions,
+    move setup: WholeDocSheet,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+    register_option_fonts: bool,
+    move warnings: Vec<str>,
+) -> RenderResult {
+    let sheet = move setup.sheet
+    let viewport_w = setup.viewport_w
+    let viewport_h = setup.viewport_h
+    let content_w = setup.content_w
+    let content_h = setup.content_h
     let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
     sheet_inherit_margin_boxes_from_root(mut sheet, dom, styled.pool, styled.node_style.view_of())
     sheet.rules = []
@@ -241,6 +268,9 @@ pub struct StreamingRenderer {
     // and nothing after the first batch is written.
     priv measure_only: bool = false
     priv col_hint: Option<TableColHint> = .None
+    // Set when the streamed table could not start (see sr_process_batch): the document is
+    // rendered whole at the end with this sheet (its fonts are registered already).
+    priv whole_doc: Option<WholeDocSheet> = .None
 }
 
 priv fn streaming_renderer_new_impl(move options: RenderOptions, register_option_fonts: bool) -> StreamingRenderer {
@@ -299,7 +329,9 @@ priv fn sr_process_batch(
         let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
         css.style_initial(dom)
         sheet_inherit_margin_boxes_from_root(mut sheet, dom, css.pool, css.node_style.view_of())
-        sheet.rules = []
+        // Kept until the streamed table starts: without it the whole document is styled again.
+        let kept_rules = std.mem.take(mut sheet.rules)
+        let scale0 = r.options.content_scale
 
         let styled = StyledTree {
             pool: std.mem.replace(mut css.pool, StylePool.new())
@@ -319,6 +351,32 @@ priv fn sr_process_batch(
             sheet,
             mut r.options,
         )
+        let canvas_opt: Option<Color> = if layout_out.lazy_ctx is .Some(lz) {
+            if lazy_table_has_sections(lz) {
+                StreamingPaginatorSession.prepare_root(
+                    mut layout_out.root, mut layout_out.style_pool, layout_out.edge_pool, layout_out.extras.view_of(),
+                )
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let .Some(canvas_bg) = canvas_opt else {
+            // The table cannot stream here (no deferred <tbody>: floats, columns, break-avoid
+            // rows; or the body draws a background image, border or opacity, or has an
+            // absolute child): give the parser its DOM back whole, stop streaming and render
+            // the document at the end (it was dropped, and the next tag trapped).
+            if move layout_out.lazy_ctx is .Some(lazy) {
+                let (dom_back, _, _, _) = lazy_table_take_dom_and_styles(mut lazy)
+                r.parser.return_dom_whole(move dom_back)
+            }
+            sheet.rules = move kept_rules
+            r.options.content_scale = scale0
+            r.whole_doc = .Some(WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h })
+            return
+        }
+        kept_rules = []
         // The page area the rows are laid out on (larger if the document was shrunk).
         let (scaled_w, scaled_h) = resolve_page_content_area(sheet, r.options, 0u32, "", false)
         r.content_w = scaled_w
@@ -339,6 +397,7 @@ priv fn sr_process_batch(
                 move lazy,
                 sheet,
                 r.options,
+                canvas_bg,
                 mut fonts,
                 mut imgs,
             ) is .Some(sess) {
@@ -516,7 +575,12 @@ pub fn StreamingRenderer.finish_step_with_registries(
         if !r.active {
             let dom = r.parser.finish_dom()
             let opts = std.mem.replace(mut r.options, RenderOptions.default())
-            let res = render_dom_impl(move dom, move opts, mut fonts, mut ext_images, r.register_option_fonts)
+            let no_warnings: Vec<str> = []
+            let res = if std.mem.take(mut r.whole_doc) is .Some(setup) {
+                render_dom_with_sheet(move dom, move opts, move setup, mut fonts, mut ext_images, r.register_option_fonts, move no_warnings)
+            } else {
+                render_dom_impl(move dom, move opts, mut fonts, mut ext_images, r.register_option_fonts)
+            }
             r.fallback_bytes = move res.pdf_bytes
             r.fallback_page_count = res.page_count
             for w in move res.warnings {

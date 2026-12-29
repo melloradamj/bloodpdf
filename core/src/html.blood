@@ -1989,6 +1989,23 @@ pub fn StreamingHtmlParser.set_quirks(mut p: StreamingHtmlParser, on: bool) {
     p.quirks = on
 }
 
+// Gives back the DomTree of take_dom_for_batch whole (nothing rewound) and stops streaming:
+// the document is then parsed to the end and rendered at once.
+pub fn StreamingHtmlParser.return_dom_whole(mut p: StreamingHtmlParser, move dom: DomTree) {
+    p.builder.nodes = move dom.nodes
+    p.builder.attrs = move dom.attrs
+    p.builder.tag_pool = move dom.tag_pool
+    p.builder.styles = move dom.styles
+    p.builder.meta = move dom.meta
+    p.builder.data_urls = move dom.data_urls
+    let tb = std.bytes.Bytes.with_capacity(if dom.text_buf.len() > 4096 { dom.text_buf.len() } else { 4096u64 })
+    tb.push_str(dom.text_buf)
+    p.builder.text_buf = move tb
+    p.builder.text_cap = 0
+    p.stream_disabled = true
+    p.stream_tbody_id = DOM_NONE
+}
+
 pub fn StreamingHtmlParser.finish_dom(mut p: StreamingHtmlParser) -> DomTree {
     p.take_dom_for_batch()
 }

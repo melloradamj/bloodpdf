@@ -536,18 +536,42 @@ priv struct AlphaPair {
 
 priv struct PageResourceTracker {
     gs_list: Vec<AlphaPair>
+    // One per gs_list entry; 0 for an alpha pair whose object is deferred (defer_gs_objects).
     gs_obj_ids: Vec<u32>
     shading_obj_ids: Vec<u32>
     form_obj_ids: Vec<u32>
     defer_gs_objects: bool
+    // Streamed pages (StreamingPdfWriter): the shared /Font and /XObject dicts, written after
+    // the last page. A form XObject is then named /Fm<object id> and listed in the shared
+    // /XObject dict, and a form's /Resources point at both shared dicts. 0 when not streamed.
+    shared_font_dict: u32
+    shared_xobj_dict: u32
 }
 
 priv fn tracker_new() -> PageResourceTracker {
-    PageResourceTracker { gs_list: [], gs_obj_ids: [], shading_obj_ids: [], form_obj_ids: [], defer_gs_objects: false }
+    PageResourceTracker {
+        gs_list: []
+        gs_obj_ids: []
+        shading_obj_ids: []
+        form_obj_ids: []
+        defer_gs_objects: false
+        shared_font_dict: 0u32
+        shared_xobj_dict: 0u32
+    }
 }
 
 priv fn tracker_new_deferred() -> PageResourceTracker {
-    PageResourceTracker { gs_list: [], gs_obj_ids: [], shading_obj_ids: [], form_obj_ids: [], defer_gs_objects: true }
+    let tr = tracker_new()
+    tr.defer_gs_objects = true
+    tr
+}
+
+// The tracker of a form XObject drawn inside `parent` (its objects are written at once).
+priv fn tracker_new_sub(parent: PageResourceTracker) -> PageResourceTracker {
+    let tr = tracker_new()
+    tr.shared_font_dict = parent.shared_font_dict
+    tr.shared_xobj_dict = parent.shared_xobj_dict
+    tr
 }
 
 priv fn clamp_alpha_milli(a: f64) -> u16 {
@@ -581,6 +605,8 @@ priv fn get_or_add_gs(mut w: PdfWriter, mut tr: PageResourceTracker, fill_a: f64
     if !tr.defer_gs_objects {
         let obj_id = emit_gs_alpha_object(mut w, key)
         tr.gs_obj_ids.push(obj_id)
+    } else {
+        tr.gs_obj_ids.push(0u32)
     }
     idx
 }
@@ -2718,6 +2744,10 @@ priv fn push_resources_dict(
     img_obj_ids: [u32],
     tr: PageResourceTracker,
 ) -> () {
+    if tr.shared_xobj_dict != 0u32 {
+        push_shared_resources_dict(mut b, tr)
+        return
+    }
     b.push_str("<<")
     if !font_obj_ids.is_empty() {
         b.push_str(" /Font <<")
@@ -2736,6 +2766,31 @@ priv fn push_resources_dict(
         }
         b.push_str(" >>")
     }
+    if !tr.gs_obj_ids.is_empty() {
+        b.push_str(" /ExtGState <<")
+        for gi in 0..tr.gs_obj_ids.len() {
+            push_res_ref(mut b, " /GS", gi, tr.gs_obj_ids[gi])
+        }
+        b.push_str(" >>")
+    }
+    if !tr.shading_obj_ids.is_empty() {
+        b.push_str(" /Shading <<")
+        for si in 0..tr.shading_obj_ids.len() {
+            push_res_ref(mut b, " /SH", si, tr.shading_obj_ids[si])
+        }
+        b.push_str(" >>")
+    }
+    b.push_str(" >>")
+}
+
+// A streamed form's /Resources: the document's shared /Font and /XObject dicts (images and
+// every form XObject), and its own /ExtGState and /Shading entries.
+priv fn push_shared_resources_dict(mut b: std.bytes.Bytes, tr: PageResourceTracker) -> () {
+    b.push_str("<< /Font ")
+    b.push_u64(tr.shared_font_dict.to_u64())
+    b.push_str(" 0 R /XObject ")
+    b.push_u64(tr.shared_xobj_dict.to_u64())
+    b.push_str(" 0 R")
     if !tr.gs_obj_ids.is_empty() {
         b.push_str(" /ExtGState <<")
         for gi in 0..tr.gs_obj_ids.len() {
@@ -2805,7 +2860,7 @@ priv fn emit_draw_commands_range(
                 }
                 let inner_end = j
                 if group_depth < 8u32 && inner_end > i + 1u64 {
-                    let sub_tr = tracker_new()
+                    let sub_tr = tracker_new_sub(tr)
                     let sub_s = std.bytes.Bytes.with_capacity((inner_end - i) * 48 + 64)
                     let sub_st = PdfStreamState.unknown()
                     emit_draw_commands_range(
@@ -2837,13 +2892,20 @@ priv fn emit_draw_commands_range(
                     push_resources_dict(mut form_dict, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, sub_tr)
                     let sub_vec = std.bytes.Bytes.into_vec(move sub_s)
                     let form_obj_id = pdf_add_stream_object(mut w, form_dict.view_of(), sub_vec.view_of(), compress)
-                    let fm_idx = tr.form_obj_ids.len()
+                    // Streamed: named by object id (unique in the shared /XObject dict), and the
+                    // forms nested in it are listed there too.
+                    let fm_name = if tr.shared_xobj_dict != 0u32 { form_obj_id.to_u64() } else { tr.form_obj_ids.len() }
+                    if tr.shared_xobj_dict != 0u32 {
+                        for fi in 0..sub_tr.form_obj_ids.len() {
+                            tr.form_obj_ids.push(sub_tr.form_obj_ids[fi])
+                        }
+                    }
                     tr.form_obj_ids.push(form_obj_id)
                     let gs_idx = get_or_add_gs(mut w, mut tr, alpha, alpha)
                     s.push_str("q\n/GS")
                     s.push_u64(gs_idx.to_u64())
                     s.push_str(" gs\n/Fm")
-                    s.push_u64(fm_idx)
+                    s.push_u64(fm_name)
                     s.push_str(" Do\nQ\n")
                     i = inner_end
                 } else {
@@ -3287,11 +3349,76 @@ pub fn PageStreamEncoder.finish_into_sw(
     } else {
         []
     }
+    sw_adopt_encoder_objects(mut sw, mut enc.dummy_writer, enc.tr.form_obj_ids.view_of())
+    let page_id = pdf_alloc_id(mut sw.w)
+    let no_annots: Vec<u32> = []
     if flags.compressed {
         zlib_compress_into_scratch(enc.raw_buf.view_of(), false, mut enc.deflate)
-        sw.write_streamed_page(width, height, enc.deflate.work.view_of(), gs_alphas.view_of(), flags)
+        sw_write_page_impl(
+            mut sw, page_id, true, width, height, enc.deflate.work.view_of(), gs_alphas.view_of(), flags,
+            no_annots.view_of(), enc.tr.gs_obj_ids.view_of(), enc.tr.shading_obj_ids.view_of(),
+        )
     } else {
-        sw.write_streamed_page(width, height, enc.raw_buf.view_of(), gs_alphas.view_of(), flags)
+        sw_write_page_impl(
+            mut sw, page_id, true, width, height, enc.raw_buf.view_of(), gs_alphas.view_of(), flags,
+            no_annots.view_of(), enc.tr.gs_obj_ids.view_of(), enc.tr.shading_obj_ids.view_of(),
+        )
+    }
+}
+
+// Streamed pages: the objects this encoder makes for a page (form XObjects for opacity,
+// gradient shadings, soft masks) take ids from `sw` and are written by finish_into_sw (or
+// encode_overlay_into_sw) with the page. Call after begin_page, before drawing.
+pub fn PageStreamEncoder.attach_writer(mut enc: PageStreamEncoder, sw: StreamingPdfWriter) -> () {
+    enc.dummy_writer.objects = []
+    enc.dummy_writer.next_id = sw.w.next_id
+    enc.tr.shared_font_dict = sw.font_dict_id
+    enc.tr.shared_xobj_dict = sw.xobj_dict_id
+}
+
+// Encodes a streamed page's @page margin-box overlay and writes it, with the objects it needs
+// and the page's /Page dict (its /Resources: the body's entries, then the overlay's).
+pub fn PageStreamEncoder.encode_overlay_into_sw(
+    mut enc: PageStreamEncoder,
+    mut sw: StreamingPdfWriter,
+    overlay_id: u32,
+    width: f64,
+    height: f64,
+    mut cmds: Vec<DrawCommand>,
+    fonts_reg: FontRegistry,
+    compress: bool,
+) -> () {
+    enc.begin_page(fonts_reg)
+    enc.attach_writer(sw)
+    let pg_opt = sw_take_pending_page(mut sw, overlay_id)
+    if pg_opt is .Some(pg) {
+        for gi in 0..pg.gs_alphas.len() {
+            enc.tr.gs_list.push(AlphaPair { ca_milli: pg.gs_alphas[gi].0, cap_milli: pg.gs_alphas[gi].1 })
+            enc.tr.gs_obj_ids.push(if gi < pg.gs_custom.len() { pg.gs_custom[gi] } else { 0u32 })
+        }
+        for si in 0..pg.shading_ids.len() {
+            enc.tr.shading_obj_ids.push(pg.shading_ids[si])
+        }
+    }
+    if !cmds.is_empty() {
+        enc_emit_cmds_simple(mut enc, width, height, mut cmds, compress, true)
+    }
+    sw_adopt_encoder_objects(mut sw, mut enc.dummy_writer, enc.tr.form_obj_ids.view_of())
+    if compress {
+        zlib_compress_into_scratch(enc.raw_buf.view_of(), false, mut enc.deflate)
+        sw_write_stream_obj(mut sw, overlay_id, enc.deflate.work.view_of(), true)
+    } else {
+        sw_write_stream_obj(mut sw, overlay_id, enc.raw_buf.view_of(), false)
+    }
+    if std.mem.take(mut pg_opt) is .Some(pg) {
+        let gs_alphas: Vec<(u16, u16)> = Vec.with_capacity<(u16, u16)>(enc.tr.gs_list.len())
+        for i in 0..enc.tr.gs_list.len() {
+            gs_alphas.push((enc.tr.gs_list[i].ca_milli, enc.tr.gs_list[i].cap_milli))
+        }
+        pg.gs_alphas = move gs_alphas
+        pg.gs_custom = copy_u32s(enc.tr.gs_obj_ids.view_of())
+        pg.shading_ids = copy_u32s(enc.tr.shading_obj_ids.view_of())
+        sw_write_pending_page(mut sw, pg)
     }
 }
 
@@ -3871,6 +3998,25 @@ pub struct StreamingPdfWriter {
     priv gs_obj_ids: Vec<u32>
     priv compress: bool
     priv resources_emitted: bool
+    // Form XObjects of streamed pages (named /Fm<id>), listed in the shared /XObject dict.
+    priv form_obj_ids: Vec<u32>
+    // Pages whose @page margin-box overlay is written later: their /Page dict is written
+    // with it, when the resources the overlay uses are known.
+    priv pending_pages: Vec<PendingStreamedPage>
+    priv pending_cursor: u64
+    priv pending_left: u64
+}
+
+priv struct PendingStreamedPage {
+    page_id: u32
+    body_id: u32
+    overlay_id: u32
+    annots_id: u32
+    width: f64
+    height: f64
+    gs_alphas: Vec<(u16, u16)>
+    gs_custom: Vec<u32>
+    shading_ids: Vec<u32>
 }
 
 pub fn StreamingPdfWriter.new(compress: bool) -> StreamingPdfWriter {
@@ -3912,6 +4058,10 @@ pub fn StreamingPdfWriter.new(compress: bool) -> StreamingPdfWriter {
         gs_obj_ids: []
         compress
         resources_emitted: false
+        form_obj_ids: []
+        pending_pages: []
+        pending_cursor: 0u64
+        pending_left: 0u64
     }
 }
 
@@ -3988,6 +4138,8 @@ priv fn sw_write_page_impl(
     gs_alphas: [(u16, u16)],
     flags: StreamedPageFlags,
     inline_annots: [u32],
+    gs_custom: [u32],
+    shading_ids: [u32],
 ) -> (u32, u32) {
     let body_id = pdf_alloc_id(mut sw.w)
     let overlay_id: u32 = if flags.reserve_overlay { pdf_alloc_id(mut sw.w) } else { 0u32 }
@@ -3995,18 +4147,53 @@ priv fn sw_write_page_impl(
 
     sw_write_stream_obj(mut sw, body_id, stream_bytes, flags.compressed)
 
-    let page_gs_ids: Vec<u32> = if !gs_alphas.is_empty() {
-        let v: Vec<u32> = Vec.with_capacity<u32>(gs_alphas.len())
-        for gi in 0..gs_alphas.len() {
-            let key = AlphaPair { ca_milli: gs_alphas[gi].0, cap_milli: gs_alphas[gi].1 }
-            v.push(sw_get_or_emit_gs(mut sw, key))
-        }
-        v
+    if overlay_id != 0u32 {
+        // The overlay may need resources of its own: the /Page dict is written with it.
+        sw.pending_left += 1u64
+        sw.pending_pages.push(PendingStreamedPage {
+            page_id
+            body_id
+            overlay_id
+            annots_id
+            width
+            height
+            gs_alphas: copy_alpha_pairs(gs_alphas)
+            gs_custom: copy_u32s(gs_custom)
+            shading_ids: copy_u32s(shading_ids)
+        })
     } else {
-        []
+        let page_gs_ids = sw_resolve_gs_ids(mut sw, gs_alphas, gs_custom)
+        let ids = StreamedPageIds { page_id, body_id, overlay_id, annots_id }
+        sw_write_page_dict(mut sw, ids, width, height, inline_annots, page_gs_ids.view_of(), shading_ids)
     }
 
-    let id_u = page_id.to_u64()
+    if push_page_meta {
+        sw.page_obj_ids.push(page_id)
+        sw.page_heights.push(height)
+    }
+    (overlay_id, annots_id)
+}
+
+@derive(Copy)
+priv struct StreamedPageIds {
+    page_id: u32
+    body_id: u32
+    overlay_id: u32
+    annots_id: u32
+}
+
+// `<id> 0 obj << /Type /Page .. >>`: /Resources is the shared dict unless the page has its
+// own ExtGState or Shading entries.
+priv fn sw_write_page_dict(
+    mut sw: StreamingPdfWriter,
+    ids: StreamedPageIds,
+    width: f64,
+    height: f64,
+    inline_annots: [u32],
+    page_gs_ids: [u32],
+    shading_ids: [u32],
+) -> () {
+    let id_u = ids.page_id.to_u64()
     ensure_offset_slot(mut sw.offsets, id_u)
     sw.offsets[id_u] = sw.flushed_bytes + sw.out.len()
     sw.out.push_u64(id_u)
@@ -4016,35 +4203,24 @@ priv fn sw_write_page_impl(
     push_num(mut sw.out, width)
     sw.out.push_byte(32u8)
     push_num(mut sw.out, height)
-    if overlay_id != 0u32 {
+    if ids.overlay_id != 0u32 {
         sw.out.push_str("] /Contents [")
-        sw.out.push_u64(body_id.to_u64())
+        sw.out.push_u64(ids.body_id.to_u64())
         sw.out.push_str(" 0 R ")
-        sw.out.push_u64(overlay_id.to_u64())
+        sw.out.push_u64(ids.overlay_id.to_u64())
         sw.out.push_str(" 0 R]")
     } else {
         sw.out.push_str("] /Contents ")
-        sw.out.push_u64(body_id.to_u64())
+        sw.out.push_u64(ids.body_id.to_u64())
         sw.out.push_str(" 0 R")
     }
-    if page_gs_ids.is_empty() {
+    if page_gs_ids.is_empty() && shading_ids.is_empty() {
         sw.out.push_str(" /Resources ")
         sw.out.push_u64(sw.resources_id.to_u64())
         sw.out.push_str(" 0 R")
     } else {
-        sw.out.push_str(" /Resources << /Font ")
-        sw.out.push_u64(sw.font_dict_id.to_u64())
-        sw.out.push_str(" 0 R /XObject ")
-        sw.out.push_u64(sw.xobj_dict_id.to_u64())
-        sw.out.push_str(" 0 R /ExtGState <<")
-        for gi in 0..page_gs_ids.len() {
-            sw.out.push_str(" /GS")
-            sw.out.push_u64(gi)
-            sw.out.push_byte(32u8)
-            sw.out.push_u64(page_gs_ids[gi].to_u64())
-            sw.out.push_str(" 0 R")
-        }
-        sw.out.push_str(" >> >>")
+        sw.out.push_str(" /Resources ")
+        push_streamed_page_resources(mut sw.out, sw.font_dict_id, sw.xobj_dict_id, page_gs_ids, shading_ids)
     }
     if !inline_annots.is_empty() {
         sw.out.push_str(" /Annots [")
@@ -4054,18 +4230,130 @@ priv fn sw_write_page_impl(
             sw.out.push_str(" 0 R")
         }
         sw.out.push_byte(93u8)
-    } else if annots_id != 0u32 {
+    } else if ids.annots_id != 0u32 {
         sw.out.push_str(" /Annots ")
-        sw.out.push_u64(annots_id.to_u64())
+        sw.out.push_u64(ids.annots_id.to_u64())
         sw.out.push_str(" 0 R")
     }
     sw.out.push_str(" >>\nendobj\n")
+}
 
-    if push_page_meta {
-        sw.page_obj_ids.push(page_id)
-        sw.page_heights.push(height)
+// Writes the /Page dict of a page whose overlay is written now (its resources: the body's,
+// then the overlay's own, as the encoder numbered them).
+priv fn sw_write_pending_page(mut sw: StreamingPdfWriter, pg: PendingStreamedPage) -> () {
+    let gs_ids = sw_resolve_gs_ids(mut sw, pg.gs_alphas.view_of(), pg.gs_custom.view_of())
+    let ids = StreamedPageIds { page_id: pg.page_id, body_id: pg.body_id, overlay_id: pg.overlay_id, annots_id: pg.annots_id }
+    let no_annots: Vec<u32> = []
+    sw_write_page_dict(mut sw, ids, pg.width, pg.height, no_annots.view_of(), gs_ids.view_of(), pg.shading_ids.view_of())
+}
+
+// The page of overlay `overlay_id`, taken out of the pending list (overlays are written in
+// page order).
+priv fn sw_take_pending_page(mut sw: StreamingPdfWriter, overlay_id: u32) -> Option<PendingStreamedPage> {
+    let n = sw.pending_pages.len()
+    for k in 0..n {
+        let i = (sw.pending_cursor + k) % n
+        if sw.pending_pages[i].overlay_id == overlay_id {
+            sw.pending_cursor = i + 1u64
+            let pg = std.mem.replace(mut sw.pending_pages[i], PendingStreamedPage {
+                page_id: 0u32
+                body_id: 0u32
+                overlay_id: 0u32
+                annots_id: 0u32
+                width: 0.0
+                height: 0.0
+                gs_alphas: []
+                gs_custom: []
+                shading_ids: []
+            })
+            sw.pending_left -= 1u64
+            if sw.pending_left == 0u64 {
+                sw.pending_pages = []
+                sw.pending_cursor = 0u64
+            }
+            return .Some(move pg)
+        }
     }
-    (overlay_id, annots_id)
+    .None
+}
+
+priv fn copy_u32s(v: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(v.len())
+    for i in 0..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+priv fn copy_alpha_pairs(v: [(u16, u16)]) -> Vec<(u16, u16)> {
+    let out: Vec<(u16, u16)> = Vec.with_capacity<(u16, u16)>(v.len())
+    for i in 0..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+// The ExtGState objects of a page's /GS<i> entries: alpha pairs are shared by the whole
+// document, `gs_custom[i]` (when not 0) is an object written for the page (a soft mask).
+priv fn sw_resolve_gs_ids(mut sw: StreamingPdfWriter, gs_alphas: [(u16, u16)], gs_custom: [u32]) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity<u32>(gs_alphas.len())
+    for gi in 0..gs_alphas.len() {
+        if gi < gs_custom.len() && gs_custom[gi] != 0u32 {
+            v.push(gs_custom[gi])
+        } else {
+            let key = AlphaPair { ca_milli: gs_alphas[gi].0, cap_milli: gs_alphas[gi].1 }
+            v.push(sw_get_or_emit_gs(mut sw, key))
+        }
+    }
+    v
+}
+
+// `<< /Font f 0 R /XObject x 0 R [/ExtGState << /GSi .. >>] [/Shading << /SHi .. >>] >>`
+priv fn push_streamed_page_resources(
+    mut b: std.bytes.Bytes,
+    font_dict_id: u32,
+    xobj_dict_id: u32,
+    gs_ids: [u32],
+    shading_ids: [u32],
+) -> () {
+    b.push_str("<< /Font ")
+    b.push_u64(font_dict_id.to_u64())
+    b.push_str(" 0 R /XObject ")
+    b.push_u64(xobj_dict_id.to_u64())
+    b.push_str(" 0 R")
+    if !gs_ids.is_empty() {
+        b.push_str(" /ExtGState <<")
+        for gi in 0..gs_ids.len() {
+            push_res_ref(mut b, " /GS", gi, gs_ids[gi])
+        }
+        b.push_str(" >>")
+    }
+    if !shading_ids.is_empty() {
+        b.push_str(" /Shading <<")
+        for si in 0..shading_ids.len() {
+            push_res_ref(mut b, " /SH", si, shading_ids[si])
+        }
+        b.push_str(" >>")
+    }
+    b.push_str(" >>")
+}
+
+// Writes the objects a page encoder made for one page (form XObjects, shadings, soft masks)
+// into the output. Their ids came from this writer (PageStreamEncoder.attach_writer).
+priv fn sw_adopt_encoder_objects(mut sw: StreamingPdfWriter, mut w: PdfWriter, form_ids: [u32]) -> () {
+    if w.next_id > sw.w.next_id {
+        sw.w.next_id = w.next_id
+    }
+    if !w.objects.is_empty() {
+        let objs = std.mem.take(mut w.objects)
+        for obj in move objs {
+            sw.w.objects.push(move obj)
+        }
+        sw_flush_objs(mut sw)
+    }
+    for fi in 0..form_ids.len() {
+        sw.form_obj_ids.push(form_ids[fi])
+    }
 }
 
 // Immediately flush a finished page's /Contents stream & /Page dict into `sw.out`!
@@ -4080,7 +4368,10 @@ pub fn StreamingPdfWriter.write_streamed_page(
 ) -> (u32, u32) {
     let page_id = pdf_alloc_id(mut sw.w)
     let empty_a: Vec<u32> = []
-    sw_write_page_impl(mut sw, page_id, true, width, height, stream_bytes, gs_alphas, flags, empty_a.view_of())
+    sw_write_page_impl(
+        mut sw, page_id, true, width, height, stream_bytes, gs_alphas, flags, empty_a.view_of(),
+        empty_a.view_of(), empty_a.view_of(),
+    )
 }
 
 pub fn StreamingPdfWriter.write_overlay_stream(
@@ -4090,6 +4381,9 @@ pub fn StreamingPdfWriter.write_overlay_stream(
     compressed: bool,
 ) -> () {
     sw_write_stream_obj(mut sw, overlay_id, stream_bytes, compressed)
+    if sw_take_pending_page(mut sw, overlay_id) is .Some(pg) {
+        sw_write_pending_page(mut sw, pg)
+    }
 }
 
 pub fn StreamingPdfWriter.write_page_annots_array(
@@ -4335,10 +4629,14 @@ priv fn sw_emit_fonts_and_images(
         img.data_parts = []
         img.alpha_parts = []
     }
-    let xb = std.bytes.Bytes.with_capacity(img_res_ids.len() * 16u64 + 16u64)
+    let xb = std.bytes.Bytes.with_capacity((img_res_ids.len() + sw.form_obj_ids.len()) * 16u64 + 16u64)
     xb.push_str("<<")
     for i in 0..img_res_ids.len() {
         push_res_ref(mut xb, " /Im", img_res_ids[i].to_u64(), img_obj_ids[i])
+    }
+    for i in 0..sw.form_obj_ids.len() {
+        let fid = sw.form_obj_ids[i]
+        push_res_ref(mut xb, " /Fm", fid.to_u64(), fid)
     }
     xb.push_str(" >>")
     pdf_set_object(mut sw.w, sw.xobj_dict_id, std.bytes.Bytes.into_vec(move xb))
@@ -4347,7 +4645,7 @@ priv fn sw_emit_fonts_and_images(
     rb.push_str("<< /Font ")
     rb.push_u64(sw.font_dict_id.to_u64())
     rb.push_str(" 0 R")
-    if !img_res_ids.is_empty() {
+    if !img_res_ids.is_empty() || !sw.form_obj_ids.is_empty() {
         rb.push_str(" /XObject ")
         rb.push_u64(sw.xobj_dict_id.to_u64())
         rb.push_str(" 0 R")
@@ -4367,6 +4665,14 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
     mut images: Vec<DecodedImage>,
     outlines: [OutlineEntry],
 ) -> () {
+    // The /Page dicts still waiting for an overlay (every overlay is written before this).
+    let left = std.mem.take(mut sw.pending_pages)
+    sw.pending_left = 0u64
+    for pg in left {
+        if pg.page_id != 0u32 {
+            sw_write_pending_page(mut sw, pg)
+        }
+    }
     if !sw.resources_emitted {
         let trailer_room = (sw.offsets.len() + 64u64) * 24u64 + 65536u64
         let _ = sw_emit_fonts_and_images(mut sw, fonts, mut images, trailer_room)
@@ -4460,6 +4766,7 @@ pub fn write_pdf_compressed(
     }
 
     let empty_dict: Vec<u8> = []
+    let no_u32: Vec<u32> = []
     let p_idx: u64 = 0
     for page in move pages {
         let page_id = sw.page_obj_ids[p_idx]
@@ -4486,6 +4793,8 @@ pub fn write_pdf_compressed(
                     reserve_annots: false
                 },
                 annot_ids.view_of(),
+                no_u32.view_of(),
+                no_u32.view_of(),
             )
         } else {
             let tr = tracker_new()

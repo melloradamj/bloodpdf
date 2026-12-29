@@ -4435,7 +4435,9 @@ priv fn layout_inline_atoms_floats_ex(
                     // an inline box boundary is no break opportunity
                     InlineAtomKind.Strut { .. } => false
                 }
-                let cur_is_space = a.kind is InlineAtomKind.Space { .. }
+                // white-space: break-spaces gives a break opportunity after each space, not before
+                // one: a space that does not fit takes the word before it to the next line
+                let cur_is_space = (a.kind is InlineAtomKind.Space { .. }) && a.props.white_space != WhiteSpace.BreakSpaces
                 prev_is_break_after || cur_is_space
             }
 

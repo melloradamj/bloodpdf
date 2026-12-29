@@ -124,7 +124,7 @@ priv fn render_dom_impl(
     sheet.rules = []
     let meta = build_doc_meta(dom, options)
 
-    let layout_out = layout_document_with_pages_and_cache(
+    let layout_out = layout_document_fit_pages_and_cache(
         move dom,
         move styled,
         mut fonts,
@@ -134,7 +134,7 @@ priv fn render_dom_impl(
         viewport_w,
         viewport_h,
         sheet,
-        options,
+        mut options,
     )
     for w in move layout_out.warnings {
         warnings.push(move w)
@@ -260,8 +260,6 @@ priv fn sr_process_batch(
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(mut dom, mut r.options)
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
         r.meta = build_doc_meta(dom, r.options)
-        r.content_w = content_w
-        r.content_h = content_h
 
         let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
         css.style_initial(dom)
@@ -273,7 +271,7 @@ priv fn sr_process_batch(
             before_styles: std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             after_styles: std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
         }
-        let layout_out = layout_document_with_pages_streaming_and_cache(
+        let layout_out = layout_document_fit_pages_streaming_and_cache(
             move dom,
             move styled,
             mut fonts,
@@ -283,8 +281,12 @@ priv fn sr_process_batch(
             viewport_w,
             viewport_h,
             sheet,
-            r.options,
+            mut r.options,
         )
+        // The page area the rows are laid out on (larger if the document was shrunk).
+        let (scaled_w, scaled_h) = resolve_page_content_area(sheet, r.options, 0u32, "", false)
+        r.content_w = scaled_w
+        r.content_h = scaled_h
         for w in move layout_out.warnings {
             r.warnings.push(move w)
         }

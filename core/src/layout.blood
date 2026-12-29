@@ -12043,20 +12043,15 @@ priv fn anon_fixup_undo(
     }
 }
 
-priv fn layout_document_impl(
+priv fn layout_state_new(
     move dom: DomTree,
     move styled: StyledTree,
-    mut fonts: FontRegistry,
-    mut ext_images: ImageCache,
-    content_w: f64,
-    content_h: f64,
+    move ext_images: ImageCache,
     viewport_w: f64,
     viewport_h: f64,
     move named_page_dims: Vec<(str, f64, f64)>,
     enable_lazy_tables: bool,
-) -> LayoutOutput {
-    let anon_undo = anon_fixup_dom(mut dom, mut styled, 0u64)
-    let body_id = dom_find_body(dom)
+) -> LayoutState {
     let runs = TextRunPool.new()
     for i in 0..styled.pool.styles.len() {
         if !styled.pool.styles[i].string_set.is_empty() {
@@ -12064,7 +12059,7 @@ priv fn layout_document_impl(
             break
         }
     }
-    let state = LayoutState {
+    LayoutState {
         dom
         styled
         edges: EdgePool.new()
@@ -12075,7 +12070,7 @@ priv fn layout_document_impl(
         named_page_dims
         images: []
         image_cache: Map.new<str, u32>()
-        ext_images: std.mem.replace(mut ext_images, ImageCache.new())
+        ext_images
         fixed_boxes: []
         pending_abs: []
         counters: []
@@ -12091,7 +12086,15 @@ priv fn layout_document_impl(
         edge_mru_b: BoxEdges.zero()
         edge_mru_b_id: 0xFFFF_FFFFu32
     }
+}
 
+priv fn layout_state_root(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    content_w: f64,
+    content_h: f64,
+) -> LayoutBox {
+    let body_id = dom_find_body(state.dom)
     let root_box = layout_block_box_inner(
         mut state,
         mut fonts,
@@ -12114,7 +12117,13 @@ priv fn layout_document_impl(
             }
         }
     }
+    root_box
+}
+
+priv fn layout_state_finish(move state: LayoutState, move root_box: LayoutBox, mut ext_images: ImageCache, move anon_undo: AnonFixupUndo) -> LayoutOutput {
     ext_images = move state.ext_images
+    let viewport_w = state.viewport_w
+    let viewport_h = state.viewport_h
 
     let lazy_ctx: Option<LazyTableContext> = if !state.lazy_sections.is_empty() {
         .Some(LazyTableContext {
@@ -12149,6 +12158,105 @@ priv fn layout_document_impl(
         warnings: move state.warnings
         lazy_ctx: move lazy_ctx
     }
+}
+
+priv fn layout_document_impl(
+    move dom: DomTree,
+    move styled: StyledTree,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+    content_w: f64,
+    content_h: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+    move named_page_dims: Vec<(str, f64, f64)>,
+    enable_lazy_tables: bool,
+) -> LayoutOutput {
+    let anon_undo = anon_fixup_dom(mut dom, mut styled, 0u64)
+    let cache = std.mem.replace(mut ext_images, ImageCache.new())
+    let state = layout_state_new(move dom, move styled, move cache, viewport_w, viewport_h, move named_page_dims, enable_lazy_tables)
+    let root_box = layout_state_root(mut state, mut fonts, content_w, content_h)
+    layout_state_finish(move state, move root_box, mut ext_images, move anon_undo)
+}
+
+// A fresh layout state for laying the same document out again: keeps the
+// DOM, styles and decoded images, and frees the first layout (its boxes and
+// pools) before the second one starts.
+priv fn layout_state_restart(
+    move state: LayoutState,
+    move root_box: LayoutBox,
+    move named_page_dims: Vec<(str, f64, f64)>,
+) -> LayoutState {
+    let _ = move root_box
+    let fresh = layout_state_new(
+        move state.dom,
+        move state.styled,
+        move state.ext_images,
+        state.viewport_w,
+        state.viewport_h,
+        move named_page_dims,
+        state.lazy_tables_enabled,
+    )
+    fresh.images = move state.images
+    fresh.image_cache = move state.image_cache
+    fresh
+}
+
+// Chrome's shrink-to-fit when printing (Blink LocalFrameView::
+// ForceLayoutForPagination): when the laid-out document is wider than the page
+// area, it is laid out again at that width, up to this many times the page
+// width, and the pages draw it scaled down to the page; content still wider is
+// cut at the page's edge.
+pub const PRINT_MAX_SHRINK_FACTOR: f64 = 1.5
+
+// How far (in pt) the document may pass the page area before it is shrunk:
+// one CSS px. Chrome compares exactly (in 1/64 px units), but its page area
+// is wider than ours by 1 to 2 px (it rounds the paper size and margins up
+// first), so content passing ours by under a pixel fits on Chrome's page.
+priv const PRINT_SHRINK_TOLERANCE_PT: f64 = 0.75
+
+// Lays the document out like layout_document_impl and, if it is wider than
+// the page area, again at the wider width (Chrome's shrink to fit). Sets
+// options.content_scale for the paginator and adds a warning that says so.
+priv fn layout_document_fit_impl(
+    move dom: DomTree,
+    move styled: StyledTree,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+    content_w: f64,
+    content_h: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+    sheet: Stylesheet,
+    mut options: RenderOptions,
+    enable_lazy_tables: bool,
+) -> LayoutOutput {
+    let named_dims = build_named_page_dims(sheet, options)
+    // Anonymous boxes once: a second (shrink-to-fit) layout reuses the fixed-up DOM.
+    let anon_undo = anon_fixup_dom(mut dom, mut styled, 0u64)
+    let cache = std.mem.replace(mut ext_images, ImageCache.new())
+    let state = layout_state_new(move dom, move styled, move cache, viewport_w, viewport_h, move named_dims, enable_lazy_tables)
+    let root_box = layout_state_root(mut state, mut fonts, content_w, content_h)
+    let doc_w = document_overflow_right(root_box, state.styled.pool, state.edges, state.runs)
+    if doc_w <= content_w + PRINT_SHRINK_TOLERANCE_PT || content_w <= 0.0 {
+        return layout_state_finish(move state, move root_box, mut ext_images, move anon_undo)
+    }
+
+    // Lay out again on a page area as wide as the document (at most the
+    // maximum factor), and as much taller.
+    let factor = std.f64.min(doc_w / content_w, PRINT_MAX_SHRINK_FACTOR)
+    let base_scale = page_content_scale(options)
+    options.content_scale = base_scale / factor
+    let (wide_w, wide_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
+    let state2 = layout_state_restart(move state, move root_box, build_named_page_dims(sheet, options))
+    let root2 = layout_state_root(mut state2, mut fonts, wide_w, wide_h)
+    let doc_w2 = document_overflow_right(root2, state2.styled.pool, state2.edges, state2.runs)
+    let pct = std.f64.round(100.0 / factor).to_i64()
+    // The wider page area is Ceil()'d from the page box zoomed by the factor,
+    // so content may pass it by under a pixel; anything more is cut off.
+    let cut = if doc_w2 > wide_w + PRINT_SHRINK_TOLERANCE_PT { ", cut at the right edge" } else { "" }
+    state2.warnings.push("content wider than page: shrunk to $pct%$cut")
+    layout_state_finish(move state2, move root2, mut ext_images, move anon_undo)
 }
 
 pub fn layout_document(
@@ -12297,5 +12405,63 @@ pub fn layout_document_with_pages_streaming(
         viewport_h,
         sheet,
         options,
+    )
+}
+
+// layout_document_with_pages_and_cache, shrinking a document wider than the
+// page the way Chrome does (see layout_document_fit_impl): sets
+// options.content_scale, which the paginator must then be given.
+pub fn layout_document_fit_pages_and_cache(
+    move dom: DomTree,
+    move styled: StyledTree,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+    content_w: f64,
+    content_h: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+    sheet: Stylesheet,
+    mut options: RenderOptions,
+) -> LayoutOutput {
+    layout_document_fit_impl(
+        move dom,
+        move styled,
+        mut fonts,
+        mut ext_images,
+        content_w,
+        content_h,
+        viewport_w,
+        viewport_h,
+        sheet,
+        mut options,
+        false,
+    )
+}
+
+// The streaming (lazy table) form of layout_document_fit_pages_and_cache.
+pub fn layout_document_fit_pages_streaming_and_cache(
+    move dom: DomTree,
+    move styled: StyledTree,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+    content_w: f64,
+    content_h: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+    sheet: Stylesheet,
+    mut options: RenderOptions,
+) -> LayoutOutput {
+    layout_document_fit_impl(
+        move dom,
+        move styled,
+        mut fonts,
+        mut ext_images,
+        content_w,
+        content_h,
+        viewport_w,
+        viewport_h,
+        sheet,
+        mut options,
+        true,
     )
 }

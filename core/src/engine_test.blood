@@ -1071,3 +1071,73 @@ test "engine small-caps keeps the source letters in the text layer and text-shad
     assert engine_test_bytes_contains_ascii(s14.pdf_bytes.view_of(), "/Artifact BMC\n/Span << /ActualText () >> BDC")
     assert engine_test_bytes_contains_ascii(s14.pdf_bytes.view_of(), "0 0 1 rg")
 }
+
+test "engine shrinks a document wider than the page to fit, like Chrome printing" {
+    // Default page: A4, 42.52pt margins, page area 681px (510.75pt) wide. A
+    // 1000px box after the 8px body margin makes the document 1008px wide:
+    // Chrome lays it out again 1008/681 times wider and draws it at 68%.
+    let html = "<html><body><div style=\"width:1000px;height:20px;background:#ccc;text-align:right\"><a href=\"https://x.test/\">link</a></div><p>Hello</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0] == "content wider than page: shrunk to 68%"
+    // The page content is drawn scaled (0.675595 = 510.75 / 756) and clipped to the page area.
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "q\n0.675595 0 0 0.675595 ")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " re\nW n\n")
+    // The link at the box's right end is moved with the content, onto the page.
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/Rect [541.339 ")
+
+    // Content that fits is not touched.
+    let fits = render_html_to_pdf("<html><body><div style=\"width:600px;height:20px\"></div><p>Hello</p></body></html>", opts)
+    assert fits.warnings.is_empty()
+    assert !engine_test_bytes_contains_ascii(fits.pdf_bytes.view_of(), " re\nW n\n")
+}
+
+test "engine shrinks at most to two thirds and cuts content still wider" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf("<html><body><p style=\"white-space:nowrap\">wide</p><div style=\"width:3000px;height:20px\"></div></body></html>", opts)
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0] == "content wider than page: shrunk to 67%, cut at the right edge"
+}
+
+test "engine shrink to fit makes pages taller in layout units, so fewer pages" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><head><style>p{margin:0;line-height:20px}</style></head><body>")
+    for i in 0..120u64 {
+        b.push_str("<p>Line ")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    let raw_narrow = b.clone()
+    b.push_str("<div style=\"width:1000px;height:1px\"></div></body></html>")
+    raw_narrow.push_str("</body></html>")
+    let opts = RenderOptions.default()
+    let narrow_vec = std.bytes.Bytes.into_vec(move raw_narrow)
+    let wide_vec = std.bytes.Bytes.into_vec(move b)
+    let narrow = render_html_to_pdf(std.bytes.to_str(narrow_vec.view_of())?, opts)
+    let wide = render_html_to_pdf(std.bytes.to_str(wide_vec.view_of())?, opts)
+    assert narrow.page_count == 3u32
+    assert wide.page_count == 2u32
+}
+
+test "engine shrinks a wide document on the streaming table path too" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body><div style=\"width:900px;height:10px\"></div><table><tbody>")
+    for i in 1..301u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(std.bytes.to_str(raw.view_of())?, opts)
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0] == "content wider than page: shrunk to 75%"
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "Row 300")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " re\nW n\n")
+}

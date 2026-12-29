@@ -50,6 +50,9 @@ priv struct PageBuilder {
     content_h: f64
     margin_left_lu: f64
     raw_right_x: f64
+    // content_scale of the page: content_w / content_h are in the scaled-up
+    // layout units, content_x / content_y (the margins) are real page points.
+    scale: f64
     boxes: Vec<LayoutBox>
     string_first: Vec<(str, str)>
     string_last: Vec<(str, str)>
@@ -330,9 +333,20 @@ pub fn resolve_page_content_area(
     let mb_lu = blink_layout_unit_trunc_pt(raw.margin_bottom)
     let bw_h = page_bdr_w(raw.border_left) + page_bdr_w(raw.border_right)
     let bw_v = page_bdr_w(raw.border_top) + page_bdr_w(raw.border_bottom)
-    let cw = std.f64.max(36.0, blink_ceil_px_pt(w_lu - ml_lu - mr_lu - bw_h))
-    let ch = std.f64.max(36.0, blink_ceil_px_pt(h_lu - mt_lu - mb_lu - bw_v))
+    // A shrunk document (content_scale < 1) is laid out on a page box zoomed
+    // by 1/content_scale (Blink PageContainerLayoutAlgorithm: page style with
+    // zoom = PaginationScaleFactor), whose page area is then Ceil()'d as
+    // usual; the page draws it scaled down by content_scale.
+    let zoom = 1.0 / page_content_scale(options)
+    let cw = std.f64.max(36.0, blink_ceil_px_pt((w_lu - ml_lu - mr_lu - bw_h) * zoom))
+    let ch = std.f64.max(36.0, blink_ceil_px_pt((h_lu - mt_lu - mb_lu - bw_v) * zoom))
     (cw, ch)
+}
+
+// The content scale of the pages, kept in (0, 1]; 1.0 for any value out of range.
+pub fn page_content_scale(options: RenderOptions) -> f64 {
+    let s = options.content_scale
+    if s > 0.0 && s < 1.0 { s } else { 1.0 }
 }
 
 pub fn resolve_named_page_geometry(
@@ -392,9 +406,10 @@ priv fn new_page_builder_named(
     let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank)
     let spec = resolve_named_page_geometry(sheet, options, page_index, page_name, is_blank)
     let (content_w, content_h) = resolve_page_content_area(sheet, options, page_index, page_name, is_blank)
+    let scale = page_content_scale(options)
     if root_dir == Direction.Rtl {
         // Blink anchors RTL page content box to right edge of LayoutUnit page box minus margin_right
-        spec.margin_left = blink_layout_unit_pt(raw.width) - spec.margin_right - content_w
+        spec.margin_left = blink_layout_unit_pt(raw.width) - spec.margin_right - content_w * scale
     }
     let margin_left_lu = blink_layout_unit_trunc_pt(raw.margin_left)
     let raw_right_x = raw.width - blink_layout_unit_trunc_pt(raw.margin_right)
@@ -405,6 +420,7 @@ priv fn new_page_builder_named(
         content_h
         margin_left_lu
         raw_right_x
+        scale
         spec
         page_name: page_name.clone()
         is_blank
@@ -502,7 +518,7 @@ priv fn paint_page_bg(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_bg: Co
     }
     if !pb.is_blank && !canvas_bg.is_transparent() {
         cmds.push(DrawCommand.FillRect {
-            rect: Rect { x: pb.content_x, y: pb.content_y, w: pb.content_w, h: pb.content_h }
+            rect: Rect { x: pb.content_x, y: pb.content_y, w: pb.content_w * pb.scale, h: pb.content_h * pb.scale }
             radii: CornerRadii.zero()
             color: canvas_bg
         })
@@ -519,6 +535,32 @@ priv fn paint_page_bg(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_bg: Co
             h: std.f64.max(1.0, pb.spec.height - pb.spec.margin_top - pb.spec.margin_bottom)
         }
         paint_borders_sides(mut cmds, pbox, CornerRadii.zero(), bt, br, bb, bl)
+    }
+}
+
+// Opens the content of a shrunk page (scale < 1): the layout's page area
+// (content_w x content_h at content_x, content_y) is drawn scaled by `scale`
+// onto the real page area and cut at its left and right edges, as Chrome
+// clips page content to the page area. An unscaled page gets no commands.
+priv fn begin_page_content_scale(mut cmds: Vec<DrawCommand>, pb: PageBuilder) -> () {
+    let s = pb.scale
+    if s >= 1.0 {
+        return
+    }
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.Transform {
+        matrix: Matrix2D { a: s, b: 0.0, c: 0.0, d: s, e: pb.content_x * (1.0 - s), f: pb.content_y * (1.0 - s) }
+    })
+    // In layout units the real page spans y from content_y - content_y / s, for height / s.
+    cmds.push(DrawCommand.ClipRect {
+        rect: Rect { x: pb.content_x, y: pb.content_y - pb.content_y / s, w: pb.content_w, h: pb.spec.height / s }
+        radii: CornerRadii.zero()
+    })
+}
+
+priv fn end_page_content_scale(mut cmds: Vec<DrawCommand>, scale: f64) -> () {
+    if scale < 1.0 {
+        cmds.push(DrawCommand.RestoreState)
     }
 }
 
@@ -925,12 +967,15 @@ priv fn flush_ready_pages(
             && (p.stream_fixed_needs_writer
                 || box_tree_needs_writer_objects(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32))
         p.stream_cmds.truncate(0u64)
+        let pg_scale = p.pages[pg_u].scale
         if needs_writer {
             paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
+            begin_page_content_scale(mut p.stream_cmds, p.pages[pg_u])
             paint_children_z_ordered(
                 mut p.stream_cmds, move boxes, p.style_pool, p.edge_pool,
                 p.run_pool, mut p.extras, fonts, images,
             )
+            end_page_content_scale(mut p.stream_cmds, pg_scale)
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
@@ -950,6 +995,7 @@ priv fn flush_ready_pages(
         } else {
             p.stream_enc.begin_page(fonts)
             paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
+            begin_page_content_scale(mut p.stream_cmds, p.pages[pg_u])
             let n_top = boxes.len()
             let any_z = for bi in 0..n_top {
                 if box_z_index(boxes[bi], p.extras.view_of()) != 0 {
@@ -1012,6 +1058,7 @@ priv fn flush_ready_pages(
                     }
                 }
             }
+            end_page_content_scale(mut p.stream_cmds, pg_scale)
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
@@ -1054,8 +1101,8 @@ priv fn flush_ready_pages(
                             page_num: pg_u32 + 1u32
                             width: pw
                             height: ph
-                            content_w: p.pages[pg_u].content_w
-                            content_h: p.pages[pg_u].content_h
+                            content_w: p.pages[pg_u].content_w * pg_scale
+                            content_h: p.pages[pg_u].content_h * pg_scale
                             margin_left_lu: p.pages[pg_u].margin_left_lu
                             raw_right_x: p.pages[pg_u].raw_right_x
                             spec_idx: sidx
@@ -1126,8 +1173,9 @@ priv fn Paginator.mark_current_page_blank(mut p: Paginator) -> () {
     p.pages[u].is_blank = true
     p.pages[u].content_x = blank_spec.margin_left
     p.pages[u].content_y = blank_spec.margin_top
-    p.pages[u].content_w = std.f64.max(36.0, blank_spec.width - blank_spec.margin_left - blank_spec.margin_right)
-    p.pages[u].content_h = std.f64.max(36.0, blank_spec.height - blank_spec.margin_top - blank_spec.margin_bottom)
+    let s = p.pages[u].scale
+    p.pages[u].content_w = std.f64.max(36.0, blank_spec.width - blank_spec.margin_left - blank_spec.margin_right) / s
+    p.pages[u].content_h = std.f64.max(36.0, blank_spec.height - blank_spec.margin_top - blank_spec.margin_bottom) / s
     p.pages[u].spec = blank_spec
 }
 
@@ -1278,6 +1326,28 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32) 
     }
 }
 
+// A y position on page `page_index`, from layout units to real page points
+// (they differ on a shrunk page, see begin_page_content_scale).
+priv fn Paginator.real_y(p: Paginator, page_index: u32, y: f64) -> f64 {
+    let u = page_index.to_u64()
+    if u >= p.pages.len() || p.pages[u].scale >= 1.0 {
+        return y
+    }
+    let cy = p.pages[u].content_y
+    cy + (y - cy) * p.pages[u].scale
+}
+
+priv fn Paginator.real_rect(p: Paginator, page_index: u32, r: Rect) -> Rect {
+    let u = page_index.to_u64()
+    if u >= p.pages.len() || p.pages[u].scale >= 1.0 {
+        return r
+    }
+    let s = p.pages[u].scale
+    let cx = p.pages[u].content_x
+    let cy = p.pages[u].content_y
+    Rect { x: cx + (r.x - cx) * s, y: cy + (r.y - cy) * s, w: r.w * s, h: r.h * s }
+}
+
 priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index: u32, depth: u32) -> () {
     if depth >= MAX_PAGINATE_DEPTH {
         return
@@ -1288,16 +1358,18 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
         if eidx < p.extras.len() {
             if !p.extras[eidx].anchor_id.is_empty() && !p.anchor_ids.contains(p.extras[eidx].anchor_id) {
                 let aid = p.anchors.len().to_u32()
-                p.anchors.push(AnchorPos { page_index, y: b.rect.y })
+                let ay = p.real_y(page_index, b.rect.y)
+                p.anchors.push(AnchorPos { page_index, y: ay })
                 p.anchor_ids.insert(p.extras[eidx].anchor_id.clone(), aid)
             }
             let h_lvl = p.extras[eidx].heading_level
             if h_lvl >= 1u8 && h_lvl <= 6u8 && !p.extras[eidx].heading_text.is_empty() {
+                let oy = p.real_y(page_index, b.rect.y)
                 p.outlines.push(OutlineEntry {
                     title: p.extras[eidx].heading_text.clone()
                     level: h_lvl
                     page_index
-                    y: b.rect.y
+                    y: oy
                 })
             }
             if !p.extras[eidx].link_href.is_empty() && b.rect.w > 0.0 && b.rect.h > 0.0 {
@@ -1308,9 +1380,10 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
                     || b.kind == BoxKind.Svg
                     || b.children.is_empty()
                 if is_link_carrier {
+                    let lr = p.real_rect(page_index, b.rect)
                     p.raw_links.push(RawLink {
                         page_index
-                        rect: b.rect
+                        rect: lr
                         href: p.extras[eidx].link_href.clone()
                     })
                 }
@@ -1333,16 +1406,18 @@ priv fn record_box_own_metadata(mut p: Paginator, b: LayoutBox, page_index: u32,
         if eidx < p.extras.len() {
             if !p.extras[eidx].anchor_id.is_empty() && !p.anchor_ids.contains(p.extras[eidx].anchor_id) {
                 let aid = p.anchors.len().to_u32()
-                p.anchors.push(AnchorPos { page_index, y: y_pos })
+                let ay = p.real_y(page_index, y_pos)
+                p.anchors.push(AnchorPos { page_index, y: ay })
                 p.anchor_ids.insert(p.extras[eidx].anchor_id.clone(), aid)
             }
             let h_lvl = p.extras[eidx].heading_level
             if h_lvl >= 1u8 && h_lvl <= 6u8 && !p.extras[eidx].heading_text.is_empty() {
+                let oy = p.real_y(page_index, y_pos)
                 p.outlines.push(OutlineEntry {
                     title: p.extras[eidx].heading_text.clone()
                     level: h_lvl
                     page_index
-                    y: y_pos
+                    y: oy
                 })
             }
         }
@@ -3714,6 +3789,76 @@ priv fn compose_transforms(ops: [TransformOp], rect: Rect, origin: TransformOrig
     Matrix2D.mul(m, Matrix2D.translate(-ox, -oy))
 }
 
+// The bounding box (x0, y0, x1, y1) of a box's scrollable overflow, in its
+// parent's coordinates: its border box, plus its text runs' and children's
+// overflow unless it clips them (overflow other than visible), mapped through
+// its transform. Margins, shadows and outlines are not part of it, nor are
+// position: fixed boxes (laid out apart), as in Blink's document rect.
+priv fn box_scrollable_overflow(
+    b: LayoutBox,
+    style_pool: StylePool,
+    run_pool: TextRunPool,
+    depth: u32,
+) -> (f64, f64, f64, f64) {
+    let x0 = b.rect.x
+    let y0 = b.rect.y
+    let x1 = b.rect.x + std.f64.max(0.0, b.rect.w)
+    let y1 = b.rect.y + std.f64.max(0.0, b.rect.h)
+    let sid = b.style_id.to_u64()
+    if sid >= style_pool.styles.len() {
+        return (x0, y0, x1, y1)
+    }
+    if style_pool.styles[sid].overflow == Overflow.Visible && depth < MAX_PAGINATE_DEPTH {
+        let rs = b.run_start.to_u64()
+        for k in 0..b.run_len.to_u64() {
+            if rs + k >= run_pool.len() {
+                break
+            }
+            let rc = run_pool.get(rs + k)
+            let rx = rc.x.to_f64()
+            x0 = std.f64.min(x0, rx)
+            x1 = std.f64.max(x1, rx + std.f64.max(0.0, rc.width.to_f64()))
+        }
+        for i in 0..b.children.len() {
+            let (cx0, cy0, cx1, cy1) = box_scrollable_overflow(b.children[i], style_pool, run_pool, depth + 1u32)
+            x0 = std.f64.min(x0, cx0)
+            y0 = std.f64.min(y0, cy0)
+            x1 = std.f64.max(x1, cx1)
+            y1 = std.f64.max(y1, cy1)
+        }
+    }
+    if !style_pool.styles[sid].transforms.is_empty() {
+        let m = compose_transforms(
+            style_pool.styles[sid].transforms.view_of(),
+            snap_rect_px(b.rect),
+            style_pool.styles[sid].transform_origin,
+        )
+        let p00 = m.apply(Point { x: x0, y: y0 })
+        let p10 = m.apply(Point { x: x1, y: y0 })
+        let p01 = m.apply(Point { x: x0, y: y1 })
+        let p11 = m.apply(Point { x: x1, y: y1 })
+        return (
+            std.f64.min(std.f64.min(p00.x, p10.x), std.f64.min(p01.x, p11.x)),
+            std.f64.min(std.f64.min(p00.y, p10.y), std.f64.min(p01.y, p11.y)),
+            std.f64.max(std.f64.max(p00.x, p10.x), std.f64.max(p01.x, p11.x)),
+            std.f64.max(std.f64.max(p00.y, p10.y), std.f64.max(p01.y, p11.y)),
+        )
+    }
+    (x0, y0, x1, y1)
+}
+
+// The right edge of a laid-out document's content (in layout units, from the
+// left of the page area): what Chrome compares with the page width to decide
+// whether to shrink the document when printing. Overflow to the left does not
+// count (it cannot be scrolled to either). The root box is laid out at x = 0;
+// the paginator places it after its left margin, so that margin counts.
+pub fn document_overflow_right(root: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, run_pool: TextRunPool) -> f64 {
+    let (_, _, x1, _) = box_scrollable_overflow(root, style_pool, run_pool, 0u32)
+    let eid = root.edges_id.to_u64()
+    let root_x = if eid < edge_pool.edges.len() { edge_pool.edges[eid].margin.left } else { 0.0 }
+    root_x + x1
+}
+
 priv fn push_rounded_rect_path_ops(mut ops: Vec<PathOp>, rect: Rect, radii: CornerRadii) -> () {
     let x = rect.x
     let y = rect.y
@@ -5368,9 +5513,12 @@ priv fn paint_single_page_builder(
 
     // Optional @page background fill + propagated <body> canvas background
     paint_page_bg(mut cmds, pb, canvas_bg)
+    begin_page_content_scale(mut cmds, pb)
+    let pg_scale = pb.scale
 
     // Paint page flow boxes in z-index order (moves boxes & text runs with 0 clones!)
     paint_children_z_ordered(mut cmds, move pb.boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    end_page_content_scale(mut cmds, pg_scale)
 
     // Paint position: fixed elements in page-box coordinates on EVERY page
     paint_fixed_boxes_into(
@@ -5381,8 +5529,8 @@ priv fn paint_single_page_builder(
     paint_margin_boxes(
         mut cmds,
         pb.spec,
-        pb.content_w,
-        pb.content_h,
+        pb.content_w * pg_scale,
+        pb.content_h * pg_scale,
         pb.margin_left_lu,
         pb.raw_right_x,
         page_num,
@@ -5532,8 +5680,8 @@ pub fn paginate_document_compressed(
             paint_margin_boxes(
                 mut built.stream_cmds,
                 pb.spec,
-                pb.content_w,
-                pb.content_h,
+                pb.content_w * pb.scale,
+                pb.content_h * pb.scale,
                 pb.margin_left_lu,
                 pb.raw_right_x,
                 page_num,

@@ -3105,6 +3105,11 @@ pub struct RenderOptions {
     pub title: str
     pub author: str
     pub compress: bool
+    // Scale of the page content (1.0: none). Layout uses a content area
+    // 1/content_scale times the page's and pages draw it scaled down by
+    // content_scale. The engine lowers it when the content is wider than the
+    // page, the way Chrome shrinks such a document to fit when printing.
+    pub content_scale: f64
 }
 
 pub fn RenderOptions.default() -> RenderOptions {
@@ -3121,6 +3126,7 @@ pub fn RenderOptions.default() -> RenderOptions {
         title: ""
         author: ""
         compress: true
+        content_scale: 1.0
     }
 }
 

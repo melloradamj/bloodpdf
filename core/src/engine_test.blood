@@ -2346,3 +2346,33 @@ test "a streamed table and the content after it sit where the whole-document pat
         }
     }
 }
+
+test "inline content after a streamed table is drawn in an anonymous block" {
+    // The body's children after the streamed table are laid out one by one: text was dropped
+    // and inline elements had no line box.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let tail = "TAILTEXT <b>BOLDTAIL</b> more<p>PARA</p>LASTTEXT"
+    let whole = render_html_to_pdf(engine_test_body_table_tail(127u64, "", tail), opts)
+    let res = render_html_to_pdf(engine_test_body_table_tail(300u64, "", tail), opts)
+    for m in ["TAILTEXT ", "BOLDTAIL", "LASTTEXT"] {
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), m) == 1u32
+    }
+    // The same gaps as the whole document: the paragraph follows the text's line box, the
+    // last text the paragraph.
+    let pdfs = [whole.pdf_bytes.view_of(), res.pdf_bytes.view_of()]
+    let gaps: Vec<f64> = []
+    for pdf in pdfs {
+        if engine_test_text_xy(pdf, "BOLDTAIL") is .Some(f) {
+            if engine_test_text_xy(pdf, "PARA") is .Some(p) {
+                if engine_test_text_xy(pdf, "LASTTEXT") is .Some(l) {
+                    gaps.push(f.1 - p.1)
+                    gaps.push(p.1 - l.1)
+                }
+            }
+        }
+    }
+    assert gaps.len() == 4u64
+    assert std.f64.abs(gaps[0] - gaps[2]) < 0.01
+    assert std.f64.abs(gaps[1] - gaps[3]) < 0.01
+}

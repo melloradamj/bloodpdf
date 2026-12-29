@@ -1675,11 +1675,11 @@ priv fn min_keep_height_for_next(b: LayoutBox, style_pool: StylePool, edge_pool:
             let child = b.children[i]
             if child.kind == BoxKind.TableHeaderGroup {
                 h = h + child.rect.h
-            } else if child.kind == BoxKind.TableBodyGroup && !child.children.is_empty() {
-                h = h + child.children[0].rect.h
-                break
             } else if child.kind == BoxKind.TableBodyGroup && child.flags == BOX_FLAG_LAZY_TABLE {
                 h = h + 20.0
+                break
+            } else if child.kind == BoxKind.TableBodyGroup && !child.children.is_empty() {
+                h = h + child.children[0].rect.h
                 break
             } else if child.kind == BoxKind.TableRow {
                 h = h + child.rect.h
@@ -5443,6 +5443,17 @@ priv fn clamp_border_side(b: BorderSide) -> BorderSide {
     }
 }
 
+// One side of an inset / outset border is a solid border in its own shade (Blink paints the top
+// and left of inset darker, the bottom and right lighter; outset the other way round). Groove and
+// ridge stay as they are: their two halves are shaded by the side's inward normal when drawn.
+priv fn bevel_border_side(b: BorderSide, top_or_left: bool) -> BorderSide {
+    if b.style == BorderStyle.Inset || b.style == BorderStyle.Outset {
+        let darken = top_or_left == (b.style == BorderStyle.Inset)
+        return BorderSide { width: b.width, style: BorderStyle.Solid, color: blink_bevel_color(b.color, darken) }
+    }
+    b
+}
+
 // Blink ToPixelSnappedRect: snap outer box corners to integer CSS pixels (round(px) * 0.75pt).
 priv fn snap_rect_px(r: Rect) -> Rect {
     let x0 = blink_snap_px_pt(r.x)
@@ -5544,10 +5555,10 @@ priv fn paint_borders_sides(
     border_bottom_in: BorderSide,
     border_left_in: BorderSide,
 ) -> () {
-    let border_top = clamp_border_side(border_top_in)
-    let border_right = clamp_border_side(border_right_in)
-    let border_bottom = clamp_border_side(border_bottom_in)
-    let border_left = clamp_border_side(border_left_in)
+    let border_top = bevel_border_side(clamp_border_side(border_top_in), true)
+    let border_right = bevel_border_side(clamp_border_side(border_right_in), false)
+    let border_bottom = bevel_border_side(clamp_border_side(border_bottom_in), false)
+    let border_left = bevel_border_side(clamp_border_side(border_left_in), true)
     if borders_sides_are_uniform(border_top, border_right, border_bottom, border_left) {
         let bw = border_top.width
         let inset = bw * 0.5
@@ -7759,6 +7770,38 @@ pub fn StreamingPaginatorSession.stream_loaded_rows(
     sess.stream_loaded_rows_opt_first(.None, mut fonts, mut images)
 }
 
+// The <tbody>s after the streamed one in the same table (see lazy_table_later_bodies).
+pub fn StreamingPaginatorSession.later_bodies(sess: StreamingPaginatorSession, tbody_id: u32) -> Vec<u32> {
+    if sess.p.lazy_ctx is .Some(lazy) {
+        lazy_table_later_bodies(lazy, tbody_id, sess.p.style_pool)
+    } else {
+        []
+    }
+}
+
+// Measuring pass: add the loaded rows' column widths to `hint` instead of laying them out.
+pub fn StreamingPaginatorSession.measure_loaded_rows(
+    mut sess: StreamingPaginatorSession,
+    mut hint: TableColHint,
+    mut fonts: FontRegistry,
+    mut images: Vec<DecodedImage>,
+) -> () {
+    if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+        lazy_table_measure_rows(
+            mut lazy,
+            sess.sec_idx,
+            mut hint,
+            mut sess.p.style_pool,
+            mut sess.p.edge_pool,
+            mut sess.p.run_pool,
+            mut sess.p.extras,
+            mut images,
+            mut fonts,
+        )
+        sess.p.lazy_ctx = .Some(move lazy)
+    }
+}
+
 pub fn StreamingPaginatorSession.take_lazy_dom_and_styles(
     mut sess: StreamingPaginatorSession,
 ) -> Option<(DomTree, Vec<u32>, Map<u32, u32>, Map<u32, u32>)> {
@@ -7894,7 +7937,20 @@ pub fn StreamingPaginatorSession.close_table_and_body(
     place_table_emit_captions(mut sess.p, move b_caps, sess.table_x_offset, true)
     sess.p.lazy_ctx = .None
 
+    // The body's blocks after the table were laid out one by one: put the collapsed vertical margin
+    // between neighbours back (CSS 2.1 §8.3.1), starting from the table's bottom margin.
+    let prev_mb = box_margin(sess.table, sess.p.edge_pool).bottom
     for tb in move trailing_body {
+        let m = box_margin(tb, sess.p.edge_pool)
+        let gap = if prev_mb >= 0.0 && m.top >= 0.0 {
+            std.f64.max(prev_mb, m.top)
+        } else if prev_mb <= 0.0 && m.top <= 0.0 {
+            std.f64.min(prev_mb, m.top)
+        } else {
+            prev_mb + m.top
+        }
+        sess.p.apply_flow_gap(gap, tb.rect.h, m.top)
+        prev_mb = m.bottom
         sess.p.place_box(move tb, sess.root_x, sess.fixed_boxes.view_of(), fonts, images.view_of())
         flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), fonts, images.view_of(), sess.p.cur_page.to_u64())
     }

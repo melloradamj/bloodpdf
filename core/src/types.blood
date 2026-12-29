@@ -1410,6 +1410,11 @@ pub struct ComputedStyle {
     pub color: Color
     pub font_family: Vec<str>
     pub font_size: f64
+    // Absolute-size keyword the font size derives from (1 = xx-small .. 4 = medium .. 8 = xxx-large,
+    // 0 = none) and the em/% factor applied since. Chromium keeps these so a generic `monospace`
+    // element gets its smaller default size (13px instead of 16px, CSS Fonts 4 §2.5).
+    pub font_size_kw: u8 = 4u8
+    pub font_size_kw_mult: f64 = 1.0
     pub font_weight: u16
     pub font_style: FontStyle
     pub line_height: f64
@@ -1999,6 +2004,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.z_index != b.z_index || a.opacity != b.opacity
         || a.color != b.color || a.background_color != b.background_color
         || a.font_size != b.font_size || a.font_weight != b.font_weight || a.font_style != b.font_style
+        || a.font_size_kw != b.font_size_kw || a.font_size_kw_mult != b.font_size_kw_mult
         || a.text_align != b.text_align || a.vertical_align != b.vertical_align
     {
         return false
@@ -2213,6 +2219,53 @@ pub fn StylePool.intern(mut pool: StylePool, move s: ComputedStyle) -> u32 {
 // Blink Fixed-Point (LayoutUnit 1/64px) & Pixel-Snapping Helpers
 // 100% deterministic across Native CLI and Wasm (uses floor(x + 0.5) only).
 // ============================================================================
+
+// Blink Color::Dark() / Color::Light() (color.cc): scale the channels so the brightest one moves
+// by 0.33, truncating like Blink (channel * nextafterf(256, 0)).
+priv fn blink_color_scale(c: Color, lighten: bool) -> Color {
+    let r = c.r.to_f64() / 255.0
+    let g = c.g.to_f64() / 255.0
+    let b = c.b.to_f64() / 255.0
+    let v = std.f64.max(r, std.f64.max(g, b))
+    if lighten && v == 0.0 {
+        return Color.rgba(84, 84, 84, c.a)
+    }
+    if !lighten && c.r == 255 && c.g == 255 && c.b == 255 {
+        return Color.rgba(171, 171, 171, c.a)
+    }
+    let m: f64 = if lighten { std.f64.min(1.0, v + 0.33) / v } else if v == 0.0 { 0.0 } else { std.f64.max(0.0, (v - 0.33) / v) }
+    let k: f64 = 255.99998
+    Color.rgba(
+        std.f64.min(255.0, std.f64.floor(r * m * k)).to_u8(),
+        std.f64.min(255.0, std.f64.floor(g * m * k)).to_u8(),
+        std.f64.min(255.0, std.f64.floor(b * m * k)).to_u8(),
+        c.a,
+    )
+}
+
+// Colour Blink paints for one side of an inset / outset / groove / ridge border
+// (BoxBorderPainter CalculateBorderStyleColor): the side is darkened (`darken`, e.g. top and
+// left of inset) or lightened. A colour within 0x202020 of black has no darker shade, so both
+// shades are lightened (once and twice); one closer to white than 0xEBEBEB stays as is when lightened.
+pub fn blink_bevel_color(c: Color, darken: bool) -> Color {
+    let r = c.r.to_f64()
+    let g = c.g.to_f64()
+    let b = c.b.to_f64()
+    let very_dark = r * r + g * g + b * b <= 3.0 * 32.0 * 32.0
+    if darken {
+        return if very_dark { blink_color_scale(c, true) } else { blink_color_scale(c, false) }
+    }
+    if very_dark {
+        return blink_color_scale(blink_color_scale(c, true), true)
+    }
+    let wr = 255.0 - r
+    let wg = 255.0 - g
+    let wb = 255.0 - b
+    if wr * wr + wg * wg + wb * wb < 3.0 * 20.0 * 20.0 {
+        return c
+    }
+    blink_color_scale(c, true)
+}
 
 // Blink StyleBuilderConverter::ClampLineWidth (style_builder_converter.cc:1961-1968):
 // non-zero CSS border widths in (0, 1px) snap to 1px (0.75pt); >= 1px floor to integer CSS px.
@@ -3314,6 +3367,31 @@ pub struct PdfDocument {
 // Top-Level Render Options & Result
 // ============================================================================
 
+// Column widths a long table body's later rows ask for (CSS 2.1 §17.5.2.2: the automatic table
+// layout uses every cell). A streamed <tbody> is laid out once its first rows are parsed, so the
+// renderer first runs a measuring pass over the whole document and hands its results to the real
+// pass, keyed by the <tbody> node (the same in both passes).
+@derive(Copy)
+pub struct TableSpanHint {
+    pub c0: u32
+    pub span: u32
+    pub min_w: f64
+    pub max_w: f64
+}
+
+pub struct TableColHint {
+    pub tbody_node: u32
+    pub col_min: Vec<f64>
+    pub col_max: Vec<f64>
+    // 0 = no fixed width / percentage seen in that column
+    pub col_fixed: Vec<f64>
+    pub col_pct: Vec<f64>
+    pub spans: Vec<TableSpanHint>
+    // How far a column's widest unbreakable content reaches from the cell's left edge (see
+    // measure_section_cols): content wider than its column overflows the table.
+    pub col_ink: Vec<f64> = []
+}
+
 pub struct RenderOptions {
     pub page_width: f64
     pub page_height: f64
@@ -3332,6 +3410,7 @@ pub struct RenderOptions {
     // content_scale. The engine lowers it when the content is wider than the
     // page, the way Chrome shrinks such a document to fit when printing.
     pub content_scale: f64
+    pub table_col_hints: Vec<TableColHint> = []
 }
 
 pub fn RenderOptions.default() -> RenderOptions {

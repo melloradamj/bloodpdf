@@ -1046,6 +1046,85 @@ test "engine gh6 soft hyphen pdf output unbroken vs narrow broken" {
 
 
 
+// Rows of a long table: the notes cell of row `long_at` is very long.
+priv fn engine_test_long_table(n_rows: u64, long_at: u64) -> str {
+    let s = "<html><head><style>td { border-bottom: 1px solid #ccc }</style></head><body><table><thead><tr><th>Item</th><th>Desc</th><th>Price</th><th>Notes</th></tr></thead><tbody>"
+    for i in 0..n_rows {
+        let note = if i == long_at {
+            "a much longer note that keeps going with many more words so that the notes column needs far more room than every other column of this table put together"
+        } else {
+            "note"
+        }
+        s.push("<tr><td>Item number $i</td><td>medium description text</td><td>$i.00</td><td>$note</td></tr>")
+    }
+    s.push("</tbody></table><p>first after</p><p>second after</p></body></html>")
+    s
+}
+
+test "streamed long table sizes its columns from every row" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    // 300 rows stream in batches of 128: the long cell in row 210 is parsed after the table is laid out
+    let early = render_html_to_pdf(engine_test_long_table(300u64, 0u64), opts)
+    let late = render_html_to_pdf(engine_test_long_table(300u64, 210u64), opts)
+    assert early.page_count > 0u32
+    assert late.page_count == early.page_count
+}
+
+test "blocks after a streamed table keep their margins" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(engine_test_long_table(140u64, 1000u64), opts)
+    let pdf = res.pdf_bytes.view_of()
+    // relative text move between the two paragraphs: line height plus the 1em margin between them
+    let needle = " Td\n(second after) Tj"
+    let pos: Option<u64> = for i in 0..(pdf.len() - needle.len()) {
+        let ok = for j in 0..needle.len() {
+            if pdf[i + j] != needle.byte(j) { break false }
+        } else { true }
+        if ok { break .Some(i) }
+    } else { .None }
+    assert pos is .Some(_)
+    if pos is .Some(p) {
+        let k = p
+        while k > 0u64 && pdf[k - 1u64] != ' ' { k -= 1u64 }
+        let dy_s = std.text.from_utf8_lossy(pdf[k..p])
+        let dy = try { std.num.parse_f64(dy_s)? } catch { std.Malformed { .. } => 0.0 }
+        assert dy < -20.0
+    }
+}
+
+test "a block whose top margin does not fit starts the next page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let page = "<html><head><style>@page { size: 200pt 200pt; margin: 0 } body { margin: 0 } div { height: 10pt }</style></head><body><div style=\"height:180pt\"></div>"
+    // 20pt left: a 30pt margin does not fit, so the box moves (margin truncated at the page top)
+    let no_fit = render_html_to_pdf("$page<div style=\"margin-top:30pt\">x</div></body></html>", opts)
+    assert no_fit.page_count == 2u32
+    // a 5pt margin and the 10pt box fit
+    let fits = render_html_to_pdf("$page<div style=\"margin-top:5pt\">x</div></body></html>", opts)
+    assert fits.page_count == 1u32
+}
+
+test "every tbody of a streamed table is rendered" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let s = "<html><body><table><tbody>"
+    for i in 0..200u64 { s.push("<tr><td>first $i</td><td>v</td></tr>") }
+    s.push("</tbody><tbody>")
+    for i in 0..200u64 { s.push("<tr><td>second $i</td><td>v</td></tr>") }
+    s.push("</tbody><tbody>")
+    for i in 0..50u64 { s.push("<tr><td>third $i</td><td>v</td></tr>") }
+    s.push("</tbody></table><p>after</p></body></html>")
+    let res = render_html_to_pdf(s, opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(first 199) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(second 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(second 199) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(third 49) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(after) Tj")
+}
+
 test "engine small-caps keeps the source letters in the text layer and text-shadow draws paths" {
     let fonts = FontRegistry.new()
     let imgs = ImageCache.new()
@@ -1364,4 +1443,45 @@ test "engine renders font element attributes and legacy table border" {
     // size=7 is xxx-large (48px = 36pt)
     assert engine_test_bytes_contains_ascii(b, " 36 Tf")
     assert engine_test_bytes_contains_ascii(b, "CELLX")
+}
+
+// A long table with an unbreakable cell wider than the page, with and without an explicit
+// <body> (only the explicit one takes the streaming path).
+priv fn engine_test_wide_long_table(with_body: bool, wide: bool, wide_row: u64) -> str {
+    let s = "<!DOCTYPE html><html><head><style>table{width:100%;border-collapse:collapse} td{padding:4px;border-bottom:1px solid #ccc}</style></head>"
+    if with_body { s.push("<body>") }
+    s.push("<table><tbody>")
+    for i in 0..200u64 {
+        let cell = if i == wide_row && wide {
+            "https://example.com/a/very/long/path/that/does/not/wrap/easily/and/keeps/going/much/further/than/the/page/is/wide/at/all"
+        } else {
+            "item text"
+        }
+        s.push("<tr><td>$i</td><td>$cell</td><td>description words for this row</td></tr>")
+    }
+    s.push("</tbody></table><p>end</p>")
+    if with_body { s.push("</body>") }
+    s.push("</html>")
+    s
+}
+
+test "a streamed table wider than the page is shrunk to fit like the whole-document path" {
+    let opts = RenderOptions.default()
+    let whole = render_html_to_pdf(engine_test_wide_long_table(false, true, 3u64), opts)
+    let streamed = render_html_to_pdf(engine_test_wide_long_table(true, true, 3u64), opts)
+    assert whole.warnings.len() == 1u64 && whole.warnings[0].starts_with("content wider than page: shrunk to")
+    assert streamed.warnings.len() == 1u64
+    assert streamed.warnings[0] == whole.warnings[0]
+    assert streamed.page_count == whole.page_count
+    // a long table that fits: no warning, same pages on both paths
+    let whole_fit = render_html_to_pdf(engine_test_wide_long_table(false, false, 3u64), opts)
+    let streamed_fit = render_html_to_pdf(engine_test_wide_long_table(true, false, 3u64), opts)
+    assert whole_fit.warnings.is_empty() && streamed_fit.warnings.is_empty()
+    assert streamed_fit.page_count == whole_fit.page_count
+    // the wide cell parsed after the first 128 rows: known from the measuring pass
+    let whole_late = render_html_to_pdf(engine_test_wide_long_table(false, true, 170u64), opts)
+    let streamed_late = render_html_to_pdf(engine_test_wide_long_table(true, true, 170u64), opts)
+    assert whole_late.warnings.len() == 1u64 && streamed_late.warnings.len() == 1u64
+    assert streamed_late.warnings[0] == whole_late.warnings[0]
+    assert streamed_late.page_count == whole_late.page_count
 }

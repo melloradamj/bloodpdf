@@ -1982,8 +1982,9 @@ priv fn css_parse_font_weight(raw: str, inherited: u16) -> u16 {
     match packed_str_idx(";normal;bold;bolder;lighter;", t) {
         0 => 400
         1 => 700
-        2 => if inherited < 400 { 400 } else if inherited < 700 { 700 } else { 900 }
-        3 => if inherited > 700 { 700 } else if inherited > 400 { 400 } else { 100 }
+        // CSS Fonts 4 §2.2 relative weights table
+        2 => if inherited < 350 { 400 } else if inherited < 550 { 700 } else { 900 }
+        3 => if inherited < 550 { 100 } else if inherited < 750 { 400 } else { 700 }
         _ => {
             if css_parse_i32(t) is .Some(n) {
                 if n < 100 { 100 } else if n > 900 { 900 } else { n.to_u16() }
@@ -3456,6 +3457,7 @@ priv struct CssDomIndex {
     html_tag_id: u16
     bdi_tag_id: u16
     td_tag_id: u16
+    table_tag_id: u16
     th_tag_id: u16
     has_table_pres_attr: bool
     is_pres_attr: Vec<bool>
@@ -3557,6 +3559,7 @@ priv fn css_build_dom_index_selective_offset(
     let html_tag_id: u16 = 0xFFFFu16
     let bdi_tag_id: u16 = 0xFFFFu16
     let td_tag_id: u16 = 0xFFFFu16
+    let table_tag_id: u16 = 0xFFFFu16
     let th_tag_id: u16 = 0xFFFFu16
     let has_table_pres_attr = false
     let is_pres_attr = Vec.with_capacity<bool>(pn)
@@ -3569,6 +3572,7 @@ priv fn css_build_dom_index_selective_offset(
         else if s == "html" { html_tag_id = ti.to_u16() }
         else if s == "bdi" { bdi_tag_id = ti.to_u16() }
         else if s == "td" { td_tag_id = ti.to_u16() }
+        else if s == "table" { table_tag_id = ti.to_u16() }
         else if s == "th" { th_tag_id = ti.to_u16() }
         if s == "valign" || s == "cellpadding" || s == "border" {
             has_table_pres_attr = true
@@ -3677,6 +3681,7 @@ priv fn css_build_dom_index_selective_offset(
         html_tag_id
         bdi_tag_id
         td_tag_id
+        table_tag_id
         th_tag_id
         has_table_pres_attr
         is_pres_attr
@@ -3971,7 +3976,7 @@ pub fn matches_selector(tree: DomTree, node_id: u32, selector: str) -> bool {
 // ============================================================================
 
 pub fn ua_stylesheet() -> Stylesheet {
-    let css = "head,title,style,script,meta,link,template,[hidden],input[type=\"hidden\"]{display:none}details:not([open])>:not(summary){display:none}html,body,div,section,article,header,footer,nav,main,aside,figure,figcaption,form,fieldset,legend,address,details,summary,hgroup{display:block}body{margin:8px;font-size:16px;line-height:normal;color:#000}bdi{unicode-bidi:isolate}bdo{unicode-bidi:bidi-override}h1{display:block;font-size:2em;font-weight:bold;margin:.67em 0;break-after:avoid}h2{display:block;font-size:1.5em;font-weight:bold;margin:.83em 0;break-after:avoid}h3{display:block;font-size:1.17em;font-weight:bold;margin:1em 0;break-after:avoid}h4{display:block;font-size:1em;font-weight:bold;margin:1.33em 0;break-after:avoid}h5{display:block;font-size:.83em;font-weight:bold;margin:1.67em 0;break-after:avoid}h6{display:block;font-size:.67em;font-weight:bold;margin:2.33em 0;break-after:avoid}p{display:block;margin:1em 0}figure{display:block;margin:1em 40px}center{display:block;text-align:-webkit-center}fieldset{display:block;border:1px solid #9ca3af;padding:8pt 12pt;margin:8pt 0}legend{display:block;font-weight:bold;padding:0 4pt}summary{display:block}blockquote{display:block;margin:1em 40px}hr{display:block;border-top:1px solid #9a9a9a;border-right:1px solid #eee;border-bottom:1px solid #eee;border-left:1px solid #9a9a9a;margin:.5em auto}ul,ol{display:block;margin:1em 0;padding-inline-start:40px}ul ul,ol ul,ul ol,ol ol{margin-top:0;margin-bottom:0}ul{list-style-type:disc}ul ul,ol ul{list-style-type:circle}ul ul ul,ol ul ul,ul ol ul,ol ol ul{list-style-type:square}ol{list-style-type:decimal}ol[type=\"a\"]{list-style-type:lower-alpha}ol[type=\"A\"]{list-style-type:upper-alpha}ol[type=\"i\"]{list-style-type:lower-roman}ol[type=\"I\"]{list-style-type:upper-roman}ol[type=\"1\"]{list-style-type:decimal}li{display:list-item}dl{display:block;margin:1em 0}dt,dd{display:block}dd{margin-inline-start:40px}pre{display:block;font-family:monospace;white-space:pre;margin:1em 0}code,kbd,samp,tt{font-family:monospace}strong,b{font-weight:bold}em,i,cite,var,dfn{font-style:italic}mark{background-color:#fef08a;color:#000}abbr[title]{text-decoration:underline dotted}q::before{content:open-quote}q::after{content:close-quote}u,ins{text-decoration:underline}s,strike,del{text-decoration:line-through}small{font-size:.8333em}sub{font-size:.8333em;vertical-align:sub}sup{font-size:.8333em;vertical-align:super}a{color:#00e;text-decoration:underline}input,textarea,select,button{display:inline-block;font-family:sans-serif;font-size:10pt}input[type=\"checkbox\"]{width:13px;height:13px;margin:3px 3px 3px 4px;padding:0;border:none}input[type=\"radio\"]{width:13px;height:13px;margin:3px 3px 0 5px;padding:0;border:none}button,input[type=\"button\"],input[type=\"submit\"],input[type=\"reset\"]{padding:3pt 8pt;border:1px solid #94a3b8;background-color:#f1f5f9;border-radius:3pt}input[type=\"text\"],input[type=\"password\"],input[type=\"email\"],input[type=\"number\"],input[type=\"search\"],input[type=\"url\"],input[type=\"date\"],textarea{padding:3pt 6pt;border:1px solid #cbd5e1;background-color:#fff;border-radius:2pt}select{font-size:10pt;padding:0 2px;border:1px solid #767676;background-color:#fff;border-radius:2px;height:22px}progress,meter{display:inline-block;width:10em;height:1em}table{display:table;border-collapse:separate;border-spacing:2px;box-sizing:border-box}thead{display:table-header-group}tbody{display:table-row-group}tfoot{display:table-footer-group}tr{display:table-row}th,td{display:table-cell;vertical-align:middle;padding:1px}th{font-weight:bold;text-align:center}colgroup{display:table-column-group}col{display:table-column}caption{display:table-caption;text-align:center}img,svg{display:inline-block}"
+    let css = "head,title,style,script,meta,link,template,area,base,basefont,datalist,noembed,noframes,noscript,param,rp,dialog:not([open]),[hidden],input[type=\"hidden\"]{display:none}details:not([open])>:not(summary){display:none}html,body,div,section,article,header,footer,nav,main,aside,figure,figcaption,form,fieldset,legend,address,details,summary,hgroup,search,center{display:block}body{margin:8px}center{text-align:-webkit-center}bdi{unicode-bidi:isolate}bdo{unicode-bidi:bidi-override}h1{display:block;font-size:2em;font-weight:bold;margin:.67em 0}h2{display:block;font-size:1.5em;font-weight:bold;margin:.83em 0}h3{display:block;font-size:1.17em;font-weight:bold;margin:1em 0}h4{display:block;font-size:1em;font-weight:bold;margin:1.33em 0}h5{display:block;font-size:.83em;font-weight:bold;margin:1.67em 0}h6{display:block;font-size:.67em;font-weight:bold;margin:2.33em 0}p{display:block;margin:1em 0}figure{display:block;margin:1em 40px}fieldset{display:block;margin:0 2px;padding:.35em .75em .625em;border:2px groove #efefef}legend{display:block;padding:0 2px}blockquote{display:block;margin:1em 40px}hr{display:block;border-top:1px solid #9a9a9a;border-right:1px solid #eee;border-bottom:1px solid #eee;border-left:1px solid #9a9a9a;margin:.5em auto}ul,ol,menu,dir{display:block;margin:1em 0;padding-inline-start:40px}ul,menu,dir{list-style-type:disc}dir dir,dir dl,dir menu,dir ol,dir ul,dl dir,dl dl,dl menu,dl ol,dl ul,menu dir,menu dl,menu menu,menu ol,menu ul,ol dir,ol dl,ol menu,ol ol,ol ul,ul dir,ul dl,ul menu,ul ol,ul ul{margin-top:0;margin-bottom:0}dir dir,dir menu,dir ul,menu dir,menu menu,menu ul,ol dir,ol menu,ol ul,ul dir,ul menu,ul ul{list-style-type:circle}dir dir dir,dir dir menu,dir dir ul,dir menu dir,dir menu menu,dir menu ul,dir ol dir,dir ol menu,dir ol ul,dir ul dir,dir ul menu,dir ul ul,menu dir dir,menu dir menu,menu dir ul,menu menu dir,menu menu menu,menu menu ul,menu ol dir,menu ol menu,menu ol ul,menu ul dir,menu ul menu,menu ul ul,ol dir dir,ol dir menu,ol dir ul,ol menu dir,ol menu menu,ol menu ul,ol ol dir,ol ol menu,ol ol ul,ol ul dir,ol ul menu,ol ul ul,ul dir dir,ul dir menu,ul dir ul,ul menu dir,ul menu menu,ul menu ul,ul ol dir,ul ol menu,ul ol ul,ul ul dir,ul ul menu,ul ul ul{list-style-type:square}ol{list-style-type:decimal}ol[type=\"a\"]{list-style-type:lower-alpha}ol[type=\"A\"]{list-style-type:upper-alpha}ol[type=\"i\"]{list-style-type:lower-roman}ol[type=\"I\"]{list-style-type:upper-roman}ol[type=\"1\"]{list-style-type:decimal}li{display:list-item}dl{display:block;margin:1em 0}dt,dd{display:block}dd{margin-inline-start:40px}pre,xmp,listing,plaintext{display:block;font-family:monospace;white-space:pre;margin:1em 0}code,kbd,samp,tt{font-family:monospace}strong,b{font-weight:bolder}em,i,cite,var,dfn,address{font-style:italic}mark{background-color:#ff0;color:#000}nobr{white-space:nowrap}abbr[title]{text-decoration:underline dotted}q::before{content:open-quote}q::after{content:close-quote}u,ins{text-decoration:underline}s,strike,del{text-decoration:line-through}small{font-size:smaller}big{font-size:larger}sub{font-size:smaller;vertical-align:sub}sup{font-size:smaller;vertical-align:super}a[href]{color:#00e;text-decoration:underline}input,textarea,select,button{display:inline-block;font-family:sans-serif;font-size:10pt}input[type=\"checkbox\"]{width:13px;height:13px;margin:3px 3px 3px 4px;padding:0;border:none}input[type=\"radio\"]{width:13px;height:13px;margin:3px 3px 0 5px;padding:0;border:none}button,input[type=\"button\"],input[type=\"submit\"],input[type=\"reset\"]{padding:3pt 8pt;border:1px solid #94a3b8;background-color:#f1f5f9;border-radius:3pt}input[type=\"text\"],input[type=\"password\"],input[type=\"email\"],input[type=\"number\"],input[type=\"search\"],input[type=\"url\"],input[type=\"date\"],textarea{padding:3pt 6pt;border:1px solid #cbd5e1;background-color:#fff;border-radius:2pt}select{font-size:10pt;padding:0 2px;border:1px solid #767676;background-color:#fff;border-radius:2px;height:22px}progress,meter{display:inline-block;width:10em;height:1em}table{display:table;border-collapse:separate;border-spacing:2px;box-sizing:border-box;text-indent:0}thead{display:table-header-group;vertical-align:middle}tbody{display:table-row-group;vertical-align:middle}tfoot{display:table-footer-group;vertical-align:middle}tr{display:table-row;vertical-align:inherit}table>tr{vertical-align:middle}th,td{display:table-cell;vertical-align:inherit;padding:1px}th{font-weight:bold;text-align:-internal-center}colgroup{display:table-column-group}col{display:table-column}caption{display:table-caption;text-align:center}img,svg{display:inline-block}"
     parse_stylesheet(css)
 }
 
@@ -4017,21 +4022,95 @@ priv fn css_parse_4_lengths(raw: str, ctx: CssEvalCtx) -> Option<(Length, Length
     }
 }
 
+// Absolute-size keyword index: 1 = xx-small .. 4 = medium .. 8 = xxx-large, 0 = not a keyword.
+priv fn css_font_size_keyword(t: str) -> u8 {
+    let i = packed_str_idx(";xx-small;x-small;small;medium;large;x-large;xx-large;xxx-large;", t)
+    if i < 0 { 0u8 } else { (i + 1).to_u8() }
+}
+
+// Chromium's keyword font sizes (font_size_functions.cc, default sizes 16px and, for a generic
+// `monospace` family, 13px), in pt.
+priv fn css_keyword_font_size_pt(kw: u8, monospace: bool) -> f64 {
+    let px: f64 = if monospace {
+        match kw { 1u8 => 9.0, 2u8 => 10.0, 3u8 => 12.0, 4u8 => 13.0, 5u8 => 16.0, 6u8 => 20.0, 7u8 => 26.0, _ => 39.0 }
+    } else {
+        match kw { 1u8 => 9.0, 2u8 => 10.0, 3u8 => 13.0, 4u8 => 16.0, 5u8 => 18.0, 6u8 => 24.0, 7u8 => 32.0, _ => 48.0 }
+    }
+    px * 0.75
+}
+
+// Chromium treats a family list that is exactly the generic `monospace` as monospace for the
+// default-size quirk (`monospace, monospace` and named fonts are not).
+priv fn css_is_generic_monospace(fams: [str]) -> bool {
+    fams.len() == 1 && std.text.ascii_lower_str(fams[0]) == "monospace"
+}
+
+// Keyword bookkeeping for a declared font-size (`raw` is the winning value): a keyword starts a
+// new keyword size, em / % / larger / smaller keep the parent's keyword with a factor, anything
+// else is an absolute size. While the size derives from a keyword it is recomputed from the
+// keyword table for this element's family, so <code> in default text is 13px but in a 14px
+// paragraph stays 14px, like Chromium (FontBuilder::CheckForGenericFamilyChange).
+priv fn css_resolve_font_size_keyword(mut style: ComputedStyle, parent: ComputedStyle, raw: Option<str>) {
+    if raw is .Some(r) {
+        let t = std.text.ascii_lower_str(r.trim())
+        let kw = css_font_size_keyword(t)
+        let rel: f64 = -1.0
+        if kw > 0u8 {
+            style.font_size_kw = kw
+            style.font_size_kw_mult = 1.0
+        } else if t == "initial" {
+            style.font_size_kw = 4u8
+            style.font_size_kw_mult = 1.0
+        } else if t == "inherit" || t == "unset" {
+            rel = 1.0
+        } else if t == "larger" {
+            rel = 1.2
+        } else if t == "smaller" {
+            rel = 1.0 / 1.2
+        } else if t.ends_with("%") {
+            if css_parse_f64(css_slice(t, 0, t.len() - 1)) is .Some(f) { rel = f / 100.0 }
+        } else if t.ends_with("em") && !t.ends_with("rem") {
+            if css_parse_f64(css_slice(t, 0, t.len() - 2)) is .Some(f) { rel = f }
+        }
+        if kw == 0u8 && t != "initial" {
+            if rel >= 0.0 && parent.font_size_kw > 0u8 {
+                style.font_size_kw = parent.font_size_kw
+                style.font_size_kw_mult = parent.font_size_kw_mult * rel
+            } else {
+                style.font_size_kw = 0u8
+                style.font_size_kw_mult = 1.0
+            }
+        }
+    }
+    if style.font_size_kw > 0u8 {
+        style.font_size = css_keyword_font_size_pt(style.font_size_kw, css_is_generic_monospace(style.font_family.view_of())) * style.font_size_kw_mult
+    }
+}
+
+// The size token of a `font` shorthand (before any `/line-height`), as css_apply_font_shorthand finds it.
+priv fn css_font_shorthand_size_token(raw: str, ctx: CssEvalCtx) -> Option<str> {
+    let toks = css_split_ws_tokens(raw)
+    for i in 0..toks.len() {
+        let tl = std.text.ascii_lower_str(toks[i])
+        if packed_str_has(";italic;oblique;normal;bold;bolder;lighter;100;200;300;400;500;600;700;800;900;", tl) {
+            continue
+        }
+        let slash_parts = css_split_top_level(toks[i], '/')
+        if css_parse_font_size(slash_parts[0], ctx) is .Some(_) {
+            return .Some(slash_parts[0].clone())
+        }
+    }
+    .None
+}
+
 priv fn css_parse_font_size(raw: str, ctx: CssEvalCtx) -> Option<f64> {
     let t = std.text.ascii_lower_str(raw.trim())
-    match packed_str_idx(";xx-small;x-small;small;medium;large;x-large;xx-large;larger;smaller;xxx-large;", t) {
-        0 => return .Some(6.75)
-        1 => return .Some(7.5)
-        2 => return .Some(9.75)
-        3 => return .Some(12.0)
-        4 => return .Some(13.5)
-        5 => return .Some(18.0)
-        6 => return .Some(24.0)
-        7 => return .Some(ctx.parent_font_size * 1.2)
-        8 => return .Some(ctx.parent_font_size / 1.2)
-        9 => return .Some(36.0)
-        _ => {}
+    let kw = css_font_size_keyword(t)
+    if kw > 0u8 {
+        return .Some(css_keyword_font_size_pt(kw, false))
     }
+    if t == "larger" { return .Some(ctx.parent_font_size * 1.2) }
+    if t == "smaller" { return .Some(ctx.parent_font_size / 1.2) }
     // For font-size itself, `em` and `%` resolve against parent_font_size!
     if parse_length_value(raw, ctx.parent_font_size, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(l) {
         if l.kind == LengthKind.Pt {
@@ -5004,7 +5083,7 @@ priv fn css_prop_is_inherited(prop: str) -> bool {
     packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;"
 
 priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_parent: bool, prop: str) -> bool {
     let pid = packed_str_idx(CSS_COPY_PROPS, prop)
@@ -5066,6 +5145,7 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         55 => { dst.list_style_type = src.list_style_type; dst.list_style_string = src.list_style_string.clone() }
         56 => dst.list_style_inside = src.list_style_inside
         57 => dst.text_shadows = src.text_shadows.clone()
+        58 => { dst.vertical_align = src.vertical_align; dst.vertical_align_offset = src.vertical_align_offset }
         _ => return false
     }
     true
@@ -5454,14 +5534,18 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             }
         }
         52 => {
-            let ta_idx = packed_str_idx(";left;start;center;right;end;justify;inherit;-webkit-left;-webkit-center;-webkit-right;", v_lower)
+            // `-internal-center` is the UA value of <th> (Chromium html.css, HTML §15.3.8): centred
+            // unless the parent's text-align is not its initial value, then inherited.
+            let ta_idx = packed_str_idx(";left;start;center;right;end;justify;inherit;-webkit-left;-webkit-center;-webkit-right;-internal-center;match-parent;", v_lower)
             style.text_align = match ta_idx {
                 0 | 7 => TextAlign.Left, 1 => TextAlign.Start, 2 | 8 => TextAlign.Center
-                3 | 9 => TextAlign.Right, 4 => TextAlign.End, 5 => TextAlign.Justify, 6 => parent.text_align
+                3 | 9 => TextAlign.Right, 4 => TextAlign.End, 5 => TextAlign.Justify, 6 | 11 => parent.text_align
+                10 => if parent.text_align == TextAlign.Start { TextAlign.Center } else { parent.text_align }
                 _ => style.text_align
             }
             if ta_idx >= 0 {
-                style.text_align_legacy = if ta_idx == 6 { parent.text_align_legacy } else { ta_idx >= 7 }
+                let inherits = ta_idx == 6 || ta_idx == 11 || (ta_idx == 10 && parent.text_align != TextAlign.Start)
+                style.text_align_legacy = if inherits { parent.text_align_legacy } else { ta_idx >= 7 && ta_idx <= 9 }
             }
         }
         53 => {
@@ -6019,6 +6103,8 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
         s.font_family = parent.font_family.clone()
     }
     s.font_size = parent.font_size
+    s.font_size_kw = parent.font_size_kw
+    s.font_size_kw_mult = parent.font_size_kw_mult
     s.font_weight = parent.font_weight
     s.font_style = parent.font_style
     s.font_variant = parent.font_variant
@@ -6176,15 +6262,22 @@ priv fn css_apply_matched_list(
         parent_font_size: parent.font_size
         ch_pt: parent.font_size * 0.5
     }
+    let fs_raw: Option<str> = .None
     for i in 0..matched.len() {
         let p = matched[i].property.clone()
         if packed_str_has(";font-size;font-family;color;font;direction;", p) {
             let val = css_resolve_var_chain_depth(matched[i].value, tree, node_id, node_props, 0)
             if !val.is_empty() {
                 css_apply_declaration(mut style, parent, p, val, ctx_pre)
+                if p == "font-size" {
+                    fs_raw = .Some(val.clone())
+                } else if p == "font" {
+                    if css_font_shorthand_size_token(val, ctx_pre) is .Some(tok) { fs_raw = .Some(tok) }
+                }
             }
         }
     }
+    css_resolve_font_size_keyword(mut style, parent, fs_raw)
 
     // Pass 3: all other properties using this element's resolved font-size, font-family, color & direction
     let ch_mult = if css_is_monospace_family(style.font_family.view_of()) { 0.6 } else { 0.5 }
@@ -6545,7 +6638,8 @@ priv fn css_collect_html_presentational_decls(
                         // bordercolor), its cells 1px inset
                         let bw = if aval.trim().is_empty() { 1i64 } else { css_html_non_neg_int(aval) ?? 0 }
                         let bst = if tree.node_has_attr(node_id, "bordercolor") { "solid" } else { "outset" }
-                        css_push_pres_decl(mut matched, "border", "${bw}px $bst", di); di += 1
+                        // border=0 sets no border at all (Chromium: no border attribute style)
+                        if bw > 0 { css_push_pres_decl(mut matched, "border", "${bw}px $bst", di); di += 1 }
                     } else if is_img_like {
                         if css_html_non_neg_int(aval) is .Some(bw) {
                             css_push_pres_decl(mut matched, "border", "${bw}px solid", di); di += 1
@@ -7150,6 +7244,12 @@ priv fn css_compute_single_element(
     let computed = base
     let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
     css_apply_legacy_block_align(mut computed, parent_style)
+    // Chromium StyleAdjuster: tables never take the -webkit-* text-align values (<center>,
+    // align=center around a table), they reset to start.
+    if computed.text_align_legacy && !node.is_svg && node.tag_id == dom.table_tag_id {
+        computed.text_align = TextAlign.Start
+        computed.text_align_legacy = false
+    }
 
     // Root element sets `rem_pt` for all descendants
     if is_html_elem {

@@ -3206,6 +3206,96 @@ test "layout inline grid and column flex shrink to their content" {
     assert lt_approx(lt_must_id(lo, "f").rect.w, lt_run_with(lo, "bottomword").width, 1.0)
 }
 
+test "webkit-center centres narrow blocks and tables like chromium" {
+    let html = """
+        <html><head><style>body { margin: 0 }</style></head><body>
+        <center><div id="d" style="width:100pt">x</div></center>
+        <div align="center"><table id="t" style="width:200pt"><tr><td id="cell">y</td></tr></table></div>
+        <div style="text-align:center"><div id="plain" style="width:100pt">w</div></div>
+        </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "d").rect.x, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "t").rect.x, 100.0, 0.1)
+    // plain text-align: center does not move blocks
+    assert lt_approx(lt_must_id(lo, "plain").rect.x, 0.0, 0.1)
+}
+
+test "table caption sits above the first border-spacing gap" {
+    let html = """
+        <html><head><style>body { margin: 0 } td { padding: 0 } caption { height: 20pt }</style></head><body>
+        <table id="t" style="border-spacing:6pt"><caption id="cap">c</caption><tr><td id="cell" style="height:10pt">x</td></tr></table>
+        </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let t = lt_must_id(lo, "t")
+    assert lt_approx(lt_must_id(lo, "cap").rect.y, t.rect.y, 0.1)
+    assert lt_approx(lt_must_id(lo, "cell").rect.y, t.rect.y + 26.0, 0.1)
+}
+
+test "fieldset content starts below the rendered legend" {
+    let html = """
+        <html><head><style>body { margin: 0 } legend { height: 30pt; padding: 0 } fieldset { border: 3pt solid #000; padding: 5pt; margin: 0 }</style></head><body>
+        <fieldset id="fs"><legend id="lg">L</legend><div id="body">content</div></fieldset>
+        </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let fs = lt_must_id(lo, "fs")
+    let lg = lt_must_id(lo, "lg")
+    assert lt_approx(lg.rect.y, fs.rect.y, 0.1)
+    assert lt_approx(lg.rect.x, fs.rect.x + 8.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "body").rect.y, fs.rect.y + 30.0 + 5.0, 0.1)
+}
+
+test "inset and outset borders use blink bevel shades per side" {
+    let html = """
+        <html><head><style>body { margin: 0 }</style></head><body>
+        <div style="width:50pt;height:20pt;border:6pt inset #808080"></div>
+        <div style="width:50pt;height:20pt;border:6pt outset #000"></div>
+        </body></html>
+    """
+    let page = lt_paint_single_page(html, 400.0, 600.0)
+    let fills: Vec<Color> = []
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { color, .. } => fills.push(color)
+            _ => ()
+        }
+    }
+    let saw_dark_gray = false
+    let saw_light_gray = false
+    let saw_84 = false
+    let saw_168 = false
+    for c in fills {
+        if c == Color.rgb(44u8, 44u8, 44u8) { saw_dark_gray = true }
+        if c == Color.rgb(212u8, 212u8, 212u8) { saw_light_gray = true }
+        if c == Color.rgb(84u8, 84u8, 84u8) { saw_84 = true }
+        if c == Color.rgb(168u8, 168u8, 168u8) { saw_168 = true }
+    }
+    assert saw_dark_gray && saw_light_gray
+    assert saw_84 && saw_168
+}
+
+// Auto table layout uses every row: a wide cell in row 180 of 200 widens its column (no sampling cap).
+priv fn lt_long_table_html(long_at: u64) -> str {
+    let s = "<html><head><style>body { margin: 0 } td { padding: 0 }</style></head><body><table style=\"border-spacing:0\"><tbody>"
+    for i in 0..200u64 {
+        let first = if i == long_at { "a considerably longer first cell" } else { "x" }
+        let id_attr = if i == 0u64 { " id=\"c2\"" } else { "" }
+        s.push("<tr><td>$first</td><td$id_attr>y</td></tr>")
+    }
+    s.push("</tbody></table></body></html>")
+    s
+}
+
+test "table columns are sized from all rows not the first 128" {
+    let lo_early = lt_run_layout(lt_long_table_html(0u64), 500.0, 800.0)
+    let lo_late = lt_run_layout(lt_long_table_html(180u64), 500.0, 800.0)
+    let x_early = lt_must_id(lo_early, "c2").rect.x
+    assert x_early > 50.0
+    assert lt_approx(lt_must_id(lo_late, "c2").rect.x, x_early, 0.01)
+}
+
 test "layout capitalize keeps the word open across inline elements" {
     let html = """
     <html><body><p id="p" style="text-transform: capitalize"><span>foo</span><b>bar</b> <i>x.</i><span>y</span></p></body></html>

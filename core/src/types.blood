@@ -3387,6 +3387,9 @@ pub struct TableColHint {
     pub col_fixed: Vec<f64>
     pub col_pct: Vec<f64>
     pub spans: Vec<TableSpanHint>
+    // How far a column's widest unbreakable content reaches from the cell's left edge (see
+    // measure_section_cols): content wider than its column overflows the table.
+    pub col_ink: Vec<f64> = []
 }
 
 pub struct RenderOptions {

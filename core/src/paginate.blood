@@ -1675,11 +1675,11 @@ priv fn min_keep_height_for_next(b: LayoutBox, style_pool: StylePool, edge_pool:
             let child = b.children[i]
             if child.kind == BoxKind.TableHeaderGroup {
                 h = h + child.rect.h
-            } else if child.kind == BoxKind.TableBodyGroup && !child.children.is_empty() {
-                h = h + child.children[0].rect.h
-                break
             } else if child.kind == BoxKind.TableBodyGroup && child.flags == BOX_FLAG_LAZY_TABLE {
                 h = h + 20.0
+                break
+            } else if child.kind == BoxKind.TableBodyGroup && !child.children.is_empty() {
+                h = h + child.children[0].rect.h
                 break
             } else if child.kind == BoxKind.TableRow {
                 h = h + child.rect.h

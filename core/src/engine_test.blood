@@ -1444,3 +1444,44 @@ test "engine renders font element attributes and legacy table border" {
     assert engine_test_bytes_contains_ascii(b, " 36 Tf")
     assert engine_test_bytes_contains_ascii(b, "CELLX")
 }
+
+// A long table with an unbreakable cell wider than the page, with and without an explicit
+// <body> (only the explicit one takes the streaming path).
+priv fn engine_test_wide_long_table(with_body: bool, wide: bool, wide_row: u64) -> str {
+    let s = "<!DOCTYPE html><html><head><style>table{width:100%;border-collapse:collapse} td{padding:4px;border-bottom:1px solid #ccc}</style></head>"
+    if with_body { s.push("<body>") }
+    s.push("<table><tbody>")
+    for i in 0..200u64 {
+        let cell = if i == wide_row && wide {
+            "https://example.com/a/very/long/path/that/does/not/wrap/easily/and/keeps/going/much/further/than/the/page/is/wide/at/all"
+        } else {
+            "item text"
+        }
+        s.push("<tr><td>$i</td><td>$cell</td><td>description words for this row</td></tr>")
+    }
+    s.push("</tbody></table><p>end</p>")
+    if with_body { s.push("</body>") }
+    s.push("</html>")
+    s
+}
+
+test "a streamed table wider than the page is shrunk to fit like the whole-document path" {
+    let opts = RenderOptions.default()
+    let whole = render_html_to_pdf(engine_test_wide_long_table(false, true, 3u64), opts)
+    let streamed = render_html_to_pdf(engine_test_wide_long_table(true, true, 3u64), opts)
+    assert whole.warnings.len() == 1u64 && whole.warnings[0].starts_with("content wider than page: shrunk to")
+    assert streamed.warnings.len() == 1u64
+    assert streamed.warnings[0] == whole.warnings[0]
+    assert streamed.page_count == whole.page_count
+    // a long table that fits: no warning, same pages on both paths
+    let whole_fit = render_html_to_pdf(engine_test_wide_long_table(false, false, 3u64), opts)
+    let streamed_fit = render_html_to_pdf(engine_test_wide_long_table(true, false, 3u64), opts)
+    assert whole_fit.warnings.is_empty() && streamed_fit.warnings.is_empty()
+    assert streamed_fit.page_count == whole_fit.page_count
+    // the wide cell parsed after the first 128 rows: known from the measuring pass
+    let whole_late = render_html_to_pdf(engine_test_wide_long_table(false, true, 170u64), opts)
+    let streamed_late = render_html_to_pdf(engine_test_wide_long_table(true, true, 170u64), opts)
+    assert whole_late.warnings.len() == 1u64 && streamed_late.warnings.len() == 1u64
+    assert streamed_late.warnings[0] == whole_late.warnings[0]
+    assert streamed_late.page_count == whole_late.page_count
+}

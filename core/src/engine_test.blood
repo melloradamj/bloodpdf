@@ -1649,3 +1649,27 @@ test "engine repeats a tfoot written after a long streamed tbody on every page" 
     assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "FOOTA") == res2.page_count
     assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "FOOTC") == 1u32
 }
+
+test "engine repeats table header and footer groups up to a quarter of the page like Chrome" {
+    // Blink repeats a <thead>/<tfoot> after a table break only when it is at most a quarter
+    // of the page area's height, each on its own. Page area 400pt: a 98pt footer repeats
+    // (it did not: the limit was 24%), a 120pt header does not (it did: the limit was 65%).
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for n in [60u64, 200u64] {
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("<html><head><style>@page{size:400pt 400pt;margin:0}body{margin:0}table{border-collapse:collapse}td,th{padding:0}.h{height:120pt}.f{height:98pt}</style></head><body><table>")
+        sb.push_str("<thead><tr><th class=\"h\">HEADMARK</th></tr></thead><tbody>")
+        for i in 1..(n + 1u64) {
+            sb.push_str("<tr><td>R")
+            sb.push_u64(i)
+            sb.push_str("</td></tr>")
+        }
+        sb.push_str("</tbody><tfoot><tr><td class=\"f\">FOOTMARK</td></tr></tfoot></table></body></html>")
+        let html = sb.to_str()?
+        let res = render_html_to_pdf(html, opts)
+        assert res.page_count >= 3u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "HEADMARK") == 1u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTMARK") == res.page_count
+    }
+}

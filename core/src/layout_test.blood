@@ -2626,14 +2626,129 @@ test "gh15 block-in-inline splitting exact repro, nesting, links, tables, chrome
     assert w_atom.children[0].kind == BoxKind.TextLine
 }
 
+// ============================================================================
+// Anonymous table / grid boxes (CSS 2.1 §17.2.1, CSS Grid 1 §6.1)
+// ============================================================================
 
+priv fn lt_collect_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_collect_runs(b.children[i], lo, mut out)
+    }
+}
 
+// First run whose text contains `word` (asserts there is one).
+priv fn lt_run_with(lo: LayoutOutput, word: str) -> TextRun {
+    let runs: Vec<TextRun> = []
+    lt_collect_runs(lo.root, lo, mut runs)
+    for i in 0..runs.len() {
+        if runs[i].text.contains(word) {
+            return runs[i].clone()
+        }
+    }
+    assert false
+    runs[0].clone()
+}
 
+priv fn lt_has_text(lo: LayoutOutput, word: str) -> bool {
+    let texts: Vec<str> = []
+    lt_collect_texts(lo.root, lo, mut texts)
+    for i in 0..texts.len() {
+        if texts[i].contains(word) {
+            return true
+        }
+    }
+    false
+}
 
+test "layout anonymous table boxes keep text directly inside table inline-table and inline-grid" {
+    let html = """
+    <html><head><style>body{margin:0}.x{background:#c7d2fe;padding:4pt;margin:4pt}</style></head><body>
+    <p>before <span class="x" style="display:table">spanTableText</span> <div class="x" style="display:table">divTableText</div> after</p>
+    <p>before <span class="x" style="display:inline-grid">inlineGridText</span> after</p>
+    <div class="x" style="display:inline-table">inlineTableText</div>
+    <div style="display:table;width:100%"><div style="display:table-cell;border:1pt solid">cell</div>looseAfterCell</div>
+    <div style="display:table-row">rowOnlyText</div><div style="display:table-cell">lonelyCellText</div>
+    <div style="display:grid">plainGridText</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    for w in ["spanTableText", "divTableText", "inlineGridText", "inlineTableText", "looseAfterCell", "rowOnlyText", "lonelyCellText", "plainGridText"] {
+        assert lt_has_text(lo, w)
+    }
+}
 
+test "layout anonymous table cell sits beside real cells and the table shrinks to its content" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <div id="t" style="display:table;background:#eee"><div id="c" style="display:table-cell">CellOne</div>LooseTwo</div>
+    <div id="s" style="display:table;background:#eee">ShortText</div>
+    <div id="w" style="display:table;width:300pt">WideTable</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let t = lt_must_id(lo, "t")
+    let c = lt_must_id(lo, "c")
+    let loose = lt_run_with(lo, "LooseTwo")
+    let one = lt_run_with(lo, "CellOne")
+    // Same anonymous row: one line, the loose text right of the real cell.
+    assert lt_approx(loose.y, one.y, 0.5)
+    assert loose.x >= c.rect.x + c.rect.w - 0.5
+    // Shrink-to-fit: the table is as wide as its two cells, not the 500pt line.
+    assert t.rect.w < 250.0
+    assert lt_approx(t.rect.w, c.rect.w + loose.width, 1.0)
+    let s = lt_must_id(lo, "s")
+    let short = lt_run_with(lo, "ShortText")
+    assert lt_approx(s.rect.w, short.width, 1.0)
+    let w = lt_must_id(lo, "w")
+    assert lt_approx(w.rect.w, 300.0, 0.5)
+}
 
+test "layout stray table cells and rows get an anonymous table" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <div>lead <span id="a" style="display:table-cell">StrayA</span><span id="b" style="display:table-cell">StrayB</span> tail</div>
+    <div id="r1" style="display:table-row"><span style="display:table-cell">RowOne</span></div><div id="r2" style="display:table-row"><span style="display:table-cell">RowTwo</span></div>
+    <div style="display:table"><div style="display:table-row">rowLoose <span id="rc" style="display:table-cell">RowCell</span></div></div>
+    <div style="display:table"><div style="display:table-row-group">groupLoose<div style="display:table-row"><div style="display:table-cell">GroupCell</div></div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let a = lt_must_id(lo, "a")
+    let b = lt_must_id(lo, "b")
+    // Consecutive stray cells share one anonymous row: side by side.
+    assert lt_approx(a.rect.y, b.rect.y, 0.5)
+    assert b.rect.x >= a.rect.x + a.rect.w - 0.5
+    // The anonymous table is a block: "lead" is on a line above it, "tail" below.
+    assert lt_run_with(lo, "lead").y < a.rect.y + 0.5
+    assert lt_run_with(lo, "tail").y > a.rect.y + a.rect.h - 0.5
+    // Consecutive stray rows share one anonymous table: stacked.
+    assert lt_run_with(lo, "RowTwo").y > lt_run_with(lo, "RowOne").y + 1.0
+    // Text in a row becomes an anonymous cell next to the real one.
+    let rl = lt_run_with(lo, "rowLoose")
+    let rc = lt_must_id(lo, "rc")
+    assert lt_approx(lt_run_with(lo, "RowCell").y, rl.y, 0.5)
+    assert rc.rect.x >= rl.x + rl.width - 0.5
+    // Text in a row group becomes an anonymous row above the real row.
+    assert lt_run_with(lo, "GroupCell").y > lt_run_with(lo, "groupLoose").y + 1.0
+}
 
-
-
-
-
+test "layout text directly in a grid container becomes anonymous grid items" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <div style="display:grid;grid-template-columns:100pt 100pt">gridFirst <span id="gs">GridSpan</span> gridLast</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let first = lt_run_with(lo, "gridFirst")
+    let gs = lt_must_id(lo, "gs")
+    let last = lt_run_with(lo, "gridLast")
+    assert lt_approx(first.x, 0.0, 0.5)
+    assert lt_approx(gs.rect.x, 100.0, 0.5)
+    // Third item: second row, first column.
+    assert lt_approx(last.x, 0.0, 0.5)
+    assert last.y > first.y + 1.0
+}

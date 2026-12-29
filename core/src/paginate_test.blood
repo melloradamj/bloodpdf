@@ -1454,6 +1454,37 @@ test "gh12 break-inside avoid pushes tall row to fresh page before splitting and
 
 
 
+test "paginate a content-less or set-height block taller than the page space continues on the next page" {
+    let html = """
+    <html><head><style>
+      @page { size: A4; margin: 0; }
+      body { margin: 0; }
+    </style></head><body>
+      <div style="height: 1000pt; background: #ff0000"></div>
+      <p style="margin: 0">AFTER-EMPTY</p>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let .Some(a) = pt_page_find_text_run(out.pages[1], "AFTER-EMPTY") else { assert false; return }
+    // 1000 - 841.89 = ~158pt of the block are on page 2, before the text
+    assert a.y > 150.0 && a.y < 180.0
+
+    let html2 = """
+    <html><head><style>
+      @page { size: A4; margin: 0; }
+      body { margin: 0; }
+    </style></head><body>
+      <div style="height: 1000pt"><p style="margin: 0">INSIDE</p></div>
+      <p style="margin: 0">AFTER-SET</p>
+    </body></html>
+    """
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert out2.pages.len() == 2u64
+    let .Some(b) = pt_page_find_text_run(out2.pages[1], "AFTER-SET") else { assert false; return }
+    assert b.y > 150.0 && b.y < 180.0
+}
+
 priv fn pt_fill_index(page: PageDisplayList, r: u8, g: u8, b: u8) -> i64 {
     let i: i64 = 0
     for cmd in page.commands {
@@ -1490,4 +1521,23 @@ test "paginate floats paint over the backgrounds of blocks beside them" {
     assert red >= 0 && blue >= 0 && yellow >= 0 && green >= 0
     assert red > blue
     assert yellow > green
+}
+
+test "paginate content overflowing a set-height box at the page end continues on the next page" {
+    let html = """
+    <html><head><style>
+      @page { size: A4; margin: 0; }
+      html, body { margin: 0; height: 100%; }
+      .label { height: 100%; display: flex; flex-direction: column; }
+      .grow { flex: 1; }
+      .big { height: 835pt; }
+    </style></head><body>
+      <div class="label"><div class="grow"><div class="big"></div><p style="margin: 0">MIDDLE</p></div><p style="margin: 0">BOTTOM-OVERFLOW</p></div>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    // .grow keeps its content height (min-height: auto), so BOTTOM-OVERFLOW
+    // falls below the page: Chrome prints it on page 2 instead of losing it
+    assert out.pages.len() == 2u64
+    assert pt_page_find_text_run(out.pages[1], "BOTTOM-OVERFLOW") is .Some(_)
 }

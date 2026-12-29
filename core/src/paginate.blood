@@ -1566,6 +1566,38 @@ priv fn Paginator.place_atomic_slot(mut p: Paginator, mut slot: Option<LayoutBox
     }
 }
 
+// Moves the cursor down by `h`, onto the next pages when it runs past the
+// end of this one (the block size of a box that fragments).
+priv fn Paginator.advance_cursor_sliced(mut p: Paginator, h: f64) -> () {
+    let left = h
+    let guard: u32 = 0u32
+    while left > p.remaining_h() + 0.5 && guard < 100000u32 {
+        left = left - std.f64.max(0.0, p.remaining_h())
+        p.advance_page()
+        guard = guard + 1u32
+    }
+    p.cursor_y = p.cursor_y + left
+    p.page_is_empty = false
+}
+
+// Places a content-less block taller than the space left on the page in
+// slices: its background and borders are drawn on each page it spans
+// (box-decoration-break: slice), the cursor ends below its last slice.
+priv fn Paginator.place_empty_block_sliced(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
+    let .Some(box) = std.mem.take(mut slot) else { return }
+    let box_e = p.edge_pool.edges[box.edges_id.to_u64()]
+    let top_inset = box_e.border.top + box_e.padding.top
+    let bot_inset = box_e.border.bottom + box_e.padding.bottom
+    let start_page = p.cur_page
+    let start_y = p.cursor_y
+    let start_idx = p.pages[start_page.to_u64()].boxes.len()
+    record_box_own_metadata(mut p, box, start_page, p.page_origin_y() + p.cursor_y)
+    p.advance_cursor_sliced(box.rect.h)
+    if has_visible_chrome(box, p.style_pool, p.edge_pool, p.extras.view_of()) {
+        emit_block_container_chrome(mut p, box, x_offset, start_page, start_y, start_idx, top_inset, bot_inset)
+    }
+}
+
 priv fn Paginator.place_abs_slot(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
     if std.mem.take(mut slot) is .Some(box) {
         let page_idx = p.abs_cb_page
@@ -1662,6 +1694,9 @@ priv struct PlaceFrame {
     prev_abs_y: f64
     prev_abs_orig_y: f64
     prev_child_end_y: f64
+    // Layout y of the box's content-box bottom: a set height (or min-height)
+    // taller than the children still takes up its space after them.
+    content_bottom_y: f64
     child_start_ys: Vec<f64>
     child_keep_hs: Vec<f64>
     child_slots: Vec<Option<LayoutBox>>
@@ -1774,6 +1809,10 @@ priv fn Paginator.place_box_iterative(
             if p.cur_page == frame.max_page_idx && frame.max_page_y > p.cursor_y {
                 p.cursor_y = frame.max_page_y
             }
+            let tail = frame.content_bottom_y - frame.prev_child_end_y
+            if tail > 0.5 {
+                p.advance_cursor_sliced(tail)
+            }
             p.abs_cb_page = frame.prev_abs_page
             p.abs_cb_y = frame.prev_abs_y
             p.abs_cb_orig_y = frame.prev_abs_orig_y
@@ -1826,6 +1865,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let flex_dir = FlexDirection.Row
     let box_h = 0.0
     let is_empty_kids = true
+    let box_run_len: u16 = 0u16
+    let is_float_box = false
     let has_col_rules = false
     let has_forced = false
     let all_text = false
@@ -1849,6 +1890,18 @@ priv fn Paginator.try_dispatch_or_push_frame(
             brk_inside = p.style_pool.styles[sid].break_inside
             flex_dir = p.style_pool.styles[sid].flex_direction
             box_h = box.rect.h
+            // In-flow children that overflow a box with a set height still
+            // flow onto the next page in Chrome; measure what they need.
+            if p.style_pool.styles[sid].overflow == Overflow.Visible {
+                for ci in 0..box.children.len() {
+                    let cpos = p.style_pool.styles[box.children[ci].style_id.to_u64()].position
+                    if cpos != Position.Absolute && cpos != Position.Fixed {
+                        box_h = std.f64.max(box_h, box.children[ci].rect.y + box.children[ci].rect.h - box.rect.y)
+                    }
+                }
+            }
+            box_run_len = box.run_len
+            is_float_box = p.style_pool.styles[sid].float != FloatKind.None
             is_empty_kids = box.children.is_empty()
             has_col_rules = box.extra_id != BOX_EXTRA_NONE
                 && box.extra_id.to_u64() < p.extras.len()
@@ -1877,6 +1930,26 @@ priv fn Paginator.try_dispatch_or_push_frame(
     // Fast path: box fits completely on current page with no internal forced breaks
     if !has_forced && box_h <= rem + 0.5 {
         p.place_atomic_slot(mut slot, x_offset)
+        if is_named_participant {
+            p.cur_page_committed = true
+        }
+        p.ensure_page_for_side(brk_after)
+        return false
+    }
+
+    // A block with no content (a band, spacer or `height: 100vh` box) that does
+    // not fit is sliced at the page end like Chrome does, not moved whole.
+    // (Not floats: the paginator places them in the flow, so the content
+    // beside a sliced float would follow it onto the next page.)
+    if is_empty_kids
+        && box_run_len == 0u16
+        && !is_float_box
+        && (kind == BoxKind.Block || kind == BoxKind.Anonymous || kind == BoxKind.Flex || kind == BoxKind.Grid)
+        && brk_inside != BreakValue.Avoid
+        && !has_col_rules
+        && (p.depth + frames.len().to_u32()) < MAX_PAGINATE_DEPTH
+    {
+        p.place_empty_block_sliced(mut slot, x_offset)
         if is_named_participant {
             p.cur_page_committed = true
         }
@@ -1994,6 +2067,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         prev_abs_y
         prev_abs_orig_y
         prev_child_end_y: info.content_rect_y
+        content_bottom_y: info.content_bottom_y
         child_start_ys: move child_start_ys
         child_keep_hs: move child_keep_hs
         child_slots: move child_slots
@@ -2231,6 +2305,7 @@ priv struct BlockContainerInfo {
     is_positioned: bool
     box_rect_y: f64
     content_rect_y: f64
+    content_bottom_y: f64
 }
 
 priv fn extract_block_container_info(
@@ -2246,6 +2321,7 @@ priv fn extract_block_container_info(
         let is_positioned = p.style_pool.styles[box.style_id.to_u64()].position != Position.Static
         let box_rect_y = box.rect.y
         let content_rect_y = box_content_rect(box, p.edge_pool, p.extras.view_of()).y
+        let content_bottom_y = box.rect.y + box.rect.h - bot_inset
         let first_page = p.cur_page
         let first_y = p.page_origin_y() + p.cursor_y
         record_box_own_metadata(mut p, box, first_page, first_y)
@@ -2263,6 +2339,7 @@ priv fn extract_block_container_info(
                 is_positioned
                 box_rect_y
                 content_rect_y
+                content_bottom_y
             },
             move children,
         )
@@ -2277,6 +2354,7 @@ priv fn extract_block_container_info(
                 is_positioned: false
                 box_rect_y: 0.0
                 content_rect_y: 0.0
+                content_bottom_y: 0.0
             },
             [],
         )

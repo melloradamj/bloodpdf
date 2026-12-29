@@ -13673,6 +13673,11 @@ pub fn lazy_table_row_count(lazy: LazyTableContext, sec_idx: u64) -> u64 {
     }
 }
 
+// The x the section's rows are laid out at, in the table's own coordinates.
+pub fn lazy_table_row_x(lazy: LazyTableContext, sec_idx: u64) -> f64 {
+    if sec_idx < lazy.sections.len() { lazy.sections[sec_idx].row_x } else { 0.0 }
+}
+
 pub fn lazy_table_tbody_bg(lazy: LazyTableContext, sec_idx: u64) -> Color {
     if sec_idx < lazy.sections.len() {
         lazy.sections[sec_idx].tbody_bg
@@ -14125,6 +14130,93 @@ pub fn lazy_table_trailing_footer_html(lazy: LazyTableContext, tbody_id: u32, mi
     ""
 }
 
+// Whether a node after the streamed table is inline-level content of the body (text, an inline
+// element, a line break): it goes in an anonymous block box (CSS 2.1 §9.2.1.1).
+priv fn tail_is_inline_content(dom: DomTree, styled: StyledTree, id: u32) -> bool {
+    let n = dom.nodes[id.to_u64()]
+    if n.kind == NodeKind.Text {
+        return n.data_len > 0 && !anon_text_is_blank(dom, id.to_u64())
+    }
+    if n.kind != NodeKind.Element {
+        return false
+    }
+    let tag = dom.node_tag(id)
+    if is_skipped_tag(tag) {
+        return false
+    }
+    let cs = styled.pool.styles[styled.node_style_id(id).to_u64()]
+    if cs.display == Display.None || cs.float != FloatKind.None || cs.position == Position.Absolute || cs.position == Position.Fixed {
+        return false
+    }
+    is_inline_level_display(cs.display) || tag == "br" || tag == "wbr"
+}
+
+// The body's content after the streamed table is laid out child by child (the body itself was
+// laid out with the first rows): a run of inline-level siblings (text, inline elements, images)
+// would be dropped (text) or laid out without a line box (elements). Wrap each run in an
+// anonymous block, as the body's own layout does. The DOM does not go back to the parser.
+priv fn tail_wrap_inline_runs(mut dom: DomTree, mut styled: StyledTree, table_id: u32, min_node_id: u32) -> () {
+    let body = dom.node_parent(table_id) ?? DOM_NONE
+    if body == DOM_NONE {
+        return
+    }
+    let undo = AnonFixupUndo {
+        nodes_len: dom.nodes.len()
+        node_style_len: styled.node_style.len()
+        tag_pool_len: dom.tag_pool.len()
+        saved_nodes: []
+        saved_styles: []
+        saved_before: []
+        saved_after: []
+    }
+    let style_cache = Map.new<u64, u32>()
+    let anon_tag: u16 = 0u16
+    let tag_ready = false
+    let prev = table_id
+    let c = dom.next_sibling(table_id)
+    while c != DOM_NONE {
+        if c < min_node_id || !tail_is_inline_content(dom, styled, c) {
+            prev = c
+            c = dom.next_sibling(c)
+            continue
+        }
+        let last = c
+        let k = dom.next_sibling(c)
+        while k != DOM_NONE {
+            if tail_is_inline_content(dom, styled, k) {
+                last = k
+            } else {
+                let kn = dom.nodes[k.to_u64()]
+                let neutral = if kn.kind == NodeKind.Text {
+                    true
+                } else if kn.kind == NodeKind.Element {
+                    styled.pool.styles[styled.node_style_id(k).to_u64()].display == Display.None
+                } else {
+                    true
+                }
+                if !neutral {
+                    break
+                }
+            }
+            k = dom.next_sibling(k)
+        }
+        if !tag_ready {
+            // The anonymous nodes carry the empty tag name (the parser interns "" first).
+            if dom.tag_pool.is_empty() || !dom.tag_pool[0].is_empty() {
+                anon_tag = dom.tag_pool.len().to_u16()
+                dom.tag_pool.push("")
+            }
+            while styled.node_style.len() < dom.nodes.len() {
+                styled.node_style.push(0u32)
+            }
+            tag_ready = true
+        }
+        let w = anon_wrap_run(mut dom, mut styled, mut undo, mut style_cache, anon_tag, body, prev, c, last, Display.Block)
+        prev = w
+        c = dom.next_sibling(w)
+    }
+}
+
 // At EOF of a streaming table, check for any trailing <tfoot> inside <table> (after <tbody>)
 // and any trailing <body> sibling elements (after <table>) whose node_id >= min_node_id!
 pub fn lazy_table_layout_eof_tail(
@@ -14159,6 +14251,7 @@ pub fn lazy_table_layout_eof_tail(
     let num_cols = lazy.sections[sec_idx].col_w.len()
     let table_id = state.dom.node_parent(tbody_id) ?? DOM_NONE
     if table_id != DOM_NONE {
+        tail_wrap_inline_runs(mut state.dom, mut state.styled, table_id, min_node_id)
         // A footer group after the <tbody> parsed before the rows was put there by the parser
         // (StreamingHtmlParser.inject_footer_group) and is the table's footer already: its copy
         // in the document (the first footer group parsed at the end) is left out.

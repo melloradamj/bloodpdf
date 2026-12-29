@@ -2262,3 +2262,191 @@ test "a long table streams under a body with a background color and fills each p
     assert n == pages
     assert missing.is_empty()
 }
+
+// Where the text `(marker) Tj` is drawn in an uncompressed PDF (its first occurrence): the
+// last `Tm` before it plus the `Td` moves after that (the PDF writer positions text with these).
+priv fn engine_test_text_xy(pdf: [u8], marker: str) -> Option<(f64, f64)> {
+    let target = "($marker) Tj"
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let ls: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= pdf.len() {
+        if i == pdf.len() || pdf[i] == '\n' {
+            let line = std.text.from_utf8_lossy(pdf[ls..i])
+            if line == target {
+                let found: (f64, f64) = (x, y)
+                return .Some(found)
+            }
+            let parts = line.split(" ")
+            if line == "BT" {
+                x = 0.0
+                y = 0.0
+            } else if line.ends_with(" Tm") && parts.len() == 7u64 {
+                x = try { std.num.parse_f64(parts[4])? } catch { std.Malformed { .. } => 0.0 }
+                y = try { std.num.parse_f64(parts[5])? } catch { std.Malformed { .. } => 0.0 }
+            } else if line.ends_with(" Td") && parts.len() == 3u64 {
+                x = x + try { std.num.parse_f64(parts[0])? } catch { std.Malformed { .. } => 0.0 }
+                y = y + try { std.num.parse_f64(parts[1])? } catch { std.Malformed { .. } => 0.0 }
+            }
+            ls = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn engine_test_body_table_tail(n_rows: u64, css: str, tail: str) -> str {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<!DOCTYPE html><html><head><style>")
+    sb.push_str(css)
+    sb.push_str("</style></head><body><p>LEADP</p><table><thead><tr><th>HEAD</th><th>V</th></tr></thead><tbody>")
+    for i in 1..(n_rows + 1u64) {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("X</td><td>V</td></tr>")
+    }
+    sb.push_str("</tbody><tfoot><tr><td>FOOTMARK</td><td>F</td></tr></tfoot></table>")
+    sb.push_str(tail)
+    sb.push_str("</body></html>")
+    sb.into_str_lossy()
+}
+
+test "a streamed table and the content after it sit where the whole-document path puts them" {
+    // The streamed rows are laid out in the table's own coordinates and were placed at the
+    // body's margin edge: the body's padding (and border-box sizing), a centered or narrow
+    // body, and the table's own margins moved the header but not the rows. The content after
+    // the table was laid out page-wide at the margin edge too. 127 rows render whole, 300 stream.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let css_list = [
+        "body{padding:20px}",
+        "body{max-width:300px;margin:0 auto;padding:10px 25px;box-sizing:border-box}",
+        "body{width:300px;padding:0 30px}",
+        "table{width:auto;margin:10px 40px}",
+        "table{width:60%;margin:0 auto}",
+    ]
+    let tail = "<p style=\"text-align:right\">TAILP</p>"
+    for css in css_list {
+        let whole = render_html_to_pdf(engine_test_body_table_tail(127u64, css, tail), opts)
+        let html = engine_test_body_table_tail(300u64, css, tail)
+        let streamed = render_html_to_pdf(html, opts)
+        let (_, _, did_stream) = engine_test_stream_whole(html, 65536u64)
+        assert did_stream
+        for m in ["HEAD", "R1X", "R2X", "LEADP", "TAILP"] {
+            let a = engine_test_text_xy(whole.pdf_bytes.view_of(), m)
+            let b = engine_test_text_xy(streamed.pdf_bytes.view_of(), m)
+            assert a is .Some(_)
+            assert b is .Some(_)
+            if a is .Some(pa) {
+                if b is .Some(pb) {
+                    assert std.f64.abs(pa.0 - pb.0) < 0.01
+                }
+            }
+        }
+    }
+}
+
+test "inline content after a streamed table is drawn in an anonymous block" {
+    // The body's children after the streamed table are laid out one by one: text was dropped
+    // and inline elements had no line box.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let tail = "TAILTEXT <b>BOLDTAIL</b> more<p>PARA</p>LASTTEXT"
+    let whole = render_html_to_pdf(engine_test_body_table_tail(127u64, "", tail), opts)
+    let res = render_html_to_pdf(engine_test_body_table_tail(300u64, "", tail), opts)
+    for m in ["TAILTEXT ", "BOLDTAIL", "LASTTEXT"] {
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), m) == 1u32
+    }
+    // The same gaps as the whole document: the paragraph follows the text's line box, the
+    // last text the paragraph.
+    let pdfs = [whole.pdf_bytes.view_of(), res.pdf_bytes.view_of()]
+    let gaps: Vec<f64> = []
+    for pdf in pdfs {
+        if engine_test_text_xy(pdf, "BOLDTAIL") is .Some(f) {
+            if engine_test_text_xy(pdf, "PARA") is .Some(p) {
+                if engine_test_text_xy(pdf, "LASTTEXT") is .Some(l) {
+                    gaps.push(f.1 - p.1)
+                    gaps.push(p.1 - l.1)
+                }
+            }
+        }
+    }
+    assert gaps.len() == 4u64
+    assert std.f64.abs(gaps[0] - gaps[2]) < 0.01
+    assert std.f64.abs(gaps[1] - gaps[3]) < 0.01
+}
+
+test "a style sheet after a streamed table's first rows applies to the whole document" {
+    // A <style> parsed after the first batch of rows was ignored (the sheet is made at the
+    // first batch), also when the table could not stream. The measuring pass hands those
+    // sheets to the real pass; the whole-document fallback adds them before it styles.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let late = "<style>td{color:#e0e0e0}</style>"
+    let cases = [
+        ("", late.clone()),
+        ("body{border:1px solid #000}", late.clone()),
+        ("td{color:#000}", "<p>P</p><style>p{margin:0}</style>$late"),
+    ]
+    for case in cases {
+        let res = render_html_to_pdf(engine_test_body_table_tail(300u64, case.0, case.1), opts)
+        assert res.page_count >= 3u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0.878 0.878 0.878 rg") >= res.page_count
+        assert res.warnings.is_empty()
+    }
+    // A sheet inside a later row (row 200) too.
+    let html = engine_test_body_table_tail(300u64, "", "").replace("<tr><td>R200X", "<tr><td><style>td{color:#e0e0e0}</style>R200X")
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0.878 0.878 0.878 rg") >= res.page_count
+    // The single-pass streaming renderer has written the rows already: it says so.
+    let (_, _, streamed) = engine_test_stream_whole(engine_test_body_table_tail(300u64, "", late), 65536u64)
+    assert streamed
+    let sr = StreamingRenderer.new(opts)
+    sr.push_html_chunk(std.bytes.of_str(engine_test_body_table_tail(300u64, "", late)).view_of())
+    while sr.finish_step() {
+        let _ = sr.take_output_chunk()
+    }
+    assert sr.warnings().len() == 1u64
+}
+
+test "a streamed table's tfoot with an svg repeats on every page" {
+    // The measuring pass hands a trailing <tfoot> to the real pass as HTML; one holding <svg>
+    // could not be written as HTML and was drawn once, after the last row.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let foot = "<tfoot><tr><td>FOOTA <svg viewBox=\"0 0 10 10\" width=\"12\" height=\"12\"><title>t</title><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#000\"/><stop offset=\"1\" stop-color=\"#fff\"/></linearGradient><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg></td><td>x</td></tr></tfoot>"
+    let res = render_html_to_pdf(engine_test_streamed_tfoot_table(300u64, "", foot), opts)
+    assert res.page_count >= 3u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTA") == res.page_count
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "TAILMARKER") == 1u32
+    let (missing, pages, _) = rc_check_pdf(res.pdf_bytes.view_of())
+    assert pages == res.page_count
+    assert missing.is_empty()
+}
+
+test "a streamed row taller than the space left is split across pages like on the whole-document path" {
+    // The whole-document path splits a row between its cells' lines; the streamed path moved
+    // it whole to the next page, where the part below the page was lost.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sb = std.bytes.Bytes.new()
+    for i in 0..60u64 {
+        sb.push_str("<div>L")
+        sb.push_u64(i)
+        sb.push_str("Y</div>")
+    }
+    let cell = sb.into_str_lossy()
+    for n in [127u64, 300u64] {
+        let html = engine_test_body_table_tail(n, "", "").replace("<tr><td>R100X", "<tr><td>$cell R100X")
+        let res = render_html_to_pdf(html, opts)
+        let pdf = res.pdf_bytes.view_of()
+        for m in ["L0Y", "L59Y", "R101X"] {
+            let xy = engine_test_text_xy(pdf, m)
+            assert xy is .Some(_)
+            if xy is .Some(p) {
+                assert p.1 > 20.0
+            }
+        }
+    }
+}

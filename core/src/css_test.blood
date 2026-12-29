@@ -2427,3 +2427,21 @@ test "html rules reach a body that has no html element" {
     // rem is the root font size
     assert css_test_approx(css_test_sty(st, tree, "p").font_size, 18.0)
 }
+
+test "css font-variant-numeric and font-feature-settings numeric features inherit and reset like Chrome" {
+    let tree = parse_html("<div id=\"a\"><span id=\"b\">1</span><span id=\"c\">2</span><span id=\"d\">3</span><span id=\"e\">4</span></div><p id=\"f\">5</p><p id=\"g\">6</p>")
+    let st = compute_styles(tree, parse_stylesheet("#a { font-variant-numeric: tabular-nums lining-nums slashed-zero } #c { font-feature-settings: \"tnum\" 0, \"onum\" } #d { font: 12px serif } #e { font-variant-numeric: proportional-nums oops } #f { font-variant: small-caps tabular-nums } #g { font-feature-settings: 'tnum' on; font-feature-settings: normal }"), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_sty(st, tree, "a").font_numeric == NUM_TNUM | NUM_LNUM
+    // inherited
+    assert css_test_sty(st, tree, "b").font_numeric == NUM_TNUM | NUM_LNUM
+    let c = css_test_sty(st, tree, "c")
+    assert c.font_feat_off == NUM_TNUM && c.font_feat_on == NUM_ONUM
+    // the font shorthand resets both
+    let d = css_test_sty(st, tree, "d")
+    assert d.font_numeric == 0u8 && d.font_feat_on == 0u8 && d.font_feat_off == 0u8
+    // an invalid value is dropped: the inherited value stays
+    assert css_test_sty(st, tree, "e").font_numeric == NUM_TNUM | NUM_LNUM
+    let f = css_test_sty(st, tree, "f")
+    assert f.font_numeric == NUM_TNUM && f.font_variant == FontVariant.SmallCaps
+    assert css_test_sty(st, tree, "g").font_feat_on == 0u8
+}

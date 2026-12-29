@@ -4565,3 +4565,50 @@ test "layout an empty inline box gives its line its strut in standards mode like
     let edge = lt_must_id(q, "edge")
     assert lt_count_kind(edge, BoxKind.Inline) == 1u32
 }
+
+// Chrome draws text with font-variant-numeric: tabular-nums (or font-feature-settings "tnum") in
+// the font's 'tnum' glyphs: here '1' is 300/1000 em wide and its tabular form 600/1000, so "11"
+// is twice as wide: in the line, in the drawn run and in shrink-to-fit boxes and table cells.
+// font-feature-settings "tnum" 0 turns it back off.
+test "layout tabular-nums text uses the font's tnum glyphs like Chrome" {
+    let html = """
+    <!DOCTYPE html><html><head><style>
+      body { margin: 0; font-family: TnumSynth; font-size: 10pt; }
+      td { padding: 0; } table { border-spacing: 0; }
+      .t { font-variant-numeric: tabular-nums; }
+      span { display: inline-block; }
+    </style></head><body>
+      <p id="lp">11</p>
+      <p id="lt" class="t">11</p>
+      <p><span id="p">11</span></p>
+      <p class="t"><span id="t">11</span></p>
+      <p style="font-feature-settings: 'tnum'"><span id="f">11</span></p>
+      <p class="t" style="font-feature-settings: 'tnum' 0"><span id="o">11</span></p>
+      <table class="t"><tr><td id="c">11</td></tr></table>
+      <p><span id="after">11</span></p>
+    </body></html>
+    """
+    let dom = parse_html(html)
+    let (sh, _ord) = parse_stylesheet_with_order_vp(dom.styles[0], 1000u32, 400.0, 600.0)
+    let sheets: Vec<Stylesheet> = [move sh]
+    let styled = compute_styles(dom, merge_stylesheets(sheets), 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: "TnumSynth", weight: 400, style: FontStyle.Normal, data: font_test_build_tnum_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let lo = layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+    // (widths in layout units at Blink's effective font size: compare them with the plain "11")
+    let pw = lt_must_id(lo, "p").rect.w
+    assert pw > 5.0 && pw < 7.0
+    for id in ["o", "after"] {
+        assert lt_approx(lt_must_id(lo, id).rect.w, pw, 0.01)
+    }
+    assert lt_approx(lt_must_id(lo, "t").rect.w, 2.0 * pw, 0.05)
+    assert lt_approx(lt_must_id(lo, "f").rect.w, 2.0 * pw, 0.05)
+    // (a table column is a whole number of px)
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 2.0 * pw, 0.76)
+    // the drawn runs of a line
+    let wp = lt_runs_width(lt_must_id(lo, "lp"), lo)
+    assert wp > 5.0
+    assert lt_approx(lt_runs_width(lt_must_id(lo, "lt"), lo), 2.0 * wp, 0.01)
+}

@@ -2670,14 +2670,24 @@ priv struct RegisteredTtf {
     multi_strs: Vec<str>
     multi_idx: Map<str, u32>
     used: bool
-    // OpenType 'tnum' digits (FontRegistry.set_tabular_nums): 0 = not looked up yet, 1 = the font
-    // has none, 2 = tnum_swap holds them; tnum_swap is 30 u16 for '0'..'9' (glyph ids, advances
-    // per 1000 em, subset glyph ids) and trades places with the ASCII caches while tnum_on
-    tnum_state: u8 = 0u8
-    tnum_on: bool = false
-    tnum_swap: Vec<u16> = []
-    tnum_kern_stash: Vec<i16> = []
+    // OpenType numeric features of the ASCII characters (FontRegistry.set_numeric_variant), a set of
+    // NUM_TNUM / NUM_LNUM / NUM_ONUM. num_slots: one slot of NUM_SLOT u16 per set (glyph ids,
+    // advances per 1000 em and subset glyph ids of ' '..'~'); slot 0 holds the plain glyphs. num_ready / num_has:
+    // the sets looked up / the sets that change a glyph (bit per set). num_on: the set the ASCII
+    // caches hold now; while it is not 0 the ASCII pair-kerning cache is parked in num_kern_stash.
+    num_on: u8 = 0u8
+    num_ready: u8 = 0u8
+    num_has: u8 = 0u8
+    num_slots: Vec<u16> = []
+    num_kern_stash: Vec<i16> = []
 }
+
+// Numeric feature sets (font-variant-numeric / font-feature-settings): 'tnum', 'lnum', 'onum'.
+pub const NUM_TNUM: u8 = 1u8
+pub const NUM_LNUM: u8 = 2u8
+pub const NUM_ONUM: u8 = 4u8
+// u16 per numeric feature slot: glyph ids, advances (per 1000 em) and subset glyph ids of ' '..'~'
+priv const NUM_SLOT: u64 = 285
 
 pub struct FontRegistry {
     priv std14_used: Vec<bool>
@@ -2862,23 +2872,29 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
     id
 }
 
-// The glyphs the font's OpenType 'tnum' feature (GSUB single substitution, LookupType 1 or an
-// Extension to it) gives the ASCII digits '0'..'9', or [] when it changes none of them.
-priv fn font_tnum_digit_gids(ttf: ParsedTrueType) -> Vec<u16> {
+// The glyphs the font's OpenType numeric features in `set` ('tnum', 'lnum', 'onum'; GSUB single
+// substitution, LookupType 1 or an Extension to it, applied in lookup order) give the printable
+// ASCII characters (95, from ' '), or [] when they change none of them. Besides the digits a font may
+// change punctuation and the space (Inter's 'tnum' has tabular ',', '.', ':' and space).
+priv fn font_numeric_ascii_gids(ttf: ParsedTrueType, set: u8) -> Vec<u16> {
     let none: Vec<u16> = []
     let b = ttf.raw_bytes.view_of()
     let g_off = ttf.gsub_offset.to_u64()
     let g_end = g_off + ttf.gsub_length.to_u64()
-    if g_off == 0 || g_off + 10 > g_end || g_end > b.len() || ttf.ascii_gid.len() < 58 { return none }
+    if g_off == 0 || g_off + 10 > g_end || g_end > b.len() || ttf.ascii_gid.len() < 127 { return none }
     let fl = g_off + font_u16_be(b, g_off + 6).to_u64()
     let ll = g_off + font_u16_be(b, g_off + 8).to_u64()
     if ll + 2 > g_end { return none }
     let total_l = font_u16_be(b, ll).to_u64()
-    let tnum_tag: [u32; 1] = [font_tag(116, 110, 117, 109)] // 'tnum'
-    let lookups = font_collect_ot_lookups(b, fl, g_end, tnum_tag)
+    let tags: Vec<u32> = []
+    if (set & NUM_TNUM) != 0u8 { tags.push(font_tag(116, 110, 117, 109)) } // 'tnum'
+    if (set & NUM_LNUM) != 0u8 { tags.push(font_tag(108, 110, 117, 109)) } // 'lnum'
+    if (set & NUM_ONUM) != 0u8 { tags.push(font_tag(111, 110, 117, 109)) } // 'onum'
+    if tags.is_empty() { return none }
+    let lookups = font_collect_ot_lookups(b, fl, g_end, tags.view_of())
     if lookups.is_empty() { return none }
     let gids: Vec<u16> = []
-    for d in 48u64..58u64 { gids.push(ttf.ascii_gid[d]) }
+    for c in 32u64..127u64 { gids.push(ttf.ascii_gid[c]) }
     let changed = false
     for k in 0..lookups.len() {
         let lidx = lookups[k].0.to_u64()
@@ -2888,7 +2904,7 @@ priv fn font_tnum_digit_gids(ttf: ParsedTrueType) -> Vec<u16> {
         let ltype = font_u16_be(b, lo)
         let sc = font_u16_be(b, lo + 4).to_u64()
         if lo + 6 + sc * 2 > g_end { continue }
-        for d in 0u64..10u64 {
+        for d in 0u64..95u64 {
             let g = gids[d]
             if g == 0u16 { continue }
             for si in 0..sc {
@@ -2915,52 +2931,108 @@ priv fn font_tnum_digit_gids(ttf: ParsedTrueType) -> Vec<u16> {
     if changed { gids } else { none }
 }
 
-// font-variant-numeric: tabular-nums (Chrome's UA style gives it to ::marker): while on, the TrueType
-// font's ASCII digits measure and shape as its OpenType 'tnum' glyphs. It swaps the digits' entries of
-// the ASCII caches with the tabular ones (and parks the ASCII pair-kerning cache, so kerning is looked
-// up by glyph), so measure_text and shape_run_into need no extra argument. Returns whether the state
-// changed: a font without 'tnum' glyphs (or a standard 14 font) keeps its digits and returns false.
-pub fn FontRegistry.set_tabular_nums(mut reg: FontRegistry, font_id: u32, on: bool) -> bool {
-    if font_id < 14 || (font_id - 14).to_u64() >= reg.ttfs.len() {
-        return false
+// Looks up (once) the glyphs of numeric feature set `set` for ttfs[idx]: fills its slot, and slot 0
+// with the plain glyphs the first time. Call only while the ASCII caches hold the plain glyphs or
+// the slots exist already (num_on is 0 until a slot is ready).
+priv fn font_prepare_numeric(mut entry: RegisteredTtf, set: u8) -> () {
+    let bit = 1u8 << set
+    if (entry.num_ready & bit) != 0u8 {
+        return
     }
-    let idx = (font_id - 14).to_u64()
-    if reg.ttfs[idx].tnum_on == on {
-        return false
-    }
-    if reg.ttfs[idx].tnum_state == 0u8 {
-        let gids = font_tnum_digit_gids(reg.ttfs[idx].ttf)
-        if gids.is_empty() {
-            reg.ttfs[idx].tnum_state = 1u8
-        } else {
-            let sw: Vec<u16> = Vec.with_capacity<u16>(30)
-            for d in 0u64..10u64 { sw.push(gids[d]) }
-            for d in 0u64..10u64 { sw.push(ttf_glyph_advance_1000(reg.ttfs[idx].ttf, gids[d])) }
-            for _ in 0u64..10u64 { sw.push(0u16) }
-            reg.ttfs[idx].tnum_swap = move sw
-            reg.ttfs[idx].tnum_state = 2u8
+    if entry.num_slots.is_empty() {
+        let sl: Vec<u16> = Vec.filled<u16>(8u64 * NUM_SLOT, 0u16)
+        for d in 0u64..95u64 {
+            sl[d] = entry.ttf.ascii_gid[32u64 + d]
+            sl[95u64 + d] = entry.ttf.ascii_adv[32u64 + d]
+            sl[190u64 + d] = entry.ascii_subset_gid[32u64 + d]
+        }
+        entry.num_slots = move sl
+        entry.num_ready = 1u8
+        entry.num_has = 1u8
+        if set == 0u8 {
+            return
         }
     }
-    if reg.ttfs[idx].tnum_state != 2u8 {
-        return false
+    entry.num_ready = entry.num_ready | bit
+    let gids = font_numeric_ascii_gids(entry.ttf, set)
+    if gids.is_empty() {
+        return
     }
-    for d in 0u64..10u64 {
-        let c = 48u64 + d
-        let g = reg.ttfs[idx].ttf.ascii_gid[c]
-        reg.ttfs[idx].ttf.ascii_gid[c] = reg.ttfs[idx].tnum_swap[d]
-        reg.ttfs[idx].tnum_swap[d] = g
-        let a = reg.ttfs[idx].ttf.ascii_adv[c]
-        reg.ttfs[idx].ttf.ascii_adv[c] = reg.ttfs[idx].tnum_swap[10u64 + d]
-        reg.ttfs[idx].tnum_swap[10u64 + d] = a
-        let sg = reg.ttfs[idx].ascii_subset_gid[c]
-        reg.ttfs[idx].ascii_subset_gid[c] = reg.ttfs[idx].tnum_swap[20u64 + d]
-        reg.ttfs[idx].tnum_swap[20u64 + d] = sg
+    let base = set.to_u64() * NUM_SLOT
+    for d in 0u64..95u64 {
+        let same = gids[d] == entry.num_slots[d]
+        entry.num_slots[base + d] = gids[d]
+        entry.num_slots[base + 95u64 + d] = if same { entry.num_slots[95u64 + d] } else { ttf_glyph_advance_1000(entry.ttf, gids[d]) }
+        entry.num_slots[base + 190u64 + d] = 0u16
     }
-    let kc = std.mem.take(mut reg.ttfs[idx].ascii_kern)
-    reg.ttfs[idx].ascii_kern = std.mem.take(mut reg.ttfs[idx].tnum_kern_stash)
-    reg.ttfs[idx].tnum_kern_stash = move kc
-    reg.ttfs[idx].tnum_on = on
-    true
+    entry.num_has = entry.num_has | bit
+}
+
+// font-variant-numeric / font-feature-settings 'tnum', 'lnum', 'onum' (Chrome's UA style gives
+// ::marker tabular-nums): sets which numeric feature set (NUM_* bits) the TrueType font's ASCII
+// digits (and the punctuation the features change) measure and shape with. It puts that set's
+// glyphs into the ASCII caches (and parks the ASCII pair-kerning cache, so kerning is looked up by
+// glyph), so measure_text and shape_run_into need no extra argument. A set the font has no glyphs
+// for draws the plain glyphs.
+// Returns the set the font held before, to restore it with; a standard 14 font returns 0.
+pub fn FontRegistry.set_numeric_variant(mut reg: FontRegistry, font_id: u32, set: u8) -> u8 {
+    if font_id < 14 || (font_id - 14).to_u64() >= reg.ttfs.len() {
+        return 0u8
+    }
+    let idx = (font_id - 14).to_u64()
+    let cur = reg.ttfs[idx].num_on
+    if cur == set || set > 7u8 {
+        return cur
+    }
+    font_prepare_numeric(mut reg.ttfs[idx], set)
+    let target = if (reg.ttfs[idx].num_has & (1u8 << set)) != 0u8 { set } else { 0u8 }
+    if target == cur {
+        return cur
+    }
+    let cb = cur.to_u64() * NUM_SLOT
+    let tb = target.to_u64() * NUM_SLOT
+    for d in 0u64..95u64 {
+        let c = 32u64 + d
+        reg.ttfs[idx].num_slots[cb + 190u64 + d] = reg.ttfs[idx].ascii_subset_gid[c]
+        reg.ttfs[idx].ttf.ascii_gid[c] = reg.ttfs[idx].num_slots[tb + d]
+        reg.ttfs[idx].ttf.ascii_adv[c] = reg.ttfs[idx].num_slots[tb + 95u64 + d]
+        reg.ttfs[idx].ascii_subset_gid[c] = reg.ttfs[idx].num_slots[tb + 190u64 + d]
+    }
+    if cur == 0u8 {
+        reg.ttfs[idx].num_kern_stash = std.mem.take(mut reg.ttfs[idx].ascii_kern)
+    } else if target == 0u8 {
+        reg.ttfs[idx].ascii_kern = std.mem.take(mut reg.ttfs[idx].num_kern_stash)
+    }
+    reg.ttfs[idx].num_on = target
+    cur
+}
+
+// Looks the glyphs of numeric feature set `set` up ahead, so measure_text_numeric (which cannot
+// change the registry) can use them.
+pub fn FontRegistry.prepare_numeric_variant(mut reg: FontRegistry, font_id: u32, set: u8) -> () {
+    if font_id < 14 || (font_id - 14).to_u64() >= reg.ttfs.len() || set > 7u8 {
+        return
+    }
+    let idx = (font_id - 14).to_u64()
+    if reg.ttfs[idx].num_slots.is_empty() && reg.ttfs[idx].num_on != 0u8 {
+        return
+    }
+    font_prepare_numeric(mut reg.ttfs[idx], set)
+}
+
+// The numeric feature set the font's ASCII caches hold now (set_numeric_variant).
+pub fn FontRegistry.numeric_variant(reg: FontRegistry, font_id: u32) -> u8 {
+    if font_id < 14 || (font_id - 14).to_u64() >= reg.ttfs.len() {
+        return 0u8
+    }
+    reg.ttfs[(font_id - 14).to_u64()].num_on
+}
+
+// font-variant-numeric: tabular-nums alone (list markers): set_numeric_variant with NUM_TNUM or
+// nothing. Returns whether the font's digits changed (false for a font without 'tnum' glyphs).
+pub fn FontRegistry.set_tabular_nums(mut reg: FontRegistry, font_id: u32, on: bool) -> bool {
+    let prev = reg.set_numeric_variant(font_id, if on { NUM_TNUM } else { 0u8 })
+    prev != reg.numeric_variant(font_id)
 }
 
 pub fn FontRegistry.register_ttf_owned(mut reg: FontRegistry, move input: FontInput) -> u32 fails { PdfError } {
@@ -3001,8 +3073,12 @@ pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
             for ai in 0u64..128u64 {
                 reg.ttfs[i].ascii_subset_gid[ai] = 0u16
             }
-            for ti in 20u64..reg.ttfs[i].tnum_swap.len() {
-                reg.ttfs[i].tnum_swap[ti] = 0u16
+            if !reg.ttfs[i].num_slots.is_empty() {
+                for sl in 0u64..8u64 {
+                    for d in 0u64..95u64 {
+                        reg.ttfs[i].num_slots[sl * NUM_SLOT + 190u64 + d] = 0u16
+                    }
+                }
             }
             for oi in 0..reg.ttfs[i].orig_to_subset.len() {
                 reg.ttfs[i].orig_to_subset[oi] = 0u16
@@ -5396,6 +5472,94 @@ priv fn font_pair_kern_1000_mut(mut entry: RegisteredTtf, prev_ascii: u8, cur_as
     ttf_kerning_1000(entry.ttf, prev_gid, cur_gid)
 }
 
+// Width of text that needs no complex shaping in a TrueType font, at Blink's effective size.
+// `dig`: glyph ids for ' '..'~' to use instead of the ones in the ASCII caches (kerned by glyph),
+// or [].
+priv fn font_measure_simple_ttf(entry: RegisteredTtf, text: str, eff_sz: f64, letter_spacing: f64, dig: [u16]) -> f64 {
+    let total: f64 = 0.0
+    let has_dig = dig.len() >= 95u64
+    let allow_liga = letter_spacing == 0.0 && !entry.ttf.gsub_ligas.is_empty()
+    let has_kern = entry.ttf.has_kern
+    let n = text.len()
+    let pos: u64 = 0
+    let prev_orig_gid: u16 = 0
+    let prev_ascii: u8 = 0u8
+    let has_prev = false
+    while pos < n {
+        let b0 = text.byte(pos)
+        let is_pa = b0 >= 32u8 && b0 < 127u8
+        let (cp1, next_pos) = if is_pa { (b0.to_u32(), pos + 1) } else { font_next_utf8_cp(text, pos) }
+        if !is_pa && is_format_ignorable_cp(cp1) {
+            pos = next_pos
+            continue
+        }
+        // a character of another numeric feature set: its glyph, kerned by glyph
+        let is_dig = has_dig && is_pa
+        let g1 = if is_dig {
+            dig[(b0 - 32u8).to_u64()]
+        } else if is_pa {
+            entry.ttf.ascii_gid[b0.to_u64()]
+        } else {
+            ttf_cmap_lookup(entry.ttf, cp1)
+        }
+        let cur_gid = g1
+        let cur_ascii = if is_pa && !is_dig { b0 } else { 0u8 }
+        let advance_pos = next_pos
+        if allow_liga && !is_dig && next_pos < n && (!is_pa || ttf_ascii_has_liga(entry.ttf, b0)) {
+            let (cp2, after2) = font_next_utf8_cp(text, next_pos)
+            let g2 = ttf_cmap_lookup(entry.ttf, cp2)
+            let lkey = (g1.to_u32() << 16) | g2.to_u32()
+            if font_lookup_gsub_liga(entry.ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
+                cur_gid = ent.lig_gid
+                cur_ascii = 0u8
+                advance_pos = after2
+            }
+        }
+        if has_prev && has_kern {
+            let k1000 = font_pair_kern_1000_ro(entry, prev_ascii, cur_ascii, prev_orig_gid, cur_gid)
+            if k1000 != 0.0 {
+                total += (k1000 / 1000.0) * eff_sz
+            }
+        }
+        let cur_adv = if cur_ascii != 0u8 { entry.ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(entry.ttf, cur_gid) }
+        total += (cur_adv.to_f64() / 1000.0) * eff_sz + letter_spacing
+        prev_orig_gid = cur_gid
+        prev_ascii = cur_ascii
+        has_prev = true
+        pos = advance_pos
+    }
+    total
+}
+
+// measure_text with the ASCII glyphs of numeric feature set `set` (NUM_* bits) whatever set the
+// font holds now. It does not change the registry: the set must have been looked up
+// (prepare_numeric_variant), else, and for text that needs complex shaping, the glyphs are the
+// ones the font holds.
+pub fn FontRegistry.measure_text_numeric(
+    reg: FontRegistry,
+    font_id: u32,
+    text: str,
+    font_size: f64,
+    letter_spacing: f64,
+    set: u8,
+) -> f64 {
+    if font_id < 14 || (font_id - 14).to_u64() >= reg.ttfs.len() || set > 7u8 {
+        return reg.measure_text(font_id, text, font_size, letter_spacing)
+    }
+    let idx = (font_id - 14).to_u64()
+    let bit = 1u8 << set
+    let target = if (reg.ttfs[idx].num_has & bit) != 0u8 { set } else { 0u8 }
+    if target == reg.ttfs[idx].num_on || (reg.ttfs[idx].num_ready & bit) == 0u8 || font_needs_complex_shaping(text) {
+        return reg.measure_text(font_id, text, font_size, letter_spacing)
+    }
+    let tb = target.to_u64() * NUM_SLOT
+    let dig: Vec<u16> = Vec.with_capacity<u16>(95)
+    for d in 0u64..95u64 {
+        dig.push(reg.ttfs[idx].num_slots[tb + d])
+    }
+    font_measure_simple_ttf(reg.ttfs[idx], text, font_blink_effective_size(font_size), letter_spacing, dig.view_of())
+}
+
 pub fn FontRegistry.measure_text(
     reg: FontRegistry,
     font_id: u32,
@@ -5419,49 +5583,8 @@ pub fn FontRegistry.measure_text(
             let (w1000, bcnt) = font_measure_items_1000(reg.ttfs[idx].ttf, items.view_of())
             return (w1000 / 1000.0) * eff_sz + bcnt.to_f64() * letter_spacing
         }
-        let allow_liga = letter_spacing == 0.0 && !reg.ttfs[idx].ttf.gsub_ligas.is_empty()
-        let has_kern = reg.ttfs[idx].ttf.has_kern
-        let n = text.len()
-        let pos: u64 = 0
-        let prev_orig_gid: u16 = 0
-        let prev_ascii: u8 = 0u8
-        let has_prev = false
-        while pos < n {
-            let b0 = text.byte(pos)
-            let is_pa = b0 >= 32u8 && b0 < 127u8
-            let (cp1, next_pos) = if is_pa { (b0.to_u32(), pos + 1) } else { font_next_utf8_cp(text, pos) }
-            if !is_pa && is_format_ignorable_cp(cp1) {
-                pos = next_pos
-                continue
-            }
-            let g1 = if is_pa { reg.ttfs[idx].ttf.ascii_gid[b0.to_u64()] } else { ttf_cmap_lookup(reg.ttfs[idx].ttf, cp1) }
-            let cur_gid = g1
-            let cur_ascii = if is_pa { b0 } else { 0u8 }
-            let advance_pos = next_pos
-            if allow_liga && next_pos < n && (!is_pa || ttf_ascii_has_liga(reg.ttfs[idx].ttf, b0)) {
-                let (cp2, after2) = font_next_utf8_cp(text, next_pos)
-                let g2 = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp2)
-                let lkey = (g1.to_u32() << 16) | g2.to_u32()
-                if font_lookup_gsub_liga(reg.ttfs[idx].ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
-                    cur_gid = ent.lig_gid
-                    cur_ascii = 0u8
-                    advance_pos = after2
-                }
-            }
-            if has_prev && has_kern {
-                let k1000 = font_pair_kern_1000_ro(reg.ttfs[idx], prev_ascii, cur_ascii, prev_orig_gid, cur_gid)
-                if k1000 != 0.0 {
-                    total += (k1000 / 1000.0) * eff_sz
-                }
-            }
-            let cur_adv = if cur_ascii != 0u8 { reg.ttfs[idx].ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, cur_gid) }
-            total += (cur_adv.to_f64() / 1000.0) * eff_sz + letter_spacing
-            prev_orig_gid = cur_gid
-            prev_ascii = cur_ascii
-            has_prev = true
-            pos = advance_pos
-        }
-        return total
+        let no_dig: [u16; 0] = []
+        return font_measure_simple_ttf(reg.ttfs[idx], text, eff_sz, letter_spacing, no_dig)
     }
     let s14 = std14_by_id(if font_id < 14 { font_id } else { 0u32 })
     let n = text.len()

@@ -1428,6 +1428,10 @@ priv fn measure_text_with_fallback(
         if s.font_variant != FontVariant.Normal {
             return measure_small_caps_text(fonts, primary_fid, s, text) + ws_extra
         }
+        let num_set = style_numeric_set(s)
+        if num_set != 0u8 {
+            return fonts.measure_text_numeric(primary_fid, text, s.font_size, s.letter_spacing, num_set) + ws_extra
+        }
         return fonts.measure_text(primary_fid, text, s.font_size, s.letter_spacing) + ws_extra
     }
     let total = ws_extra
@@ -2624,6 +2628,14 @@ priv struct InlineTextProps {
     overflow_wrap_break: bool
     // style whose text-shadow list the text draws (STYLE_NONE: no shadow)
     shadow_sid: u32
+    // numeric feature set of its digits (style_numeric_set)
+    num_set: u8 = 0u8
+}
+
+// The OpenType numeric features ('tnum', 'lnum', 'onum' as NUM_* bits) a style's digits use:
+// font-variant-numeric, with font-feature-settings turning features on or off over it.
+priv fn style_numeric_set(s: ComputedStyle) -> u8 {
+    (s.font_numeric & (s.font_feat_off ^ 0xFFu8)) | s.font_feat_on
 }
 
 priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
@@ -2645,6 +2657,7 @@ priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
         word_break_all: s.word_break_all
         overflow_wrap_break: s.overflow_wrap_break
         shadow_sid: STYLE_NONE
+        num_set: style_numeric_set(s)
     }
 }
 
@@ -2981,6 +2994,9 @@ priv fn push_text_atoms_impl(
         return
     }
     let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+    // tabular / lining / old-style digits: the words measure with them (put back at the end)
+    let num_set = style_numeric_set(s)
+    let num_prev = fonts.set_numeric_variant(font_id, num_set)
     let ascent = fonts.ascent_pt(font_id, s.font_size)
     let descent = -fonts.descent_pt(font_id, s.font_size)
     let lh = resolve_line_height_for_font(fonts, font_id, s)
@@ -3188,6 +3204,9 @@ priv fn push_text_atoms_impl(
             last_a = last_a - 1u64
         }
         atoms[last_a].span_pad_right = pad_r
+    }
+    if num_prev != num_set {
+        let _ = fonts.set_numeric_variant(font_id, num_prev)
     }
 }
 
@@ -4709,6 +4728,7 @@ priv fn layout_inline_atoms_floats_ex(
                             )
                             let sp_r_start = state.runs.len().to_u32()
                             let sp_r_len: u16 = 0u16
+                            let seg_num_prev = fonts.set_numeric_variant(run_font, run_props.num_set)
                             for seg in move justified_chrome_segs {
                                 let (sx, stxt, sact) = move seg
                                 let seg_idx = fonts.shape_run_into(
@@ -4728,6 +4748,9 @@ priv fn layout_inline_atoms_floats_ex(
                                 }
                                 apply_run_text_shadow(mut state, seg_idx, run_props.shadow_sid)
                                 sp_r_len = sp_r_len + 1u16
+                            }
+                            if seg_num_prev != run_props.num_set {
+                                let _ = fonts.set_numeric_variant(run_font, seg_num_prev)
                             }
                             let span_w = run_w + run_pad_l + run_pad_r
                             push_inline_span_box(
@@ -4902,6 +4925,7 @@ priv fn same_inline_atom_group(
         && cur.props.text_line_through == run_props.text_line_through
         && cur.props.shadow_sid == run_props.shadow_sid
         && cur.props.text_overline == run_props.text_overline
+        && cur.props.num_set == run_props.num_set
 }
 
 priv fn emit_atomic_inline_atom(
@@ -5065,7 +5089,34 @@ priv fn push_inline_span_box(
     line_children.push(move span_box)
 }
 
+// Shapes and places one text run of a line, with its digits' numeric features (props.num_set).
 priv fn emit_inline_text_run(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    run_font: u32,
+    txt: str,
+    actual_txt: str,
+    run_props: InlineTextProps,
+    run_span_sid: u32,
+    run_href: str,
+    geom: InlineSpanGeom,
+    run_start_x: f64,
+    ctx: LineEmitCtx,
+    mut line_children: Vec<LayoutBox>,
+    mut line_run_indices: Vec<u32>,
+) -> f64 {
+    let num_prev = fonts.set_numeric_variant(run_font, run_props.num_set)
+    let x = emit_inline_text_run_shaped(
+        mut state, mut fonts, run_font, txt, actual_txt, run_props, run_span_sid, run_href, geom,
+        run_start_x, ctx, mut line_children, mut line_run_indices,
+    )
+    if num_prev != run_props.num_set {
+        let _ = fonts.set_numeric_variant(run_font, num_prev)
+    }
+    x
+}
+
+priv fn emit_inline_text_run_shaped(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     run_font: u32,
@@ -7298,6 +7349,7 @@ priv fn compute_block_setup(
         && s.text_indent_pct == 0.0
         && s.word_spacing == 0.0
         && s.font_variant == FontVariant.Normal
+        && style_numeric_set(s) == 0u8
         && s.text_shadows.is_empty()
         && s.text_overflow == TextOverflow.Clip
         && s.direction == Direction.Ltr
@@ -12434,6 +12486,7 @@ priv fn try_layout_plain_table_cell(
         || s.text_indent_pct != 0.0
         || s.word_spacing != 0.0
         || s.font_variant != FontVariant.Normal
+        || style_numeric_set(s) != 0u8
         || !s.text_shadows.is_empty()
         || s.text_overflow != TextOverflow.Clip
         || s.direction != Direction.Ltr
@@ -14571,12 +14624,26 @@ priv fn layout_state_new(
     }
 }
 
+// Looks up the digits of every numeric feature set a style asks for (tabular-nums ...) ahead, so
+// the min/max-content measuring (which cannot change the font registry) has them.
+priv fn prepare_numeric_variants(state: LayoutState, mut fonts: FontRegistry) -> () {
+    let styles = state.styled.pool.styles.view_of()
+    for i in 0..styles.len() {
+        let set = style_numeric_set(styles[i])
+        if set != 0u8 {
+            let fid = fonts.resolve(styles[i].font_family, styles[i].font_weight, styles[i].font_style)
+            fonts.prepare_numeric_variant(fid, set)
+        }
+    }
+}
+
 priv fn layout_state_root(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     content_w: f64,
     content_h: f64,
 ) -> LayoutBox {
+    prepare_numeric_variants(state, mut fonts)
     let body_id = dom_find_body(state.dom)
     let root_box = layout_block_box_inner(
         mut state,

@@ -2759,6 +2759,27 @@ test "layout anonymous flex item text drops its collapsible edge spaces" {
     assert lt_approx(lt_must_id(lo_a, "s").rect.x, lt_must_id(lo_b, "s").rect.x, 0.01)
 }
 
+test "layout inline table grid and flex sit on their first baseline" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <p>tblA <span style="display:inline-table"><span style="display:table-row"><span style="display:table-cell">tblR1</span></span><span style="display:table-row"><span style="display:table-cell">tblR2</span></span></span> tblZ</p>
+    <p>grdA <span style="display:inline-grid;grid-template-columns:30pt"><span>grdR1</span><span>grdR2</span></span> grdZ</p>
+    <p>flxA <span style="display:inline-flex;flex-direction:column"><span>flxR1</span><span>flxR2</span></span> flxZ</p>
+    <p>blkA <span style="display:inline-block">blkR1<br>blkR2</span> blkZ</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    for p in ["tbl", "grd", "flx"] {
+        let a = lt_run_with(lo, "${p}A")
+        let r1 = lt_run_with(lo, "${p}R1")
+        let r2 = lt_run_with(lo, "${p}R2")
+        assert lt_approx(a.y, r1.y, 0.5)
+        assert r2.y > a.y + 1.0
+    }
+    // An inline-block keeps its last baseline.
+    assert lt_approx(lt_run_with(lo, "blkA").y, lt_run_with(lo, "blkR2").y, 0.5)
+}
+
 test "layout before and after of table grid and flex containers are drawn once" {
     let html = """
     <html><head><style>body{margin:0;counter-reset:n}

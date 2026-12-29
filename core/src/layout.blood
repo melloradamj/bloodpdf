@@ -2940,6 +2940,28 @@ priv fn inline_block_last_baseline(b: LayoutBox, edges: EdgePool, runs: TextRunP
     .None
 }
 
+priv fn inline_atomic_first_baseline(b: LayoutBox, edges: EdgePool, runs: TextRunPool, depth: u32) -> Option<f64> {
+    if depth >= 16u32 {
+        return .None
+    }
+    if b.run_len > 0u16 {
+        return .Some(runs.run_y(b.run_start.to_u64()))
+    }
+    for i in 0..b.children.len() {
+        let child = b.children[i]
+        if child.kind == BoxKind.TextLine && child.run_len == 0u16 && !child.children.is_empty() {
+            let first_c = child.children[0]
+            if first_c.kind == BoxKind.Image || first_c.kind == BoxKind.Svg {
+                return .Some(first_c.rect.y + first_c.rect.h + box_margin(first_c, edges).bottom)
+            }
+        }
+        if inline_atomic_first_baseline(child, edges, runs, depth + 1u32) is .Some(bl) {
+            return .Some(bl)
+        }
+    }
+    .None
+}
+
 priv fn push_inline_atomic_atom(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -2962,12 +2984,18 @@ priv fn push_inline_atomic_atom(
     } else {
         false
     }
-    let base_off = if (atomic.kind == BoxKind.InlineBlock
-        || atomic.kind == BoxKind.Table
+    // CSS 2.1 §17.5 / Flexbox §8.5 / Grid §9: an inline table, flex or grid container sits on
+    // the baseline of its first line (first row, first item); an inline-block on its last one.
+    let first_bl_kind = atomic.kind == BoxKind.Table
         || s.display == Display.InlineFlex
-        || s.display == Display.InlineGrid)
-        && s.overflow == Overflow.Visible
-    {
+        || s.display == Display.InlineGrid
+    let base_off = if first_bl_kind {
+        if inline_atomic_first_baseline(atomic, state.edges, state.runs, 0u32) is .Some(first_bl_y) {
+            std.f64.clamp(am.top + (first_bl_y - atomic.rect.y), 0.0, total_h)
+        } else {
+            total_h
+        }
+    } else if atomic.kind == BoxKind.InlineBlock && s.overflow == Overflow.Visible {
         if inline_block_last_baseline(atomic, state.edges, state.runs, 0u32) is .Some(last_bl_y) {
             std.f64.clamp(am.top + (last_bl_y - atomic.rect.y), 0.0, total_h)
         } else {

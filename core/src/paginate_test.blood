@@ -164,8 +164,9 @@ priv fn pt_page_count_matching_runs(page: PageDisplayList, needle: str) -> u32 {
 test "paginate @page default A4 Letter Legal and landscape dimensions" {
     let p_a4 = pt_run_paginate("<html><body><p>A4</p></body></html>", RenderOptions.default())
     assert p_a4.pages.len() == 1u64
-    assert pt_approx(p_a4.pages[0].width, PAGE_A4_WIDTH, 0.1)
-    assert pt_approx(p_a4.pages[0].height, PAGE_A4_HEIGHT, 0.1)
+    // A4 from the print options: Chrome's 596 x 842 pt paper, written at 300 dpi
+    assert pt_approx(p_a4.pages[0].width, 595.92, 0.001)
+    assert pt_approx(p_a4.pages[0].height, 841.92, 0.001)
 
     let p_letter = pt_run_paginate(
         "<html><head><style>@page { size: letter; }</style></head><body><p>Letter</p></body></html>",
@@ -191,8 +192,8 @@ test "paginate @page default A4 Letter Legal and landscape dimensions" {
     let opts = RenderOptions.default()
     opts.landscape = true
     let p_land_opt = pt_run_paginate("<html><body><p>Opt Landscape</p></body></html>", opts)
-    assert pt_approx(p_land_opt.pages[0].width, PAGE_A4_HEIGHT, 0.1)
-    assert pt_approx(p_land_opt.pages[0].height, PAGE_A4_WIDTH, 0.1)
+    assert pt_approx(p_land_opt.pages[0].width, 841.92, 0.001)
+    assert pt_approx(p_land_opt.pages[0].height, 595.92, 0.001)
 }
 
 test "paginate @page :first :left :right apply distinct margins on pages 1 2 3 4" {
@@ -1140,6 +1141,41 @@ test "paginate wave2 negative vertical margin preserved across sibling flow" {
     // Without negative margin preservation, dy would be 40pt; with -15pt margin, dy is ~25pt!
     assert (t2.y - t1.y) < 30.0
     assert (t2.y - t1.y) > 20.0
+}
+
+test "paginate negative top margin at the start of the document pulls content over the page top" {
+    // Chrome keeps the collapsed -10pt margin of the first block: the box starts 10pt above the
+    // page area (the page cuts it there); it was placed at the page area top.
+    let html = """
+    <html><head><style>
+      @page { size: 300pt 300pt; margin: 20pt; }
+      body { margin: 0; }
+      .t div { margin: -10pt; height: 30pt; background: #102030; }
+    </style></head><body><div class="t"><div></div><div></div></div></body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let fills = pt_page_fills(out.pages[0], 16u8, 32u8, 48u8)
+    assert fills.len() == 2u64
+    assert pt_approx(pt_fills_top(fills.view_of()), 10.0, 0.6)
+    // the second box: 30pt below the first's top, less the -10pt gap between them
+    assert pt_approx(pt_fills_bottom(fills.view_of()), 60.0, 0.6)
+}
+
+test "paginate root top padding moves its first child down on the first page" {
+    // body { padding-top } without a visible border or background: its first child starts below
+    // the padding (it was dropped, the child sat at the page area top)
+    let html = """
+    <html><head><style>
+      @page { size: 300pt 300pt; margin: 20pt; }
+      body { margin: 0; padding-top: 50pt; }
+      div { margin-top: 6pt; height: 30pt; background: #102030; }
+    </style></head><body><div></div></body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let fills = pt_page_fills(out.pages[0], 16u8, 32u8, 48u8)
+    assert fills.len() == 1u64
+    assert pt_approx(pt_fills_top(fills.view_of()), 76.0, 0.6)
 }
 
 test "paginate wave2 table tbody background survives split and rowspan group stays together" {

@@ -320,8 +320,8 @@ priv fn resolve_named_page_geometry_raw(
     is_blank: bool,
 ) -> ResolvedPageStyle {
     let res = ResolvedPageStyle {
-        width: options.page_width
-        height: options.page_height
+        width: chrome_paper_pt(options.page_width)
+        height: chrome_paper_pt(options.page_height)
         margin_top: options.margin_top
         margin_right: options.margin_right
         margin_bottom: options.margin_bottom
@@ -432,6 +432,13 @@ pub fn resolve_named_page_geometry(
             pw = 841.92
             ph = 594.96
         }
+    }
+    // The paper of the print options (no @page size) goes out at 300 dpi too.
+    let paper_w = chrome_paper_pt(options.page_width)
+    let paper_h = chrome_paper_pt(options.page_height)
+    if (pw == paper_w && ph == paper_h) || (pw == paper_h && ph == paper_w) {
+        pw = chrome_media_box_pt(pw)
+        ph = chrome_media_box_pt(ph)
     }
     // Blink snaps @page margin box offsets to integer CSS px (pagination_utils.cc)
     ResolvedPageStyle {
@@ -1861,6 +1868,19 @@ priv fn Paginator.apply_flow_gap(mut p: Paginator, gap: f64, next_h: f64, next_t
         p.advance_page()
     } else if gap < 0.0 {
         p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
+    }
+}
+
+// Where the root's first in-flow child starts on the first page, below the page area top: the
+// root's top margin, padding and border, then the child's margin (`gap`, from the root's content
+// top), collapsed with the root's margin when nothing separates them. A negative result (a
+// negative margin at the start of the document) pulls the content up over the page's top edge,
+// as in Chrome, which cuts it off there.
+priv fn root_first_child_top(root_e: BoxEdges, root_mt: f64, can_collapse: bool, gap: f64) -> f64 {
+    if can_collapse && gap >= 0.0 {
+        std.f64.max(root_mt, gap)
+    } else {
+        root_mt + root_e.padding.top + root_e.border.top + gap
     }
 }
 
@@ -7009,12 +7029,8 @@ priv fn paginate_into_builders_impl(
                 let gap = child.rect.y - prev_end_y
                 if !applied_root_mt && p.cur_page == 0u32 && p.page_is_empty {
                     applied_root_mt = true
-                    let first_top = if root_can_collapse_top && gap >= 0.0 {
-                        std.f64.max(root_mt, gap)
-                    } else {
-                        std.f64.max(0.0, root_mt + gap)
-                    }
-                    if first_top > 0.0 && first_top <= p.remaining_h() {
+                    let first_top = root_first_child_top(root_e, root_mt, root_can_collapse_top, gap)
+                    if first_top < 0.0 || first_top <= p.remaining_h() {
                         p.cursor_y = p.cursor_y + first_top
                     }
                 } else {
@@ -7458,12 +7474,8 @@ pub fn StreamingPaginatorSession.begin(
             let gap = child.rect.y - prev_end_y
             if !applied_root_mt && p.cur_page == 0u32 && p.page_is_empty {
                 applied_root_mt = true
-                let first_top = if root_can_collapse_top && gap >= 0.0 {
-                    std.f64.max(root_mt, gap)
-                } else {
-                    std.f64.max(0.0, root_mt + gap)
-                }
-                if first_top > 0.0 && first_top <= p.remaining_h() {
+                let first_top = root_first_child_top(root_e, root_mt, root_can_collapse_top, gap)
+                if first_top < 0.0 || first_top <= p.remaining_h() {
                     p.cursor_y = p.cursor_y + first_top
                 }
             } else {

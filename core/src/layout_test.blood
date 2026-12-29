@@ -1434,6 +1434,135 @@ test "layout inline text-align left center right and inline-block vertical-align
     assert vmid.rect.y < vbot.rect.y
 }
 
+test "layout vertical-align middle centers an inline-block on baseline plus half x-height" {
+    // CSS 2.1 §10.8.1: the box's midpoint sits half the parent's x-height above
+    // the baseline, and the line box grows to hold it (not centred in the line).
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      #va { width: 300pt; }
+      #m { display: inline-block; width: 40pt; height: 30pt; vertical-align: middle; }
+    </style></head><body>
+      <div id="va">Text <span id="m"></span> after</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let va = lt_must_id(lo, "va")
+    let m = lt_must_id(lo, "m")
+    // 15pt + half x-height above the baseline and 15pt - half x-height below it:
+    // both exceed the strut, so the line is exactly the box's 30pt and it starts at the top
+    assert lt_approx(va.rect.h, 30.0, 0.05)
+    assert lt_approx(m.rect.y, va.rect.y, 0.05)
+}
+
+test "layout baseline table cell prints at the top of its row like Chrome" {
+    // Chrome's print layout does not align baseline cells on the row baseline: their content
+    // stays at the cell top (it was centred like vertical-align: middle)
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      td { padding: 2pt; }
+    </style></head><body><table><tr>
+      <td id="b" style="vertical-align: baseline">base</td>
+      <td id="s" style="vertical-align: -3pt">len</td>
+      <td id="m">one<br>two<br>three</td>
+    </tr></table>
+    <table id="t2" style="border-spacing: 0"><tr>
+      <td style="vertical-align: baseline; padding: 0"><div style="height: 30pt"></div></td>
+      <td style="vertical-align: baseline; padding: 0">text</td>
+    </tr></table></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let b_y = lt_run_with(lo, "base").y
+    let s_y = lt_run_with(lo, "len").y
+    let m_y = lt_run_with(lo, "one").y
+    assert lt_approx(b_y, m_y, 0.05)
+    assert lt_approx(s_y, m_y, 0.05)
+    // but the row is as tall as the alignment needs: the text's baseline on the 30pt block's
+    // bottom (its baseline) plus the text's part below its baseline
+    let t2 = lt_must_id(lo, "t2")
+    assert t2.rect.h > 31.0 && t2.rect.h < 35.0
+    assert lt_run_with(lo, "text").y < t2.rect.y + 12.0
+}
+
+test "layout flex lines taller than the container overflow it as align-content and align-items say" {
+    // Flexbox §8.4 / §9.4: lines that do not fit are centred over both edges by align-content:
+    // center, and a single-line container's line is its own height, so a taller flex-end item
+    // sticks out at the top (both were kept inside from the top)
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; }
+      #f { display: flex; flex-wrap: wrap; align-content: center; height: 100pt; width: 200pt; }
+      #f div { width: 200pt; height: 40pt; }
+      #g { display: flex; align-items: flex-end; height: 50pt; }
+      #g div { width: 50pt; height: 20pt; }
+      #g #tall { height: 80pt; }
+      #h { display: flex; height: 30pt; }
+      #st { width: 50pt; }
+      #st div { height: 70pt; }
+      #w { display: flex; flex-wrap: wrap; align-content: center; height: 30pt; }
+      #one { width: 50pt; height: 70pt; }
+    </style></head><body>
+      <div id="f"><div id="a"></div><div></div><div></div><div id="d"></div></div>
+      <div id="g"><div id="low"></div><div id="tall"></div></div>
+      <div id="h"><div id="st"><div></div></div></div>
+      <div id="w"><div id="one"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let f = lt_must_id(lo, "f")
+    let a = lt_must_id(lo, "a")
+    let d = lt_must_id(lo, "d")
+    // 160pt of lines in 100pt: 30pt above and 30pt below
+    assert lt_approx(a.rect.y - f.rect.y, -30.0, 0.1)
+    assert lt_approx((d.rect.y + d.rect.h) - (f.rect.y + f.rect.h), 30.0, 0.1)
+    let g = lt_must_id(lo, "g")
+    let low = lt_must_id(lo, "low")
+    let tall = lt_must_id(lo, "tall")
+    assert lt_approx(g.rect.h, 50.0, 0.1)
+    assert lt_approx(low.rect.y + low.rect.h, g.rect.y + 50.0, 0.1)
+    assert lt_approx(tall.rect.y + tall.rect.h, g.rect.y + 50.0, 0.1)
+    // a stretched item takes the line's height even if its content is taller
+    let st = lt_must_id(lo, "st")
+    assert lt_approx(st.rect.h, 30.0, 0.1)
+    // one line in a wrapping container is still centred by align-content
+    let w = lt_must_id(lo, "w")
+    let one = lt_must_id(lo, "one")
+    assert lt_approx(one.rect.y - w.rect.y, -20.0, 0.1)
+}
+
+test "layout display contents makes no box and lays its children out in its place" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      .c { display: contents; padding: 20pt; margin: 20pt; border: 5pt solid red; background: #ff0; color: #c00000; }
+      #f { display: flex; }
+      #f div { width: 50pt; height: 10pt; }
+    </style></head><body>
+      <p id="p">aa <span class="c">mid</span> end</p>
+      <p id="q">aa <span style="color: #c00000">mid</span> end</p>
+      <div id="f"><div id="i1"></div><div class="c"><div id="i2"></div><div id="i3"></div></div></div>
+      <div id="blk" class="c"><p id="in">block child</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // inline: no padding, border or margin, but the text keeps the inherited colour
+    let .Some(p_mid) = lt_run_x_with(lt_must_id(lo, "p"), lo, "mid") else { assert false; return }
+    let .Some(q_mid) = lt_run_x_with(lt_must_id(lo, "q"), lo, "mid") else { assert false; return }
+    assert lt_approx(p_mid, q_mid, 0.01)
+    assert lt_run_with(lo, "mid").color.r == 192u8
+    // flex: the grandchildren are flex items on the same row
+    let i1 = lt_must_id(lo, "i1")
+    let i2 = lt_must_id(lo, "i2")
+    let i3 = lt_must_id(lo, "i3")
+    assert lt_approx(i2.rect.y, i1.rect.y, 0.01)
+    assert lt_approx(i2.rect.x, i1.rect.x + 50.0, 0.01)
+    assert lt_approx(i3.rect.x, i1.rect.x + 100.0, 0.01)
+    // block children: laid out as children of the parent, with no margin or padding around them
+    assert lt_find_by_id(lo, "blk").is_none()
+    assert lt_approx(lt_must_id(lo, "in").rect.x, 0.0, 0.01)
+}
+
 test "layout flexbox column cross-axis align-items and justify-content space-between" {
     let html = """
     <html><head><style>
@@ -3846,6 +3975,35 @@ priv fn lt_run_x_with(b: LayoutBox, lo: LayoutOutput, needle: str) -> Option<f64
         if lt_run_x_with(b.children[i], lo, needle) is .Some(x) { return .Some(x) }
     }
     .None
+}
+
+test "layout inline element horizontal margins take room in the line" {
+    // CSS 2.1 §10.3.1: margin-left / margin-right apply to inline, non-replaced elements
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      .r { color: #c00000; } .b { color: #0000c0; }
+      #m .r { margin: 0 20pt; } #n .r { margin: 0 -3pt 0 7pt; }
+    </style></head><body>
+      <p id="p">aa <span class="r">mid</span> <span class="b">end</span></p>
+      <p id="m">aa <span class="r">mid</span> <span class="b">end</span></p>
+      <p id="n">aa <span class="r">mid</span> <span class="b">end</span></p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let p = lt_must_id(lo, "p")
+    let m = lt_must_id(lo, "m")
+    let n = lt_must_id(lo, "n")
+    let .Some(p_mid) = lt_run_x_with(p, lo, "mid") else { assert false; return }
+    let .Some(p_end) = lt_run_x_with(p, lo, "end") else { assert false; return }
+    let .Some(m_mid) = lt_run_x_with(m, lo, "mid") else { assert false; return }
+    let .Some(m_end) = lt_run_x_with(m, lo, "end") else { assert false; return }
+    let .Some(n_mid) = lt_run_x_with(n, lo, "mid") else { assert false; return }
+    let .Some(n_end) = lt_run_x_with(n, lo, "end") else { assert false; return }
+    assert lt_approx(m_mid - p_mid, 20.0, 0.05)
+    assert lt_approx(m_end - p_end, 40.0, 0.05)
+    assert lt_approx(n_mid - p_mid, 7.0, 0.05)
+    assert lt_approx(n_end - p_end, 4.0, 0.05)
 }
 
 test "layout span with dir attribute isolates its rtl content inside an ltr paragraph" {

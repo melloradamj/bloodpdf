@@ -2997,6 +2997,57 @@ priv fn inline_atoms_tail_text(atoms: [InlineAtom]) -> str {
     ""
 }
 
+// Chrome shapes a text node's words and spaces as one HarfBuzz run, so pair kerning with a space
+// applies: kern(last letter, space) widens the word (Blink keeps that advance when the space ends
+// the line) and kern(space, first letter) widens the space. Words and spaces are measured apart
+// here, so add those kerning values to the atoms from `from` on (words and spaces in one font).
+priv fn kern_atoms_across_spaces(mut atoms: Vec<InlineAtom>, fonts: FontRegistry, from: u64) -> () {
+    let n = atoms.len()
+    let k = from + 1u64
+    while k < n {
+        let (sp_first, sp_last) = match atoms[k].kind {
+            InlineAtomKind.Space { text, .. } => (
+                !text.is_empty() && text.byte(0u64) == 32u8,
+                !text.is_empty() && text.byte(text.len() - 1u64) == 32u8,
+            )
+            _ => (false, false)
+        }
+        if sp_first || sp_last {
+            let fid = atoms[k].font_id
+            let fs = atoms[k].props.font_size
+            let p = k - 1u64
+            if sp_first && atoms[p].font_id == fid && atoms[p].props.font_size == fs {
+                let last_cp: u32 = match atoms[p].kind {
+                    InlineAtomKind.Word { text } => {
+                        let c: u32 = 0u32
+                        let i: u64 = 0u64
+                        while i < text.len() {
+                            let (cp, step) = layout_utf8_next(text, i)
+                            c = cp
+                            i = i + step
+                        }
+                        c
+                    }
+                    _ => 0u32
+                }
+                if last_cp != 0u32 {
+                    atoms[p].width = atoms[p].width + fonts.measure_kerning(fid, last_cp, 32u32, fs)
+                }
+            }
+            if sp_last && k + 1u64 < n && atoms[k + 1u64].font_id == fid && atoms[k + 1u64].props.font_size == fs {
+                let first_cp: u32 = match atoms[k + 1u64].kind {
+                    InlineAtomKind.Word { text } => if text.is_empty() { 0u32 } else { layout_utf8_next(text, 0u64).0 }
+                    _ => 0u32
+                }
+                if first_cp != 0u32 {
+                    atoms[k].width = atoms[k].width + fonts.measure_kerning(fid, 32u32, first_cp, fs)
+                }
+            }
+        }
+        k = k + 1u64
+    }
+}
+
 priv fn push_text_atoms_impl(
     mut atoms: Vec<InlineAtom>,
     mut fonts: FontRegistry,
@@ -3216,6 +3267,9 @@ priv fn push_text_atoms_impl(
                 sb_fid, hw, ascent, descent, lh, link_href, emit_soft_hyphen && span_chrome, pad_t, pad_b,
             )
         }
+    }
+    if num_set == 0u8 {
+        kern_atoms_across_spaces(mut atoms, fonts, start_atom_idx)
     }
     for ai in start_atom_idx..atoms.len() {
         atoms[ai].root_text = reset_vertical_align
@@ -5011,6 +5065,12 @@ priv fn layout_inline_atoms_floats_ex(
                                 },
                                 run_start_x, emit_ctx, mut line_children, mut line_run_indices,
                             )
+                            if extra_space_w > 0.0 && !run_chrome {
+                                // A justified line is drawn word by word: the next word goes where the
+                                // line's measure puts it (a word's width has its kerning with the space
+                                // after it, as in Chrome's run of the whole line)
+                                pen_x = run_start_x + run_w
+                            }
                         } else if k < le {
                             match atoms[k].kind {
                                 InlineAtomKind.Space { .. } => {

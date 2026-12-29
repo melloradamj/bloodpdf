@@ -4061,3 +4061,44 @@ test "layout list markers use the font's tabular digits like Chrome's ::marker" 
         assert lt_approx(ma.x, mb.x, 0.01)
     }
 }
+
+test "layout counter-increment without counter-reset counts on following siblings like Chrome" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      h3 { counter-increment: s; }
+      h3::before { content: counter(s, lower-alpha) ") "; }
+      .r { counter-reset: s 10; }
+      li { display: block; counter-increment: it; }
+      li::before { content: counters(it, ".") " "; }
+      h2 { counter-reset: h3c; counter-increment: h2c; }
+      h4 { counter-increment: h3c; }
+      h4::before { content: counter(h2c) "." counter(h3c) " "; }
+    </style></head><body>
+      <div><h3 id="c">x</h3><h3 id="d">x</h3></div>
+      <h3 id="a">x</h3><h3 id="b">x</h3>
+      <p class="r">reset</p><h3 id="f">x</h3>
+      <ul><li id="l1">x</li><li>x<ul><li id="l2">x</li></ul></li><li id="l3">x</li></ul>
+      <h2>A</h2><h4 id="m1">x</h4><h4 id="m2">x</h4>
+      <section><h2>B</h2><h4 id="m3">x</h4></section>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    // The first h3 instantiates `s` for itself and its following siblings; the counter of the
+    // h3s inside the div ends with the div
+    assert lt_text_of(lo, "c").starts_with("a) ")
+    assert lt_text_of(lo, "d").starts_with("b) ")
+    assert lt_text_of(lo, "a").starts_with("a) ")
+    assert lt_text_of(lo, "b").starts_with("b) ")
+    // A later sibling's counter-reset replaces the siblings' counter
+    assert lt_text_of(lo, "f").starts_with("k) ")
+    // counters() without counter-reset: one flat counter (Chrome: 1, 2, 3, 4, 5)
+    assert lt_text_of(lo, "l1").starts_with("1 ")
+    assert lt_text_of(lo, "l2").starts_with("3 ")
+    assert lt_text_of(lo, "l3").starts_with("4 ")
+    // A counter-reset when an outer counter of that name exists stays inside its element: the
+    // h4 after the nested h2 keeps counting the outer h3c (Chrome: 1.1, 1.2, 2.3)
+    assert lt_text_of(lo, "m1").starts_with("1.1 ")
+    assert lt_text_of(lo, "m2").starts_with("1.2 ")
+    assert lt_text_of(lo, "m3").starts_with("2.3 ")
+}

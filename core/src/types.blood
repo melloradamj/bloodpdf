@@ -2281,6 +2281,18 @@ pub fn blink_clamp_line_width(w_pt: f64) -> f64 {
     }
 }
 
+// Chrome's print settings hold the paper size in whole points, rounded up
+// (A4 595.28 x 841.89 pt prints as 596 x 842): a page size given as a print
+// option, not by @page size, is laid out at that size.
+pub fn chrome_paper_pt(pt: f64) -> f64 {
+    std.f64.ceil(pt - 1.0e-6)
+}
+
+// Chrome writes the paper as the PDF /MediaBox at 300 dpi (596 pt -> 595.92).
+pub fn chrome_media_box_pt(pt: f64) -> f64 {
+    std.f64.floor(pt * (300.0 / 72.0) + 0.5) * (72.0 / 300.0)
+}
+
 // Blink LayoutUnit::FromFloatRound(px) quantized to 1/64 CSS px, returned in PDF points.
 pub fn blink_layout_unit_pt(pt: f64) -> f64 {
     let raw_64 = std.f64.floor(pt * (96.0 / 72.0) * 64.0 + 0.5)

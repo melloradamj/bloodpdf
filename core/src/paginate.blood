@@ -320,8 +320,8 @@ priv fn resolve_named_page_geometry_raw(
     is_blank: bool,
 ) -> ResolvedPageStyle {
     let res = ResolvedPageStyle {
-        width: options.page_width
-        height: options.page_height
+        width: chrome_paper_pt(options.page_width)
+        height: chrome_paper_pt(options.page_height)
         margin_top: options.margin_top
         margin_right: options.margin_right
         margin_bottom: options.margin_bottom
@@ -432,6 +432,13 @@ pub fn resolve_named_page_geometry(
             pw = 841.92
             ph = 594.96
         }
+    }
+    // The paper of the print options (no @page size) goes out at 300 dpi too.
+    let paper_w = chrome_paper_pt(options.page_width)
+    let paper_h = chrome_paper_pt(options.page_height)
+    if (pw == paper_w && ph == paper_h) || (pw == paper_h && ph == paper_w) {
+        pw = chrome_media_box_pt(pw)
+        ph = chrome_media_box_pt(ph)
     }
     // Blink snaps @page margin box offsets to integer CSS px (pagination_utils.cc)
     ResolvedPageStyle {

@@ -164,8 +164,9 @@ priv fn pt_page_count_matching_runs(page: PageDisplayList, needle: str) -> u32 {
 test "paginate @page default A4 Letter Legal and landscape dimensions" {
     let p_a4 = pt_run_paginate("<html><body><p>A4</p></body></html>", RenderOptions.default())
     assert p_a4.pages.len() == 1u64
-    assert pt_approx(p_a4.pages[0].width, PAGE_A4_WIDTH, 0.1)
-    assert pt_approx(p_a4.pages[0].height, PAGE_A4_HEIGHT, 0.1)
+    // A4 from the print options: Chrome's 596 x 842 pt paper, written at 300 dpi
+    assert pt_approx(p_a4.pages[0].width, 595.92, 0.001)
+    assert pt_approx(p_a4.pages[0].height, 841.92, 0.001)
 
     let p_letter = pt_run_paginate(
         "<html><head><style>@page { size: letter; }</style></head><body><p>Letter</p></body></html>",
@@ -191,8 +192,8 @@ test "paginate @page default A4 Letter Legal and landscape dimensions" {
     let opts = RenderOptions.default()
     opts.landscape = true
     let p_land_opt = pt_run_paginate("<html><body><p>Opt Landscape</p></body></html>", opts)
-    assert pt_approx(p_land_opt.pages[0].width, PAGE_A4_HEIGHT, 0.1)
-    assert pt_approx(p_land_opt.pages[0].height, PAGE_A4_WIDTH, 0.1)
+    assert pt_approx(p_land_opt.pages[0].width, 841.92, 0.001)
+    assert pt_approx(p_land_opt.pages[0].height, 595.92, 0.001)
 }
 
 test "paginate @page :first :left :right apply distinct margins on pages 1 2 3 4" {

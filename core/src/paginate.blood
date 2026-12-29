@@ -522,10 +522,13 @@ priv fn paint_page_bg(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_bg: Co
     }
 }
 
-// Chrome prints page content clipped to the page area (inside the @page margins): glyphs that
-// fall entirely into the margins or off the sheet are not emitted.
+// Chrome prints page content clipped to the page area (inside the @page margins). Only the
+// left and top edges are used: content cannot scroll there, so Chrome never shows what lies
+// beyond them. Content past the right edge is shown by Chrome (it shrinks the page to fit)
+// and content past the bottom flows on to the next page, so neither side culls here.
 priv fn page_content_clip(pb: PageBuilder) -> Rect {
-    Rect { x: pb.content_x, y: pb.content_y, w: std.f64.max(0.0, pb.content_w), h: std.f64.max(0.0, pb.content_h) }
+    let far: f64 = 1.0e9
+    Rect { x: pb.content_x, y: pb.content_y, w: far, h: far }
 }
 
 // position: fixed boxes are laid out in page-box coordinates (they may sit in the margins), so

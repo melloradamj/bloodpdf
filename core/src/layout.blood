@@ -156,6 +156,8 @@ priv struct LayoutState {
     pending_marker_indent: f64
     marker_indent_used: bool
     lazy_sections: Vec<LazyTableSection>
+    // Widths measured over a long table's rows beyond the first batch (see TableColHint).
+    col_hints: Vec<TableColHint> = []
     sid_font_cache: Vec<SidFontMetrics>
     edge_mru_a: BoxEdges
     edge_mru_a_id: u32
@@ -6874,16 +6876,8 @@ priv fn layout_block_push_legend(
         ls.background_color = Color.white()
         leg_b.style_id = state.styled.pool.intern(move ls)
     }
-    let leg_pad = box_padding(leg_b, state.edges)
-    if leg_pad.left == 0.0 && leg_pad.right == 0.0 {
-        leg_b.rect.w = leg_b.rect.w + 8.0
-        let rs = leg_b.run_start.to_u64()
-        for ri in 0..leg_b.run_len.to_u64() {
-            state.runs.shift_run(rs + ri, 4.0, 0.0)
-        }
-        for ch in mut leg_b.children { shift_box_tree(mut state, mut ch, 4.0, 0.0) }
-    }
-    let leg_x = content_x + 4.0
+    // Chromium places the rendered legend at the fieldset's content edge (its UA padding is 0 2px).
+    let leg_x = content_x
     let leg_y = std.f64.max(0.0, border_top * 0.5 - leg_b.rect.h * 0.5)
     shift_box_tree(mut state, mut leg_b, leg_x - leg_b.rect.x, leg_y - leg_b.rect.y)
     legend_boxes.push(move leg_b)
@@ -8202,6 +8196,12 @@ priv fn layout_block_step_children(
                 mut state, mut fonts, cid, frame.setup.flow_w, frame.setup.child_avail_h,
                 frame.setup.content_x, frame.setup.border.top, frame.href, mut frame.legend_boxes,
             )
+            // The legend takes the place of the top border: the content starts below it, like Chromium
+            // (the fieldset's block-start border area grows to the legend's height).
+            if !frame.legend_boxes.is_empty() {
+                let leg_h = frame.legend_boxes[0].rect.h
+                frame.cursor_y = frame.cursor_y + std.f64.max(0.0, leg_h - frame.setup.border.top)
+            }
             state.layout_depth = saved_d
             continue
         }
@@ -11175,9 +11175,12 @@ priv fn layout_table_box_impl(
     }
 
     let section_boxes: Vec<LayoutBox> = []
-    let cur_y = eff_border_t + eff_pad.top + spacing_v
+    let cur_y = eff_border_t + eff_pad.top
 
+    // A top caption sits above the grid's first border-spacing gap (CSS 2.1 §17.4: captions are
+    // outside the table grid box).
     layout_table_captions(mut state, mut fonts, caption_ids.view_of(), tbl_cap_side, false, final_cw, avail_h, href, mut cur_y, mut section_boxes)
+    cur_y = cur_y + spacing_v
 
     let sections_start_idx = section_boxes.len()
     let empty_sides: Vec<BorderSide> = Vec.filled<BorderSide>(num_cols, BorderSide.none())
@@ -11356,6 +11359,86 @@ priv fn parse_attr_pct_opt(dom: DomTree, node_id: u32, name: str) -> Option<f64>
     if v > 0.0 { .Some(v) } else { .None }
 }
 
+// One cell's contribution to the automatic table layout (CSS 2.1 §17.5.2.2): its specified width
+// (percentage or fixed border-box width, -1 when none; single-column cells only) and its min / max
+// content widths.
+@derive(Copy)
+priv struct TableCellColContrib {
+    pct: f64
+    fixed: f64
+    min_w: f64
+    max_w: f64
+}
+
+priv fn table_cell_col_contrib(
+    state: LayoutState,
+    fonts: FontRegistry,
+    cell: TableCellInfo,
+    avail_cols_w: f64,
+    is_collapse: bool,
+) -> TableCellColContrib {
+    let csid = state.styled.node_style_id(cell.node_id)
+    let cs = state.styled.pool.styles[csid.to_u64()]
+    let cell_bl = border_side_w(cs.border_left)
+    let cell_br = border_side_w(cs.border_right)
+    let pct: f64 = -1.0
+    let fixed: f64 = -1.0
+    if cell.colspan == 1u16 {
+        let cell_pad = resolve_padding(cs, avail_cols_w)
+        let eff_bh = if is_collapse { 0.5 * (cell_bl + cell_br) } else { cell_bl + cell_br }
+        let content_box_add = cell_pad.left + cell_pad.right + eff_bh
+        if cs.width.kind == LengthKind.Percent && cs.width.pct > 0.0 {
+            pct = cs.width.pct
+        } else if cs.width.resolve_opt(avail_cols_w) is .Some(w) {
+            fixed = if cs.box_sizing == BoxSizing.BorderBox { w } else { w + content_box_add }
+        } else if parse_attr_pct_opt(state.dom, cell.node_id, "width") is .Some(ap) {
+            pct = ap
+        } else if parse_attr_length_pt(state.dom, cell.node_id, "width") is .Some(aw) {
+            fixed = if cs.box_sizing == BoxSizing.BorderBox { aw } else { aw + content_box_add }
+        }
+    }
+    let iw = measure_node_intrinsic(state, fonts, cell.node_id, 0u32)
+    let collapse_trim = if is_collapse { 0.5 * (cell_bl + cell_br) } else { 0.0 }
+    let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim)
+    let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim)
+    TableCellColContrib { pct, fixed, min_w: cell_min, max_w: cell_max }
+}
+
+// A spanning cell's min / max widths beyond what its columns already have go to its auto columns.
+priv fn table_distribute_span(
+    c0: u64,
+    end_c: u64,
+    cell_min: f64,
+    cell_max: f64,
+    col_pct: [Option<f64>],
+    col_fixed: [Option<f64>],
+    mut col_min: Vec<f64>,
+    mut col_max: Vec<f64>,
+) -> () {
+    let cur_min = 0.0
+    let cur_max = 0.0
+    let auto_cnt: u64 = 0
+    for c in c0..end_c {
+        cur_min = cur_min + col_min[c]
+        cur_max = cur_max + col_max[c]
+        if col_pct[c] is .None && col_fixed[c] is .None { auto_cnt = auto_cnt + 1u64 }
+    }
+    if auto_cnt > 0u64 {
+        if cell_min > cur_min {
+            let add = (cell_min - cur_min) / auto_cnt.to_f64()
+            for c in c0..end_c {
+                if col_pct[c] is .None && col_fixed[c] is .None { col_min[c] = col_min[c] + add }
+            }
+        }
+        if cell_max > cur_max {
+            let add = (cell_max - cur_max) / auto_cnt.to_f64()
+            for c in c0..end_c {
+                if col_pct[c] is .None && col_fixed[c] is .None { col_max[c] = col_max[c] + add }
+            }
+        }
+    }
+}
+
 priv fn measure_section_cols(
     state: LayoutState,
     fonts: FontRegistry,
@@ -11367,99 +11450,150 @@ priv fn measure_section_cols(
     mut col_min: Vec<f64>,
     mut col_max: Vec<f64>,
 ) -> () {
+    let num_cols = col_min.len()
     for si in 0..sections.len() {
         let rows = sections[si].rows
+        // Every row counts, like Chromium's auto table layout. Rows of a streamed <tbody> that
+        // are parsed after it is laid out arrive as a TableColHint from the measuring pass.
         let n_rows = rows.len()
-        // Cap column width sampling at first 128 rows so 128-row streaming matches full-DOM column widths 1:1!
-        let sample_end = if n_rows > 128u64 { 128u64 } else { n_rows }
-        for ri in 0..sample_end {
+        for ri in 0..n_rows {
             let cells = rows[ri].cells
             for ci in 0..cells.len() {
                 let cell = cells[ci]
                 let c = cell.col.to_u64()
-                if cell.colspan != 1u16 || c >= col_min.len() {
+                if cell.colspan != 1u16 || c >= num_cols {
                     continue
                 }
-                let csid = state.styled.node_style_id(cell.node_id)
-                let cs = state.styled.pool.styles[csid.to_u64()]
-                let cell_pad = resolve_padding(cs, avail_cols_w)
-                let cell_bl = border_side_w(cs.border_left)
-                let cell_br = border_side_w(cs.border_right)
-                let eff_bh = if is_collapse { 0.5 * (cell_bl + cell_br) } else { cell_bl + cell_br }
-                let content_box_add = cell_pad.left + cell_pad.right + eff_bh
-
-                if cs.width.kind == LengthKind.Percent && cs.width.pct > 0.0 {
+                let k = table_cell_col_contrib(state, fonts, cell, avail_cols_w, is_collapse)
+                if k.pct > 0.0 {
                     if col_pct[c] is .None {
-                        col_pct[c] = .Some(cs.width.pct)
+                        col_pct[c] = .Some(k.pct)
                     }
-                } else if cs.width.resolve_opt(avail_cols_w) is .Some(w) {
-                    let bw = if cs.box_sizing == BoxSizing.BorderBox { w } else { w + content_box_add }
+                } else if k.fixed >= 0.0 {
                     let prev_f = col_fixed[c] ?? 0.0
-                    col_fixed[c] = .Some(std.f64.max(prev_f, bw))
-                } else {
-                    if parse_attr_pct_opt(state.dom, cell.node_id, "width") is .Some(ap) {
-                        if col_pct[c] is .None {
-                            col_pct[c] = .Some(ap)
-                        }
-                    } else if parse_attr_length_pt(state.dom, cell.node_id, "width") is .Some(aw) {
-                        let bw = if cs.box_sizing == BoxSizing.BorderBox { aw } else { aw + content_box_add }
-                        let prev_f = col_fixed[c] ?? 0.0
-                        col_fixed[c] = .Some(std.f64.max(prev_f, bw))
-                    }
+                    col_fixed[c] = .Some(std.f64.max(prev_f, k.fixed))
                 }
-
-                let iw = measure_node_intrinsic(state, fonts, cell.node_id, 0u32)
-                let collapse_trim = if is_collapse { 0.5 * (cell_bl + cell_br) } else { 0.0 }
-                let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim)
-                let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim)
-                col_min[c] = std.f64.max(col_min[c], cell_min)
-                col_max[c] = std.f64.max(col_max[c], cell_max)
+                col_min[c] = std.f64.max(col_min[c], k.min_w)
+                col_max[c] = std.f64.max(col_max[c], k.max_w)
             }
         }
-        for ri in 0..sample_end {
+        let hint_idx: Option<u64> = if sections[si].node_id is .Some(sec_nid) {
+            for hi in 0..state.col_hints.len() {
+                if state.col_hints[hi].tbody_node == sec_nid { break .Some(hi) }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        if hint_idx is .Some(hi) {
+            let h = state.col_hints[hi]
+            let hn = std.num.min(num_cols, h.col_min.len())
+            for c in 0..hn {
+                col_min[c] = std.f64.max(col_min[c], h.col_min[c])
+                col_max[c] = std.f64.max(col_max[c], h.col_max[c])
+                if h.col_fixed[c] > 0.0 && col_pct[c] is .None {
+                    let prev_f = col_fixed[c] ?? 0.0
+                    col_fixed[c] = .Some(std.f64.max(prev_f, h.col_fixed[c]))
+                }
+                if h.col_pct[c] > 0.0 && col_pct[c] is .None {
+                    col_pct[c] = .Some(h.col_pct[c])
+                }
+            }
+        }
+        for ri in 0..n_rows {
             let cells = rows[ri].cells
             for ci in 0..cells.len() {
                 let cell = cells[ci]
                 let c0 = cell.col.to_u64()
-                if cell.colspan <= 1u16 || c0 >= col_min.len() {
+                if cell.colspan <= 1u16 || c0 >= num_cols {
                     continue
                 }
-                let end_c = std.num.min(col_min.len(), c0 + cell.colspan.to_u64())
-                let csid = state.styled.node_style_id(cell.node_id)
-                let cs = state.styled.pool.styles[csid.to_u64()]
-                let collapse_trim = if is_collapse {
-                    0.5 * (border_side_w(cs.border_left) + border_side_w(cs.border_right))
+                let end_c = std.num.min(num_cols, c0 + cell.colspan.to_u64())
+                let k = table_cell_col_contrib(state, fonts, cell, avail_cols_w, is_collapse)
+                table_distribute_span(c0, end_c, k.min_w, k.max_w, col_pct.view_of(), col_fixed.view_of(), mut col_min, mut col_max)
+            }
+        }
+        if hint_idx is .Some(hi) {
+            let spans = state.col_hints[hi].spans
+            for sp in spans {
+                let c0 = sp.c0.to_u64()
+                if c0 >= num_cols {
+                    continue
+                }
+                let end_c = std.num.min(num_cols, c0 + sp.span.to_u64())
+                table_distribute_span(c0, end_c, sp.min_w, sp.max_w, col_pct.view_of(), col_fixed.view_of(), mut col_min, mut col_max)
+            }
+        }
+    }
+}
+
+// Measuring pass (see TableColHint): adds the column contributions of the rows of streamed
+// section `sec_idx` currently loaded in `lazy` to `hint`, without laying them out.
+pub fn lazy_table_measure_rows(
+    mut lazy: LazyTableContext,
+    sec_idx: u64,
+    mut hint: TableColHint,
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+    mut images: Vec<DecodedImage>,
+    mut fonts: FontRegistry,
+) -> () {
+    if sec_idx >= lazy.sections.len() {
+        return
+    }
+    let num_cols = lazy.sections[sec_idx].col_w.len()
+    let is_collapse = lazy.sections[sec_idx].is_collapse
+    let avail_cols_w = lazy.sections[sec_idx].table_w
+    while hint.col_min.len() < num_cols {
+        hint.col_min.push(0.0)
+        hint.col_max.push(0.0)
+        hint.col_fixed.push(0.0)
+        hint.col_pct.push(0.0)
+    }
+    let state = lazy_ctx_into_layout_state(
+        mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 1u32,
+    )
+    let n_rows = lazy.sections[sec_idx].rows.len()
+    for ri in 0..n_rows {
+        let n_cells = lazy.sections[sec_idx].rows[ri].cells.len()
+        for ci in 0..n_cells {
+            let cell = lazy.sections[sec_idx].rows[ri].cells[ci]
+            let c0 = cell.col.to_u64()
+            if c0 >= num_cols {
+                continue
+            }
+            let k = table_cell_col_contrib(state, fonts, cell, avail_cols_w, is_collapse)
+            if cell.colspan == 1u16 {
+                hint.col_min[c0] = std.f64.max(hint.col_min[c0], k.min_w)
+                hint.col_max[c0] = std.f64.max(hint.col_max[c0], k.max_w)
+                if k.pct > 0.0 {
+                    if hint.col_pct[c0] <= 0.0 { hint.col_pct[c0] = k.pct }
+                } else if k.fixed > 0.0 {
+                    hint.col_fixed[c0] = std.f64.max(hint.col_fixed[c0], k.fixed)
+                }
+            } else {
+                let span = cell.colspan.to_u32()
+                let found = for si in 0..hint.spans.len() {
+                    if hint.spans[si].c0 == cell.col && hint.spans[si].span == span {
+                        hint.spans[si].min_w = std.f64.max(hint.spans[si].min_w, k.min_w)
+                        hint.spans[si].max_w = std.f64.max(hint.spans[si].max_w, k.max_w)
+                        break true
+                    }
                 } else {
-                    0.0
+                    false
                 }
-                let iw = measure_node_intrinsic(state, fonts, cell.node_id, 0u32)
-                let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim)
-                let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim)
-                let cur_min = 0.0
-                let cur_max = 0.0
-                let auto_cnt: u64 = 0
-                for c in c0..end_c {
-                    cur_min = cur_min + col_min[c]
-                    cur_max = cur_max + col_max[c]
-                    if col_pct[c] is .None && col_fixed[c] is .None { auto_cnt = auto_cnt + 1u64 }
-                }
-                if auto_cnt > 0u64 {
-                    if cell_min > cur_min {
-                        let add = (cell_min - cur_min) / auto_cnt.to_f64()
-                        for c in c0..end_c {
-                            if col_pct[c] is .None && col_fixed[c] is .None { col_min[c] = col_min[c] + add }
-                        }
-                    }
-                    if cell_max > cur_max {
-                        let add = (cell_max - cur_max) / auto_cnt.to_f64()
-                        for c in c0..end_c {
-                            if col_pct[c] is .None && col_fixed[c] is .None { col_max[c] = col_max[c] + add }
-                        }
-                    }
+                if !found {
+                    hint.spans.push(TableSpanHint { c0: cell.col, span, min_w: k.min_w, max_w: k.max_w })
                 }
             }
         }
     }
+    layout_state_back_to_lazy_ctx(
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images,
+    )
 }
 
 priv fn table_clamp_border_side(b: BorderSide) -> BorderSide {
@@ -12504,6 +12638,29 @@ pub fn lazy_table_load_streaming_batch(
     lazy.before_styles = move before_styles
     lazy.after_styles = move after_styles
     next_prev_bot
+}
+
+// The row groups after the streamed <tbody> in the same table (more <tbody>s, parsed whole once
+// the first one has streamed): the renderer streams their rows with the same columns.
+pub fn lazy_table_later_bodies(lazy: LazyTableContext, tbody_id: u32, style_pool: StylePool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let dom = lazy.dom
+    if tbody_id.to_u64() >= dom.nodes.len() {
+        return out
+    }
+    let sib = dom.next_sibling(tbody_id)
+    while sib != DOM_NONE {
+        let su = sib.to_u64()
+        if su < dom.nodes.len() && dom.nodes[su].kind == NodeKind.Element {
+            let sid = if su < lazy.node_style.len() { lazy.node_style[su].to_u64() } else { 0u64 }
+            let disp = if sid < style_pool.styles.len() { style_pool.styles[sid].display } else { Display.Block }
+            if disp != Display.None && (dom.node_tag_is(sib, "tbody") || disp == Display.TableRowGroup) {
+                out.push(sib)
+            }
+        }
+        sib = dom.next_sibling(sib)
+    }
+    out
 }
 
 // At EOF of a streaming table, check for any trailing <tfoot> inside <table> (after <tbody>)
@@ -13621,6 +13778,7 @@ priv fn layout_state_new(
     viewport_h: f64,
     move named_page_dims: Vec<(str, f64, f64)>,
     enable_lazy_tables: bool,
+    move col_hints: Vec<TableColHint>,
 ) -> LayoutState {
     let runs = TextRunPool.new()
     for i in 0..styled.pool.styles.len() {
@@ -13652,6 +13810,7 @@ priv fn layout_state_new(
         pending_marker_indent: 0.0
         marker_indent_used: false
         lazy_sections: []
+        col_hints: move col_hints
         sid_font_cache: []
         edge_mru_a: BoxEdges.zero()
         edge_mru_a_id: 0xFFFF_FFFFu32
@@ -13744,10 +13903,11 @@ priv fn layout_document_impl(
     viewport_h: f64,
     move named_page_dims: Vec<(str, f64, f64)>,
     enable_lazy_tables: bool,
+    move col_hints: Vec<TableColHint>,
 ) -> LayoutOutput {
     let anon_undo = anon_fixup_dom(mut dom, mut styled, 0u64)
     let cache = std.mem.replace(mut ext_images, ImageCache.new())
-    let state = layout_state_new(move dom, move styled, move cache, viewport_w, viewport_h, move named_page_dims, enable_lazy_tables)
+    let state = layout_state_new(move dom, move styled, move cache, viewport_w, viewport_h, move named_page_dims, enable_lazy_tables, move col_hints)
     let root_box = layout_state_root(mut state, mut fonts, content_w, content_h)
     layout_state_finish(move state, move root_box, mut ext_images, move anon_undo)
 }
@@ -13769,6 +13929,7 @@ priv fn layout_state_restart(
         state.viewport_h,
         move named_page_dims,
         state.lazy_tables_enabled,
+        move state.col_hints,
     )
     fresh.images = move state.images
     fresh.image_cache = move state.image_cache
@@ -13808,7 +13969,7 @@ priv fn layout_document_fit_impl(
     // Anonymous boxes once: a second (shrink-to-fit) layout reuses the fixed-up DOM.
     let anon_undo = anon_fixup_dom(mut dom, mut styled, 0u64)
     let cache = std.mem.replace(mut ext_images, ImageCache.new())
-    let state = layout_state_new(move dom, move styled, move cache, viewport_w, viewport_h, move named_dims, enable_lazy_tables)
+    let state = layout_state_new(move dom, move styled, move cache, viewport_w, viewport_h, move named_dims, enable_lazy_tables, options.table_col_hints.clone())
     let root_box = layout_state_root(mut state, mut fonts, content_w, content_h)
     let doc_w = document_overflow_right(root_box, state.styled.pool, state.edges, state.runs)
     if doc_w <= content_w + PRINT_SHRINK_TOLERANCE_PT || content_w <= 0.0 {
@@ -13853,6 +14014,7 @@ pub fn layout_document(
         viewport_h,
         [],
         false,
+        [],
     )
 }
 
@@ -13899,6 +14061,7 @@ pub fn layout_document_with_pages_and_cache(
         viewport_h,
         move named_dims,
         false,
+        [],
     )
 }
 
@@ -13952,6 +14115,7 @@ pub fn layout_document_with_pages_streaming_and_cache(
         viewport_h,
         move named_dims,
         true,
+        options.table_col_hints.clone(),
     )
 }
 

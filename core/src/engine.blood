@@ -234,6 +234,10 @@ pub struct StreamingRenderer {
     priv fallback_bytes: Vec<u8>
     priv fallback_page_count: u32
     priv finish_stage: u8
+    // Measuring pass (TableColHint): a streamed <tbody>'s later rows are measured, not laid out,
+    // and nothing after the first batch is written.
+    priv measure_only: bool = false
+    priv col_hint: Option<TableColHint> = .None
 }
 
 priv fn streaming_renderer_new_impl(move options: RenderOptions, register_option_fonts: bool) -> StreamingRenderer {
@@ -335,6 +339,17 @@ priv fn sr_process_batch(
                     css.after_styles = move af_back
                     css.rewind(mark.nodes_len)
                 }
+                if r.measure_only {
+                    sess.clear_output()
+                    r.col_hint = .Some(TableColHint {
+                        tbody_node: container_id
+                        col_min: []
+                        col_max: []
+                        col_fixed: []
+                        col_pct: []
+                        spans: []
+                    })
+                }
                 r.css = .Some(move css)
                 r.sess = .Some(move sess)
                 r.images = move imgs
@@ -366,7 +381,11 @@ priv fn sr_process_batch(
                 move empty_next,
                 false,
             )
-            sess.stream_loaded_rows(mut fonts, mut r.images)
+            if r.measure_only {
+                sr_measure_loaded_rows(mut r, mut sess, mut fonts)
+            } else {
+                sess.stream_loaded_rows(mut fonts, mut r.images)
+            }
             if sess.take_lazy_dom_and_styles() is .Some((dom_back, ns_back, bs_back, af_back)) {
                 r.parser.return_dom_and_rewind(move dom_back, mark)
                 css.node_style = move ns_back
@@ -379,6 +398,22 @@ priv fn sr_process_batch(
         r.css = .Some(move css)
     }
     r.last_mark = mark
+}
+
+// Loads the rows of a later <tbody> of the streamed table (its DOM is complete at EOF).
+priv fn sr_load_later_body(mut sess: StreamingPaginatorSession, tbody: u32, move prev_bot: Vec<BorderSide>) -> Vec<BorderSide> {
+    if sess.take_lazy_dom_and_styles() is .Some((dom, ns, bs, af)) {
+        let empty_next: Vec<BorderSide> = []
+        return sess.load_batch(move dom, move ns, move bs, move af, tbody, move prev_bot, move empty_next, true)
+    }
+    prev_bot
+}
+
+priv fn sr_measure_loaded_rows(mut r: StreamingRenderer, mut sess: StreamingPaginatorSession, mut fonts: FontRegistry) -> () {
+    if std.mem.take(mut r.col_hint) is .Some(h) {
+        sess.measure_loaded_rows(mut h, mut fonts, mut r.images)
+        r.col_hint = .Some(move h)
+    }
 }
 
 pub fn StreamingRenderer.push_html_chunk_with_registries(
@@ -474,6 +509,29 @@ pub fn StreamingRenderer.finish_step_with_registries(
         let dom = r.parser.finish_dom()
         let min_nid = r.last_mark.nodes_len.to_u32()
         let row_off = r.parser.streamed_row_offset()
+        if r.measure_only {
+            // Measure the last rows of the streamed <tbody>; the measuring pass stops here.
+            if std.mem.take(mut r.css) is .Some(css) {
+                if std.mem.take(mut r.sess) is .Some(sess) {
+                    sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
+                    let ns = std.mem.take(mut css.node_style)
+                    let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
+                    let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+                    let prev_b = std.mem.take(mut r.prev_row_bot)
+                    let empty_next: Vec<BorderSide> = []
+                    let last_bot = sess.load_batch(move dom, move ns, move bs, move af, r.tbody_id, move prev_b, move empty_next, true)
+                    sr_measure_loaded_rows(mut r, mut sess, mut fonts)
+                    let later = sess.later_bodies(r.tbody_id)
+                    for bi in 0..later.len() {
+                        last_bot = sr_load_later_body(mut sess, later[bi], move last_bot)
+                        sr_measure_loaded_rows(mut r, mut sess, mut fonts)
+                    }
+                    sess.clear_output()
+                }
+            }
+            r.finish_stage = 3u8
+            return false
+        }
         if std.mem.take(mut r.css) is .Some(css) {
             if std.mem.take(mut r.sess) is .Some(sess) {
                 sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
@@ -482,7 +540,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                 let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
                 let prev_b = std.mem.take(mut r.prev_row_bot)
                 let empty_next: Vec<BorderSide> = []
-                let _ = sess.load_batch(
+                let last_bot = sess.load_batch(
                     move dom,
                     move ns,
                     move bs,
@@ -492,6 +550,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     move empty_next,
                     true,
                 )
+                let later = sess.later_bodies(r.tbody_id)
                 let (extra_footers, trailing_body, _) = sess.layout_eof_tail(
                     r.tbody_id,
                     min_nid,
@@ -502,6 +561,11 @@ pub fn StreamingRenderer.finish_step_with_registries(
                 )
                 sess.protect_eof_tail()
                 sess.stream_loaded_rows(mut fonts, mut r.images)
+                // More <tbody>s in the same table: their rows stream with the same columns.
+                for bi in 0..later.len() {
+                    last_bot = sr_load_later_body(mut sess, later[bi], move last_bot)
+                    sess.stream_loaded_rows(mut fonts, mut r.images)
+                }
                 sess.close_table_and_body(move extra_footers, move trailing_body, mut fonts, mut r.images)
                 r.sess = .Some(move sess)
             }
@@ -583,6 +647,22 @@ pub fn StreamingRenderer.clear_output(mut r: StreamingRenderer) -> () {
     }
 }
 
+// Turns this renderer into a measuring pass (see TableColHint). If the document has no streamed
+// <tbody>, the pass renders it as usual (whole DOM at the end) and its output is final.
+pub fn StreamingRenderer.set_measure_only(mut r: StreamingRenderer) -> () {
+    r.measure_only = true
+}
+
+// Whether a streamed <tbody> took the streaming path (then a measuring pass's output is not a PDF).
+pub fn StreamingRenderer.streamed_table(r: StreamingRenderer) -> bool {
+    r.active
+}
+
+// The measuring pass's column widths, to pass to the real pass in RenderOptions.table_col_hints.
+pub fn StreamingRenderer.take_table_col_hints(mut r: StreamingRenderer) -> Vec<TableColHint> {
+    if std.mem.take(mut r.col_hint) is .Some(h) { [h] } else { [] }
+}
+
 pub fn StreamingRenderer.page_count(r: StreamingRenderer) -> u32 {
     if r.active {
         if r.sess is .Some(sess) { sess.page_count() } else { 0u32 }
@@ -595,6 +675,25 @@ pub fn StreamingRenderer.warnings(r: StreamingRenderer) -> [str] {
     r.warnings.view_of()
 }
 
+// Measuring pass input: the document in 64 KiB chunks (the caller keeps `html` for the real pass).
+priv fn feed_html_chunks(mut r: StreamingRenderer, html: str, mut fonts: FontRegistry, mut ext_images: ImageCache) -> () {
+    let n = html.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = std.num.min(n, pos + 65536u64)
+        while end < n && (html.byte(end) & 0xC0u8) == 0x80u8 {
+            end = end + 1u64
+        }
+        let sub: view str = html[pos..end]
+        let chunk = std.bytes.of_str(sub)
+        r.push_html_chunk_with_registries(chunk.view_of(), mut fonts, mut ext_images)
+        if r.active {
+            r.clear_output()
+        }
+        pos = end
+    }
+}
+
 priv fn render_html_impl(
     move html: str,
     move options: RenderOptions,
@@ -604,11 +703,41 @@ priv fn render_html_impl(
 ) -> RenderResult {
     // Unified streaming pipeline: guarantees 100% bit-for-bit CLI === Wasm SHA-256
     // on ALL documents (51p, 101p, 1,001p, and all small docs)!
+    //
+    // Pass 1 measures: a <tbody> long enough to stream is laid out once its first rows are parsed,
+    // but the automatic table layout sizes columns from every row. So the first pass only measures
+    // the later rows' cells (styling and text measuring, no layout or output) and the second pass
+    // renders with those widths. A document without a streamed table is rendered by pass 1.
+    let pass2_options: Option<RenderOptions> = if options.table_col_hints.is_empty() { .Some(options.clone()) } else { .None }
     let r = streaming_renderer_new_impl(move options, register_option_fonts)
-    r.push_html_owned_with_registries(move html, mut fonts, mut ext_images)
-    // The whole PDF accumulates in the writer's own buffer and is moved out once at the end
-    // (taking chunks into a second growing buffer would hold the output twice).
-    while r.finish_step_with_registries(mut fonts, mut ext_images) {}
+    if pass2_options.is_some() {
+        r.set_measure_only()
+        feed_html_chunks(mut r, html, mut fonts, mut ext_images)
+        while r.finish_step_with_registries(mut fonts, mut ext_images) {
+            if r.active {
+                r.clear_output()
+            }
+        }
+        if r.active {
+            let hints = r.take_table_col_hints()
+            if std.mem.take(mut pass2_options) is .Some(o2) {
+                o2.table_col_hints = move hints
+                r = streaming_renderer_new_impl(move o2, register_option_fonts)
+            }
+            if register_option_fonts {
+                fonts = FontRegistry.new()
+            } else {
+                fonts.reset_render_state()
+            }
+            r.push_html_owned_with_registries(move html, mut fonts, mut ext_images)
+            while r.finish_step_with_registries(mut fonts, mut ext_images) {}
+        }
+    } else {
+        r.push_html_owned_with_registries(move html, mut fonts, mut ext_images)
+        // The whole PDF accumulates in the writer's own buffer and is moved out once at the end
+        // (taking chunks into a second growing buffer would hold the output twice).
+        while r.finish_step_with_registries(mut fonts, mut ext_images) {}
+    }
     let pdf_bytes = if !r.active {
         std.mem.take(mut r.fallback_bytes)
     } else {

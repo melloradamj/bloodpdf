@@ -232,6 +232,53 @@ priv fn write_output_chunk(out_fd: Option<std.os.Fd>, bytes: [u8]) -> Result<(),
     }
 }
 
+// Measuring pass over an input file (see bloodpdf.TableColHint): a long <tbody> streams, and its
+// columns must fit every row, so the rows are measured first. Returns the finished renderer: when
+// the document had no streamed table it rendered it whole and its output is the final PDF.
+priv fn cli_measure_pass(in_path: str, move opts: bloodpdf.RenderOptions) -> Result<bloodpdf.StreamingRenderer, str> needs { std.sys.Fs } {
+    let open_in: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open(in_path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { path, .. } => .Err("failed to read input '$path'")
+    }
+    let fd = match move open_in {
+        .Ok(fd) => move fd
+        .Err(msg) => return .Err(msg)
+    }
+    let r = bloodpdf.StreamingRenderer.new(move opts)
+    r.set_measure_only()
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let err_msg = ""
+    while err_msg.is_empty() {
+        buf.clear()
+        let n: u64 = try {
+            std.sys.Fs.read_some_max(fd, mut buf, 65536u64)?
+        } catch {
+            std.sys.IoError { path, .. } => {
+                err_msg = "failed to read input '$path'"
+                0u64
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        r.push_html_chunk(buf.view_of())
+        if r.streamed_table() {
+            r.clear_output()
+        }
+    }
+    let _ = close_opt_fd(.Some(move fd))
+    if !err_msg.is_empty() {
+        return .Err(err_msg)
+    }
+    while r.finish_step() {
+        if r.streamed_table() {
+            r.clear_output()
+        }
+    }
+    .Ok(move r)
+}
+
 priv fn stream_render_cli(
     use_stdin: bool,
     input_path: Option<str>,
@@ -239,6 +286,25 @@ priv fn stream_render_cli(
     out_path: str,
     move render_opts: bloodpdf.RenderOptions,
 ) -> Result<(u64, u32), str> needs { std.sys.Fs, std.sys.Stdio } {
+    // A file can be read twice: measure first (stdin streams in one pass, so a long table's
+    // columns there come from its first rows only).
+    let measured: Option<bloodpdf.StreamingRenderer> = .None
+    if !use_stdin {
+        if input_path is .Some(mp) {
+            match cli_measure_pass(mp, render_opts.clone()) {
+                .Ok(m) => {
+                    if m.streamed_table() {
+                        render_opts.table_col_hints = m.take_table_col_hints()
+                    } else {
+                        measured = .Some(move m)
+                    }
+                }
+                .Err(msg) => return .Err(msg)
+            }
+        }
+    }
+    let skip_feed = measured.is_some()
+
     // Open input first so missing input fails cleanly before creating output file.
     let in_fd: Option<std.os.Fd> = if use_stdin {
         .None
@@ -274,13 +340,13 @@ priv fn stream_render_cli(
         }
     }
 
-    let renderer = bloodpdf.StreamingRenderer.new(move render_opts)
+    let renderer = if std.mem.take(mut measured) is .Some(m) { move m } else { bloodpdf.StreamingRenderer.new(move render_opts) }
     let pdf_len: u64 = 0u64
     let err_msg = ""
 
     {
         let in_buf = std.bytes.Bytes.with_capacity(65536u64)
-        while err_msg.is_empty() {
+        while err_msg.is_empty() && !skip_feed {
             in_buf.clear()
             let n: u64 = if in_fd is .Some(ifd) {
                 try {

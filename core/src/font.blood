@@ -2549,6 +2549,13 @@ priv fn font_push_hex4(mut out: std.bytes.Bytes, v: u16) {
 }
 
 pub fn build_to_unicode_cmap(entries: [GlyphUnicodeEntry]) -> str {
+    let no_strs: Vec<str> = []
+    build_to_unicode_cmap_strs(entries, no_strs.view_of())
+}
+
+// `strs` holds the multi-letter strings that MULTI_STR_FLAG code points index (one glyph that
+// stands for several letters, e.g. a Devanagari conjunct or a reordered syllable).
+pub fn build_to_unicode_cmap_strs(entries: [GlyphUnicodeEntry], strs: [str]) -> str {
     // Sort by GID ascending for determinism
     let sorted: Vec<GlyphUnicodeEntry> = Vec.with_capacity<GlyphUnicodeEntry>(entries.len())
     for i in 0..entries.len() {
@@ -2580,6 +2587,25 @@ pub fn build_to_unicode_cmap(entries: [GlyphUnicodeEntry]) -> str {
             out.push_byte(60u8) // '<'
             font_push_hex4(mut out, e.gid)
             out.push_str("> <")
+            if font_is_multi_str_cp(e.codepoint) {
+                let si = (e.codepoint & 0x3FFF_FFFFu32).to_u64()
+                if si < strs.len() {
+                    for ch in strs[si].chars() {
+                        let cp: u32 = ch
+                        if cp > 0xFFFFu32 {
+                            let adj = cp - 0x10000u32
+                            font_push_hex4(mut out, (0xD800u32 + (adj >> 10)).to_u16())
+                            font_push_hex4(mut out, (0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+                        } else {
+                            font_push_hex4(mut out, cp.to_u16())
+                        }
+                    }
+                } else {
+                    font_push_hex4(mut out, 0xFFFDu16)
+                }
+                out.push_str(">\n")
+                continue
+            }
             let (h1, h2): (u16, u16) = if e.codepoint == 0xFB01 { (0x0066u16, 0x0069u16) }
                 else if e.codepoint == 0xFB02 { (0x0066u16, 0x006Cu16) }
                 else if e.codepoint == 0xFB00 { (0x0066u16, 0x0066u16) }
@@ -2641,6 +2667,8 @@ priv struct RegisteredTtf {
     word_cache_w1000: Vec<f32>
     word_cache_keys: Vec<u8>
     word_cache_glyphs: Vec<ShapedGlyphItem>
+    multi_strs: Vec<str>
+    multi_idx: Map<str, u32>
     used: bool
 }
 
@@ -2820,6 +2848,8 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
         word_cache_w1000: []
         word_cache_keys: []
         word_cache_glyphs: []
+        multi_strs: []
+        multi_idx: Map.new<str, u32>()
         used: false
     })
     id
@@ -2858,6 +2888,8 @@ pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
             reg.ttfs[i].alias_gids = []
             reg.ttfs[i].to_unicode = []
             reg.ttfs[i].mapped_gids = [false]
+            reg.ttfs[i].multi_strs = []
+            reg.ttfs[i].multi_idx = Map.new<str, u32>()
             for ai in 0u64..128u64 {
                 reg.ttfs[i].ascii_subset_gid[ai] = 0u16
             }
@@ -3432,6 +3464,11 @@ pub struct ShapedGlyphItem {
     pub feat_mask: u8
     pub x_off_1000: f32
     pub y_off_1000: f32
+    // Logical text a Devanagari glyph stands for: bit k = cps[src_base + k] (see font_deva_attribute_text)
+    pub src_mask: u32 = 0u32
+    pub src_base: u32 = 0u32
+    // A glyph of a Devanagari letter group that gives no text (drawn silently, advance absorbed)
+    pub group_cont: bool = false
 }
 
 // ============================================================================
@@ -3804,6 +3841,8 @@ priv fn ot_gsub_apply_lookup_at(
                     feat_mask: orig.feat_mask
                     x_off_1000: 0.0f32
                     y_off_1000: 0.0f32
+                    src_mask: if g == 0 { orig.src_mask } else { 0u32 }
+                    src_base: orig.src_base
                 })
             }
             for k in (pos + 1)..items.len() { next_it.push(items[k]) }
@@ -3833,6 +3872,10 @@ priv fn ot_gsub_apply_lookup_at(
                 } else { true }
                 if ok {
                     items[pos].orig_gid = lig_gid
+                    // The ligature stands for all its components' letters (cluster text, HarfBuzz-style)
+                    for mc in 0..match_idxs.len() {
+                        items[pos].src_mask = items[pos].src_mask | items[match_idxs[mc]].src_mask
+                    }
                     if gdef_off != 0 {
                         items[pos].is_mark = ot_ttf_gdef_class(ttf, b, gdef_off, gdef_end, lig_gid) == 3u16
                     }
@@ -4105,6 +4148,7 @@ priv fn font_shape_devanagari_cluster(
     mut out: Vec<ShapedGlyphItem>,
 ) {
     let cl: Vec<ShapedGlyphItem> = Vec.with_capacity<ShapedGlyphItem>(c_end - c_start)
+    let track_src = c_end - c_start <= 32
     for k in c_start..c_end {
         let cp = cps[k]
         let is_z = cp == 0x200Cu32 || cp == 0x200Du32
@@ -4112,12 +4156,14 @@ priv fn font_shape_devanagari_cluster(
             orig_gid: if is_z { 0u16 } else { ttf_cmap_lookup(ttf, cp) }
             to_uni_cp: cp
             is_mark: !is_z && text_is_combining_mark(cp)
-            is_space: cp == 32u32
+            is_space: font_is_word_separator_cp(cp)
             has_gpos: false
             lig_comp_idx: 0u8
             feat_mask: 0u8
             x_off_1000: 0.0f32
             y_off_1000: 0.0f32
+            src_mask: if track_src { 1u32 << (k - c_start).to_u32() } else { 0u32 }
+            src_base: c_start.to_u32()
         })
     }
     if cl.is_empty() { return }
@@ -4215,8 +4261,149 @@ priv fn font_shape_devanagari_cluster(
         ], 0u8, mut cl)
     }
     ot_sync_marks(ttf, b, gdef_off, gdef_end, mut cl)
+    // (A missing glyph keeps per-letter code points so the "no glyph" warning names its letter.)
+    let has_missing = for i in 0..cl.len() {
+        if cl[i].orig_gid == 0u16 { break true }
+    } else { false }
+    if track_src && !has_missing {
+        font_deva_attribute_text(cps, c_start, c_end, mut cl)
+    }
     for i in 0..cl.len() {
         out.push(cl[i])
+    }
+}
+
+// Marker to_uni_cp: "this glyph stands for the letters in src_mask" (resolved to an interned
+// multi-letter /ToUnicode string by font_resolve_multi_cps before glyphs are assigned).
+priv const MULTI_SRC_CP: u32 = 0xBFFF_FFFFu32
+// Interned multi-letter /ToUnicode strings: MULTI_STR_FLAG | index into RegisteredTtf.multi_strs.
+priv const MULTI_STR_FLAG: u32 = 0xC000_0000u32
+
+priv fn font_is_multi_str_cp(cp: u32) -> bool {
+    (cp & 0xC000_0000u32) == MULTI_STR_FLAG && cp != COMPOSITE_ONLY_CP
+}
+
+// Decide which letters of one shaped Devanagari syllable each glyph gives back to text extraction,
+// so the PDF text layer (ToUnicode, read in glyph order) equals the source text, like Chrome.
+// GSUB merges letters into one glyph (half forms स्, conjuncts क्ष, reph र्) and the reordering puts
+// glyphs out of logical order (i-matra ि before its consonant, reph after it). Glyphs are grouped
+// in visual order until the group covers the next letters of the syllable with no gap; the first
+// glyph of a group stands for all of the group's letters, the other glyphs give none (to_uni_cp 0:
+// drawn as silent glyphs, their advance added to the first glyph's width, so the text box still
+// covers the whole group). In-order glyphs stay one group each, so most glyphs keep one letter.
+priv fn font_deva_attribute_text(cps: [u32], c_start: u64, c_end: u64, mut cl: Vec<ShapedGlyphItem>) {
+    // ZWJ/ZWNJ have no glyph (stripped after GSUB) but stay in the text, like Chrome: they go with
+    // the group before them (or the first group).
+    let expected: u32 = 0u32
+    let ign: u32 = 0u32
+    for k in c_start..c_end {
+        let bit = 1u32 << (k - c_start).to_u32()
+        if is_format_ignorable_cp(cps[k]) { ign = ign | bit } else { expected = expected | bit }
+    }
+    let covered: u32 = 0u32
+    let acc: u32 = 0u32
+    let first: u64 = 0
+    let has_first = false
+    let last_first: u64 = 0
+    let last_mask: u32 = 0u32
+    let n = cl.len()
+    for i in 0..n {
+        let m = cl[i].src_mask & expected
+        cl[i].src_mask = 0u32
+        if !has_first {
+            if m == 0u32 {
+                cl[i].to_uni_cp = 0u32
+                cl[i].group_cont = true
+                continue
+            }
+            first = i
+            has_first = true
+            acc = m
+        } else {
+            acc = acc | m
+            cl[i].to_uni_cp = 0u32
+            cl[i].group_cont = true
+        }
+        // Close the group when covered | acc has no gap below its highest letter
+        let all = covered | acc
+        let hi = 31u32 - std.u32.leading_zeros(all)
+        let below: u32 = if hi >= 31u32 { 0xFFFF_FFFFu32 } else { (1u32 << (hi + 1u32)) - 1u32 }
+        let last = i + 1 == n
+        if (expected & below) == (all & expected) || last {
+            let uncovered = covered ^ 0xFFFF_FFFFu32
+            if last {
+                acc = acc | ((expected | ign) & uncovered)
+            } else {
+                acc = acc | (ign & below & uncovered)
+                let t = hi + 1u32
+                while t < 32u32 && (ign & (1u32 << t)) != 0u32 {
+                    acc = acc | (1u32 << t)
+                    t += 1u32
+                }
+            }
+            font_deva_set_group_text(cps, c_start, mut cl, first, acc)
+            covered = covered | acc
+            last_first = first
+            last_mask = acc
+            acc = 0u32
+            has_first = false
+        }
+    }
+    // Letters no glyph stands for (a glyph deleted by GSUB) still go to the text, with the last group
+    let rest = (expected | ign) & (covered ^ 0xFFFF_FFFFu32)
+    if rest != 0u32 && last_mask != 0u32 {
+        font_deva_set_group_text(cps, c_start, mut cl, last_first, last_mask | rest)
+    } else if rest != 0u32 && n > 0 {
+        font_deva_set_group_text(cps, c_start, mut cl, 0u64, rest)
+    }
+}
+
+priv fn font_deva_set_group_text(cps: [u32], c_start: u64, mut cl: Vec<ShapedGlyphItem>, gi: u64, mask: u32) {
+    cl[gi].group_cont = false
+    if std.u32.popcount(mask) == 1u32 {
+        let k = std.u32.trailing_zeros(mask).to_u64()
+        cl[gi].to_uni_cp = cps[c_start + k]
+    } else {
+        cl[gi].to_uni_cp = MULTI_SRC_CP
+        cl[gi].src_mask = mask
+        cl[gi].src_base = c_start.to_u32()
+    }
+}
+
+// Resolve MULTI_SRC_CP glyphs of a shaped run to interned multi-letter /ToUnicode strings.
+priv fn font_resolve_multi_cps(mut entry: RegisteredTtf, text: str, mut items: Vec<ShapedGlyphItem>) {
+    let any = for i in 0..items.len() {
+        if items[i].to_uni_cp == MULTI_SRC_CP { break true }
+    } else { false }
+    if !any { return }
+    // Same code point sequence as font_shape_complex_ttf_ex (soft hyphens dropped)
+    let cps: Vec<u32> = Vec.with_capacity<u32>(text.len())
+    let tp: u64 = 0
+    while tp < text.len() {
+        let (cp, nxt) = font_next_utf8_cp(text, tp)
+        tp = nxt
+        if cp != 0x00ADu32 { cps.push(cp) }
+    }
+    for i in 0..items.len() {
+        if items[i].to_uni_cp != MULTI_SRC_CP { continue }
+        let letters: Vec<u32> = []
+        let base = items[i].src_base.to_u64()
+        let m = items[i].src_mask
+        for k in 0u64..32u64 {
+            if (m & (1u32 << k.to_u32())) != 0u32 && base + k < cps.len() {
+                letters.push(cps[base + k])
+            }
+        }
+        let key = encode_utf8_codepoints(letters)
+        let idx: u32 = if entry.multi_idx.lookup(key) is .Some(v) {
+            v
+        } else {
+            let ni = entry.multi_strs.len().to_u32()
+            entry.multi_strs.push(key.clone())
+            entry.multi_idx.insert(key, ni)
+            ni
+        }
+        items[i].to_uni_cp = MULTI_STR_FLAG | idx
     }
 }
 
@@ -4398,6 +4585,75 @@ priv fn gpos_apply_marks(
     }
 }
 
+// glyf header bounding box (xMin, yMin, xMax, yMax) in 1000-unit em space; None for glyphs
+// without an outline (space, marks resolved elsewhere) or out-of-range ids.
+priv fn ttf_glyph_bbox_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<(f64, f64, f64, f64)> {
+    let g = orig_gid.to_u64()
+    if g >= ttf.num_glyphs.to_u64() || ttf.units_per_em == 0 {
+        return .None
+    }
+    let b = ttf.raw_bytes.view_of()
+    let lo = ttf.loca_offset.to_u64()
+    let (g0, g1): (u64, u64) = if ttf.index_to_loc_format == 0 {
+        if lo + (g + 2) * 2 > b.len() { return .None }
+        (font_u16_be(b, lo + g * 2).to_u64() * 2, font_u16_be(b, lo + (g + 1) * 2).to_u64() * 2)
+    } else {
+        if lo + (g + 2) * 4 > b.len() { return .None }
+        (font_u32_be(b, lo + g * 4).to_u64(), font_u32_be(b, lo + (g + 1) * 4).to_u64())
+    }
+    if g1 <= g0 || g1 - g0 < 10 {
+        return .None
+    }
+    let off = ttf.glyf_offset.to_u64() + g0
+    if off + 10 > b.len() {
+        return .None
+    }
+    let k = 1000.0 / ttf.units_per_em.to_f64()
+    .Some((
+        font_i16_be(b, off + 2).to_f64() * k,
+        font_i16_be(b, off + 4).to_f64() * k,
+        font_i16_be(b, off + 6).to_f64() * k,
+        font_i16_be(b, off + 8).to_f64() * k,
+    ))
+}
+
+// Advance and ink box of one glyph of a shaped TrueType run, in 1000-unit em space (y up).
+@derive(Copy)
+pub struct GlyphInkBox {
+    pub adv: f64
+    pub has_ink: bool
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+// Looks up a run glyph id (a subset id handed out by shape_run_into) of a registered TrueType
+// font. None for Standard 14 fonts or unknown ids. Uses the same advance the PDF /W array gets.
+pub fn FontRegistry.subset_glyph_ink(reg: FontRegistry, font_id: u32, gid: u16) -> Option<GlyphInkBox> {
+    if font_id < 14 {
+        return .None
+    }
+    let idx = (font_id - 14).to_u64()
+    if idx >= reg.ttfs.len() {
+        return .None
+    }
+    let g = gid.to_u64()
+    if g >= reg.ttfs[idx].new_to_orig.len() {
+        return .None
+    }
+    let orig = reg.ttfs[idx].new_to_orig[g]
+    let ov = if g < reg.ttfs[idx].gid_adv_override.len() { reg.ttfs[idx].gid_adv_override[g] } else { 0xFFFFu16 }
+    let adv = if ov != 0xFFFFu16 { ov.to_f64() } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, orig).to_f64() }
+    if orig == 0xFFFFu16 {
+        return .Some(GlyphInkBox { adv, has_ink: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+    }
+    match ttf_glyph_bbox_1000(reg.ttfs[idx].ttf, orig) {
+        .Some((x0, y0, x1, y1)) => .Some(GlyphInkBox { adv, has_ink: x1 > x0 && y1 > y0, x0, y0, x1, y1 })
+        .None => .Some(GlyphInkBox { adv, has_ink: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+    }
+}
+
 // Zero-copy glyf bounding-box horizontal center in 1000-unit space for fallback mark centering
 priv fn ttf_glyph_bbox_x_center_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<f64> {
     let g = orig_gid.to_u64()
@@ -4510,7 +4766,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                     orig_gid: base_gid
                     to_uni_cp: cp
                     is_mark: eff_mk
-                    is_space: cp == 32u32
+                    is_space: font_is_word_separator_cp(cp)
                     has_gpos: false
                     lig_comp_idx: 0u8
                     feat_mask: fmask
@@ -4675,7 +4931,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                             orig_gid: ttf_cmap_lookup(ttf, cp)
                             to_uni_cp: cp
                             is_mark: text_is_combining_mark(cp)
-                            is_space: cp == 32u32
+                            is_space: font_is_word_separator_cp(cp)
                             has_gpos: false
                             lig_comp_idx: 0u8
                             feat_mask: 0u8
@@ -4713,7 +4969,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                         orig_gid: gid
                         to_uni_cp: to_uni
                         is_mark: is_mk
-                        is_space: cp == 32u32
+                        is_space: font_is_word_separator_cp(cp)
                         has_gpos: false
                         lig_comp_idx: 0u8
                         feat_mask: 0u8
@@ -4934,12 +5190,11 @@ priv fn font_push_cached_word(mut entry: RegisteredTtf, text: str, ws: u64, we: 
 }
 
 priv fn font_shape_complex_cached(mut entry: RegisteredTtf, text: str, allow_liga: bool) -> Vec<ShapedGlyphItem> {
-    if !allow_liga || entry.ttf.has_space_in_gsub || text.is_empty() {
-        return font_shape_complex_ttf_ex(entry.ttf, text, allow_liga, true)
-    }
     let (ok_rtl, has_sp) = font_is_pure_rtl_cacheable(text)
-    if !ok_rtl {
-        return font_shape_complex_ttf_ex(entry.ttf, text, allow_liga, true)
+    if !allow_liga || entry.ttf.has_space_in_gsub || text.is_empty() || !ok_rtl {
+        let items = font_shape_complex_ttf_ex(entry.ttf, text, allow_liga, true)
+        font_resolve_multi_cps(mut entry, text, mut items)
+        return items
     }
     let n = text.len()
     let out: Vec<ShapedGlyphItem> = Vec.with_capacity<ShapedGlyphItem>(n)
@@ -4971,6 +5226,11 @@ priv fn font_shape_complex_cached(mut entry: RegisteredTtf, text: str, allow_lig
         }
     }
     out
+}
+
+// CSS Text 3 word-separator characters that receive `word-spacing` (Blink: space and no-break space).
+pub fn font_is_word_separator_cp(cp: u32) -> bool {
+    cp == 32u32 || cp == 0xA0u32
 }
 
 pub fn FontRegistry.measure_text_mut(
@@ -5257,6 +5517,7 @@ priv fn font_emit_p1_base(
     pb_adv_1000: i32,
     pb_extra_1000: f64,
     pb_marks: [u32],
+    pb_exact: bool,
     kern_after: f64,
     ls_1000: f64,
     ws_1000: f64,
@@ -5269,7 +5530,13 @@ priv fn font_emit_p1_base(
         eff_w_i32.to_u16()
     }
     let base_sub = font_assign_subset_orig_gid_w(mut entry, pb_orig, pb_cp, adv_ov)
-    let trail_k = kern_after + (if pb_is_space { ws_1000 } else { 0.0 })
+    // /W holds whole 1000ths. When the base absorbed the advances of a Devanagari letter group's
+    // silent glyphs, put the rounding left over into the TJ adjustment, so the glyphs after it
+    // stay exactly where they were drawn one by one (fractional letter-spacing, upem != 1000).
+    let emitted_w = if adv_ov != 0xFFFFu16 { adv_ov.to_f64() } else { pb_adv_1000.to_f64() }
+    let exact_w = if pb_exact { pb_adv_1000.to_f64() + pb_extra_1000 } else { emitted_w }
+    let residual = exact_w - emitted_w
+    let trail_k = kern_after + residual + (if pb_is_space { ws_1000 } else { 0.0 })
     if pb_is_rtl {
         for mi in 0..pb_marks.len() {
             let ig = font_assign_subset_orig_gid_w(mut entry, 0xFFFFu16, pb_marks[mi], 0xFFFFu16)
@@ -5280,12 +5547,16 @@ priv fn font_emit_p1_base(
         pool.push_gid(base_sub)
         p1_kerns.push(trail_k.to_f32())
     } else {
+        // With letter-spacing (Tc), pull the pen back before each zero-width mark glyph, not after
+        // it: the mark's text then sits right at the end of its base (pdftotext keeps "के" one
+        // word instead of reading "क ेट"). The glyphs after the marks land where they did.
+        let nm = pb_marks.len()
         pool.push_gid(base_sub)
-        p1_kerns.push(0.0f32)
-        for mi in 0..pb_marks.len() {
+        p1_kerns.push(if nm > 0 { (-ls_1000).to_f32() } else { 0.0f32 })
+        for mi in 0..nm {
             let ig = font_assign_subset_orig_gid_w(mut entry, 0xFFFFu16, pb_marks[mi], 0xFFFFu16)
             pool.push_gid(ig)
-            p1_kerns.push((-ls_1000).to_f32())
+            p1_kerns.push(if mi + 1 < nm { (-ls_1000).to_f32() } else { 0.0f32 })
             if ls_1000 != 0.0 { any_p1_k = true }
         }
         if trail_k != 0.0 {
@@ -5294,7 +5565,7 @@ priv fn font_emit_p1_base(
         }
     }
     if trail_k != 0.0 { any_p1_k = true }
-    if adv_ov != 0xFFFFu16 { adv_ov.to_f64() } else { pb_adv_1000.to_f64() }
+    exact_w
 }
 
 // Deduplicated wrapper delegating to single-source-of-truth shape_run_into (saves Wasm codegen!)
@@ -5399,6 +5670,7 @@ pub fn FontRegistry.shape_run_into(
             let pb_is_rtl = false
             let pb_adv_1000: i32 = 0i32
             let pb_extra_1000: f64 = 0.0
+            let pb_exact = false
             let pb_marks: Vec<u32> = []
             let next_rtl_marks: Vec<u32> = []
 
@@ -5466,6 +5738,7 @@ pub fn FontRegistry.shape_run_into(
                     let conn_adv = pk + base_adv + ls_1000
                     if has_pb {
                         pb_extra_1000 += conn_adv
+                        if items[i].group_cont { pb_exact = true }
                     } else if base_adv > 0.0 {
                         // Leading silent connector at run start: emit silent 0xFFFF spacer so Pass 1 pen aligns
                         let sp_w = std.f64.round(base_adv).to_u16()
@@ -5492,7 +5765,7 @@ pub fn FontRegistry.shape_run_into(
                     let emitted_adv = font_emit_p1_base(
                         mut reg.ttfs[idx], mut pool, mut p1_kerns,
                         pb_orig, pb_cp, pb_is_space, pb_is_rtl, pb_adv_1000, pb_extra_1000,
-                        pb_marks.view_of(), kern_after, ls_1000, ws_1000, mut any_p1_k,
+                        pb_marks.view_of(), pb_exact, kern_after, ls_1000, ws_1000, mut any_p1_k,
                     )
                     // Keep Pass 2 mark pen locked to Pass 1 integer /W advance (0 cumulative drift!)
                     if absorb_k {
@@ -5518,6 +5791,7 @@ pub fn FontRegistry.shape_run_into(
                 pb_is_rtl = is_rtl_cl && !(items[i].is_space && m_end == ni)
                 pb_adv_1000 = base_adv.to_i32()
                 pb_extra_1000 = 0.0
+                pb_exact = false
 
                 if is_rtl_cl {
                     for nm in 0..next_rtl_marks.len() { pb_marks.push(next_rtl_marks[nm]) }
@@ -5548,7 +5822,7 @@ pub fn FontRegistry.shape_run_into(
                 let _ = font_emit_p1_base(
                     mut reg.ttfs[idx], mut pool, mut p1_kerns,
                     pb_orig, pb_cp, pb_is_space, pb_is_rtl, pb_adv_1000, pb_extra_1000,
-                    pb_marks.view_of(), 0.0, ls_1000, ws_1000, mut any_p1_k,
+                    pb_marks.view_of(), pb_exact, 0.0, ls_1000, ws_1000, mut any_p1_k,
                 )
             }
             for nm in 0..next_rtl_marks.len() {
@@ -5573,7 +5847,6 @@ pub fn FontRegistry.shape_run_into(
             let prev_orig_gid: u16 = 0
             let prev_ascii: u8 = 0u8
             let has_prev = false
-            let substituted_liga = false
             let track_spaces = word_spacing != 0.0
             let glyph_is_space: Vec<bool> = []
             let glyph_count: u64 = 0
@@ -5601,7 +5874,6 @@ pub fn FontRegistry.shape_run_into(
                         cur_ascii = 0u8
                         advance_pos = after2
                         is_liga = true
-                        substituted_liga = true
                     }
                 }
                 if cur_orig_gid == 0u16 {
@@ -5639,12 +5911,13 @@ pub fn FontRegistry.shape_run_into(
                 if has_any_kern {
                     pool.push_kern(0.0f32)
                 }
+                let is_word_sep = !is_liga && font_is_word_separator_cp(cp)
                 if track_spaces {
-                    glyph_is_space.push(!is_liga && cp == 32u32)
+                    glyph_is_space.push(is_word_sep)
                 }
                 let cur_adv = if cur_ascii != 0u8 { reg.ttfs[idx].ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, cur_orig_gid) }
                 width += (cur_adv.to_f64() / 1000.0) * eff_font_size + letter_spacing
-                if !is_liga && cp == 32u32 {
+                if is_word_sep {
                     width += word_spacing
                 }
                 prev_orig_gid = cur_orig_gid
@@ -5652,7 +5925,9 @@ pub fn FontRegistry.shape_run_into(
                 has_prev = true
                 pos = advance_pos
             }
-            if substituted_liga && word_spacing != 0.0 && eff_font_size > 0.0 {
+            // Embedded (Identity-H) fonts use 2-byte codes, so the PDF `Tw` operator never applies:
+            // word-spacing is drawn as TJ adjustments after each word separator (U+0020, U+00A0).
+            if word_spacing != 0.0 && eff_font_size > 0.0 {
                 if !has_any_kern {
                     for _ in 0..glyph_count {
                         pool.push_kern(0.0f32)
@@ -5687,6 +5962,7 @@ pub fn FontRegistry.shape_run_into(
                 reg.record_missing_cp(cp)
             }
             width += (std14_glyph_width(s14, cp).to_f64() / 1000.0) * font_size + letter_spacing
+            // Standard-14 text is drawn with `Tw`, which widens only the single-byte space
             if cp == 32u32 {
                 width += word_spacing
             }
@@ -5778,7 +6054,7 @@ pub fn FontRegistry.finalize_resources(reg: FontRegistry) -> Vec<PdfFontResource
         }
         let tag = font_subset_tag(entry.id, entry.new_to_orig.len())
         let subset_ps = "${tag}+${base_ps}"
-        let cmap_str = build_to_unicode_cmap(entry.to_unicode.view_of())
+        let cmap_str = build_to_unicode_cmap_strs(entry.to_unicode.view_of(), entry.multi_strs.view_of())
 
         out.push(PdfFontResource {
             id: entry.id
@@ -5809,4 +6085,353 @@ pub fn FontRegistry.finalize_resources(reg: FontRegistry) -> Vec<PdfFontResource
     }
 
     out
+}
+
+// ============================================================================
+// Glyph Outlines (glyf quadratic contours -> cubic path ops) for drawn-as-path text
+// ============================================================================
+
+// Affine map from glyph units to page space: X = a*x + c*y + e, Y = b*x + d*y + f
+@derive(Copy)
+priv struct GlyphAffine {
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    e: f64
+    f: f64
+}
+
+priv fn glyph_affine_apply_x(m: GlyphAffine, x: f64, y: f64) -> f64 { m.a * x + m.c * y + m.e }
+priv fn glyph_affine_apply_y(m: GlyphAffine, x: f64, y: f64) -> f64 { m.b * x + m.d * y + m.f }
+
+priv fn font_f2dot14(b: [u8], off: u64) -> f64 {
+    font_i16_be(b, off).to_f64() / 16384.0
+}
+
+// Appends a quadratic TrueType segment p0 -(q)-> p2 as a cubic (page space).
+priv fn glyph_push_quad(mut ops: Vec<PathOp>, x0: f64, y0: f64, qx: f64, qy: f64, x2: f64, y2: f64) {
+    ops.push(PathOp.CurveTo {
+        x1: x0 + (qx - x0) * (2.0 / 3.0)
+        y1: y0 + (qy - y0) * (2.0 / 3.0)
+        x2: x2 + (qx - x2) * (2.0 / 3.0)
+        y2: y2 + (qy - y2) * (2.0 / 3.0)
+        x: x2
+        y: y2
+    })
+}
+
+priv fn glyph_outline_simple(b: [u8], start: u64, end: u64, n_contours: u64, m: GlyphAffine, mut ops: Vec<PathOp>) {
+    let pos = start + 10
+    if pos + n_contours * 2 + 2 > end {
+        return
+    }
+    let end_pts: Vec<u64> = Vec.with_capacity<u64>(n_contours)
+    for i in 0..n_contours {
+        end_pts.push(font_u16_be(b, pos + i * 2).to_u64())
+    }
+    let n_pts = if n_contours > 0 { end_pts[n_contours - 1] + 1 } else { 0u64 }
+    if n_pts == 0 || n_pts > 20000 {
+        return
+    }
+    pos = pos + n_contours * 2
+    let ins_len = font_u16_be(b, pos).to_u64()
+    pos = pos + 2 + ins_len
+    let flags: Vec<u8> = Vec.with_capacity<u8>(n_pts)
+    while flags.len() < n_pts {
+        if pos >= end { return }
+        let fl = b[pos]
+        pos += 1
+        flags.push(fl)
+        if (fl & 8u8) != 0u8 {
+            if pos >= end { return }
+            let rep = b[pos].to_u64()
+            pos += 1
+            for _ in 0..rep {
+                if flags.len() < n_pts { flags.push(fl) }
+            }
+        }
+    }
+    let xs: Vec<f64> = Vec.with_capacity<f64>(n_pts)
+    let cur: i64 = 0
+    for i in 0..n_pts {
+        let fl = flags[i]
+        if (fl & 2u8) != 0u8 {
+            if pos >= end { return }
+            let dv = b[pos].to_i64()
+            pos += 1
+            cur = if (fl & 16u8) != 0u8 { cur + dv } else { cur - dv }
+        } else if (fl & 16u8) == 0u8 {
+            if pos + 2 > end { return }
+            cur = cur + font_i16_be(b, pos).to_i64()
+            pos += 2
+        }
+        xs.push(cur.to_f64())
+    }
+    let ys: Vec<f64> = Vec.with_capacity<f64>(n_pts)
+    cur = 0
+    for i in 0..n_pts {
+        let fl = flags[i]
+        if (fl & 4u8) != 0u8 {
+            if pos >= end { return }
+            let dv = b[pos].to_i64()
+            pos += 1
+            cur = if (fl & 32u8) != 0u8 { cur + dv } else { cur - dv }
+        } else if (fl & 32u8) == 0u8 {
+            if pos + 2 > end { return }
+            cur = cur + font_i16_be(b, pos).to_i64()
+            pos += 2
+        }
+        ys.push(cur.to_f64())
+    }
+    let c_start: u64 = 0
+    for ci in 0..n_contours {
+        let c_end = end_pts[ci]
+        if c_end < c_start || c_end >= n_pts {
+            return
+        }
+        let cnt = c_end - c_start + 1
+        if cnt >= 2 {
+            // page-space points of this contour
+            let px: Vec<f64> = Vec.with_capacity<f64>(cnt)
+            let py: Vec<f64> = Vec.with_capacity<f64>(cnt)
+            let on: Vec<bool> = Vec.with_capacity<bool>(cnt)
+            for k in 0..cnt {
+                let gx = xs[c_start + k]
+                let gy = ys[c_start + k]
+                px.push(glyph_affine_apply_x(m, gx, gy))
+                py.push(glyph_affine_apply_y(m, gx, gy))
+                on.push((flags[c_start + k] & 1u8) != 0u8)
+            }
+            // start at an on-curve point, or the midpoint of the first two off-curve points
+            let first_on: u64 = for k in 0..cnt {
+                if on[k] { break k }
+            } else { cnt }
+            let (sx, sy) = if first_on < cnt {
+                (px[first_on], py[first_on])
+            } else {
+                ((px[0] + px[1]) * 0.5, (py[0] + py[1]) * 0.5)
+            }
+            let s_idx = if first_on < cnt { first_on } else { 0u64 }
+            ops.push(PathOp.MoveTo { x: sx, y: sy })
+            let lx = sx
+            let ly = sy
+            let has_q = false
+            let qx: f64 = 0.0
+            let qy: f64 = 0.0
+            for step in 1..(cnt + 1) {
+                // ends on the start point (or, for an all-off contour, on p0 then the start midpoint)
+                let k = (s_idx + step) % cnt
+                if on[k] {
+                    if has_q {
+                        glyph_push_quad(mut ops, lx, ly, qx, qy, px[k], py[k])
+                        has_q = false
+                    } else {
+                        ops.push(PathOp.LineTo { x: px[k], y: py[k] })
+                    }
+                    lx = px[k]
+                    ly = py[k]
+                } else {
+                    if has_q {
+                        let mx = (qx + px[k]) * 0.5
+                        let my = (qy + py[k]) * 0.5
+                        glyph_push_quad(mut ops, lx, ly, qx, qy, mx, my)
+                        lx = mx
+                        ly = my
+                    }
+                    qx = px[k]
+                    qy = py[k]
+                    has_q = true
+                }
+            }
+            if has_q {
+                glyph_push_quad(mut ops, lx, ly, qx, qy, sx, sy)
+            }
+            ops.push(PathOp.Close)
+        }
+        c_start = c_end + 1
+    }
+}
+
+priv fn glyph_outline_into(ttf: ParsedTrueType, gid: u16, m: GlyphAffine, mut ops: Vec<PathOp>, depth: u32) {
+    if depth > 8u32 || gid >= ttf.num_glyphs {
+        return
+    }
+    let g_start = ttf_glyph_offset(ttf, gid.to_u64()).to_u64()
+    let g_end = ttf_glyph_offset(ttf, gid.to_u64() + 1).to_u64()
+    if g_end <= g_start || g_end - g_start < 10 {
+        return
+    }
+    let start = ttf.glyf_offset.to_u64() + g_start
+    let end = ttf.glyf_offset.to_u64() + g_end
+    let b = ttf.raw_bytes.view_of()
+    if end > b.len() {
+        return
+    }
+    let num_contours = font_i16_be(b, start)
+    if num_contours >= 0 {
+        glyph_outline_simple(b, start, end, num_contours.to_u64(), m, mut ops)
+        return
+    }
+    let pos = start + 10
+    while pos + 4 <= end {
+        let flags = font_u16_be(b, pos)
+        let comp = font_u16_be(b, pos + 2)
+        pos += 4
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        let xy_values = (flags & 0x0002u16) != 0u16
+        if (flags & 0x0001u16) != 0u16 {
+            if pos + 4 > end { return }
+            if xy_values {
+                dx = font_i16_be(b, pos).to_f64()
+                dy = font_i16_be(b, pos + 2).to_f64()
+            }
+            pos += 4
+        } else {
+            if pos + 2 > end { return }
+            if xy_values {
+                let bx = b[pos].to_i64()
+                let by = b[pos + 1].to_i64()
+                dx = (if bx > 127 { bx - 256 } else { bx }).to_f64()
+                dy = (if by > 127 { by - 256 } else { by }).to_f64()
+            }
+            pos += 2
+        }
+        let xx: f64 = 1.0
+        let xy: f64 = 0.0
+        let yx: f64 = 0.0
+        let yy: f64 = 1.0
+        if (flags & 0x0008u16) != 0u16 {
+            if pos + 2 > end { return }
+            xx = font_f2dot14(b, pos)
+            yy = xx
+            pos += 2
+        } else if (flags & 0x0040u16) != 0u16 {
+            if pos + 4 > end { return }
+            xx = font_f2dot14(b, pos)
+            yy = font_f2dot14(b, pos + 2)
+            pos += 4
+        } else if (flags & 0x0080u16) != 0u16 {
+            if pos + 8 > end { return }
+            xx = font_f2dot14(b, pos)
+            xy = font_f2dot14(b, pos + 2)
+            yx = font_f2dot14(b, pos + 4)
+            yy = font_f2dot14(b, pos + 6)
+            pos += 8
+        }
+        // component point (x, y) -> (xx*x + yx*y + dx, xy*x + yy*y + dy), then the parent map
+        let cm = GlyphAffine {
+            a: m.a * xx + m.c * xy
+            b: m.b * xx + m.d * xy
+            c: m.a * yx + m.c * yy
+            d: m.b * yx + m.d * yy
+            e: m.a * dx + m.c * dy + m.e
+            f: m.b * dx + m.d * dy + m.f
+        }
+        glyph_outline_into(ttf, comp, cm, mut ops, depth + 1u32)
+        if (flags & 0x0020u16) == 0u16 {
+            break
+        }
+    }
+}
+
+// Glyph outlines of a shaped TrueType run, for drawing glyphs as paths (text-shadow copies
+// that must not be text). Each glyph is `shapes[shape_of[i]]` (font units, y up, integer
+// coordinates so repeated glyphs give identical, well-compressed path bytes) placed with its
+// origin at (xs[i], ys[i]) in page space (y down) and scaled by `scale` (pt per font unit).
+pub struct GlyphOutlineRun {
+    pub scale: f64
+    pub shapes: Vec<Vec<PathOp>>
+    pub xs: Vec<f64>
+    pub ys: Vec<f64>
+    pub shape_of: Vec<u32>
+}
+
+priv fn glyph_round_ops(ops: [PathOp]) -> Vec<PathOp> {
+    let out: Vec<PathOp> = Vec.with_capacity<PathOp>(ops.len())
+    for op in ops {
+        out.push(match op {
+            PathOp.MoveTo { x, y } => PathOp.MoveTo { x: std.f64.floor(x + 0.5), y: std.f64.floor(y + 0.5) }
+            PathOp.LineTo { x, y } => PathOp.LineTo { x: std.f64.floor(x + 0.5), y: std.f64.floor(y + 0.5) }
+            PathOp.CurveTo { x1, y1, x2, y2, x, y } => PathOp.CurveTo {
+                x1: std.f64.floor(x1 + 0.5), y1: std.f64.floor(y1 + 0.5)
+                x2: std.f64.floor(x2 + 0.5), y2: std.f64.floor(y2 + 0.5)
+                x: std.f64.floor(x + 0.5), y: std.f64.floor(y + 0.5)
+            }
+            PathOp.Close => PathOp.Close
+        })
+    }
+    out
+}
+
+priv fn glyph_outline_place(entry: RegisteredTtf, orig: u16, x: f64, y: f64, mut shape_gids: Vec<u16>, mut out: GlyphOutlineRun) {
+    if orig == 0xFFFFu16 || orig == 0u16 {
+        return
+    }
+    let si: u64 = for k in 0..shape_gids.len() {
+        if shape_gids[k] == orig { break k }
+    } else {
+        let raw: Vec<PathOp> = []
+        glyph_outline_into(entry.ttf, orig, GlyphAffine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }, mut raw, 0u32)
+        shape_gids.push(orig)
+        out.shapes.push(glyph_round_ops(raw.view_of()))
+        shape_gids.len() - 1
+    }
+    if out.shapes[si].is_empty() {
+        return
+    }
+    out.xs.push(x)
+    out.ys.push(y)
+    out.shape_of.push(si.to_u32())
+}
+
+// Places the run's glyphs the way the PDF writer does (advances from /W, letter-spacing,
+// TJ kerns, legacy rise and positioned marks). .None for runs not drawn from an embedded
+// TrueType font.
+pub fn FontRegistry.text_run_outline(reg: FontRegistry, run: TextRun) -> Option<GlyphOutlineRun> {
+    if run.font_id < 14 || (run.font_id - 14).to_u64() >= reg.ttfs.len() || run.gids.is_empty() {
+        return .None
+    }
+    let entry = reg.ttfs[(run.font_id - 14).to_u64()]
+    let upem = entry.ttf.units_per_em.to_f64()
+    if upem <= 0.0 {
+        return .None
+    }
+    let fs = run.font_size
+    let out = GlyphOutlineRun { scale: fs / upem, shapes: [], xs: [], ys: [], shape_of: [] }
+    let shape_gids: Vec<u16> = []
+    let legacy_y = !run.pos_marks && !run.y_offsets.is_empty()
+    let pen = run.x
+    let n = run.gids.len()
+    for i in 0..n {
+        let ng = run.gids[i].to_u64()
+        if ng < entry.new_to_orig.len() {
+            let orig = entry.new_to_orig[ng]
+            let rise = if legacy_y && i < run.y_offsets.len() { run.y_offsets[i].to_f64() * fs / 1000.0 } else { 0.0 }
+            glyph_outline_place(entry, orig, pen, run.y - rise, mut shape_gids, mut out)
+            let ov = entry.gid_adv_override[ng]
+            let w1000 = if ov != 0xFFFFu16 { ov } else { ttf_glyph_advance_1000(entry.ttf, orig) }
+            pen = pen + w1000.to_f64() * fs / 1000.0 + run.letter_spacing
+        }
+        if i + 1 < n && i < run.kerns.len() {
+            pen = pen + run.kerns[i] * fs / 1000.0
+        }
+    }
+    if run.pos_marks {
+        let mk = run.y_offsets.len()
+        let j: u64 = 0
+        while j + 2 < mk {
+            let gv = run.y_offsets[j + 2]
+            let ng = if gv > 0.0f32 { gv.to_u32().to_u64() } else { 0u64 }
+            if ng > 0 && ng < entry.new_to_orig.len() {
+                glyph_outline_place(
+                    entry, entry.new_to_orig[ng], run.x + run.y_offsets[j].to_f64(),
+                    run.y - run.y_offsets[j + 1].to_f64(), mut shape_gids, mut out,
+                )
+            }
+            j += 3
+        }
+    }
+    .Some(out)
 }

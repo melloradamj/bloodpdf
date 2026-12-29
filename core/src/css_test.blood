@@ -1505,6 +1505,31 @@ test "css3 float clear outline aspect-ratio object-fit clip-path and flow-root" 
     }
 }
 
+test "css grid content-sized track functions, justify-content normal and place-content" {
+    let css = """
+        #g1 { grid-template-columns: min-content max-content fit-content(150px) minmax(auto, 1fr) minmax(100px, max-content) auto; }
+        #g2 { justify-content: space-between; place-content: center space-evenly; }
+        #g3 { justify-content: stretch; align-content: normal; }
+    """
+    let dom = parse_html("<div id=\"g1\"></div><div id=\"g2\"></div><div id=\"g3\"></div><div id=\"g4\"></div>")
+    let st = compute_styles(dom, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let g1 = st.style_of(css_find_id(dom, "g1"))
+    let g2 = st.style_of(css_find_id(dom, "g2"))
+    let g3 = st.style_of(css_find_id(dom, "g3"))
+    let g4 = st.style_of(css_find_id(dom, "g4"))
+
+    let t = g1.grid_template_columns.clone()
+    assert t.len() == 6
+    assert t[0].kind == TrackSizeKind.MinContent && t[1].kind == TrackSizeKind.MaxContent
+    assert t[2].kind == TrackSizeKind.FitContent && css_test_approx(t[2].value, 112.5)
+    assert t[3].kind == TrackSizeKind.MinMax && t[3].min_kw == GRID_KW_AUTO && t[3].max_is_fr
+    assert t[4].kind == TrackSizeKind.MinMax && css_test_approx(t[4].min_pt, 75.0) && t[4].max_kw == GRID_KW_MAX_CONTENT
+    assert t[5].kind == TrackSizeKind.Auto
+    assert g2.align_content == AlignContent.Center && g2.justify_content == JustifyContent.SpaceEvenly
+    assert g3.justify_content == JustifyContent.Normal && g3.align_content == AlignContent.Stretch
+    assert g4.justify_content == JustifyContent.Normal
+}
+
 test "css3 grid areas auto-fit negative lines auto-flow align-content and place-items" {
     let css = """
         #g1 {
@@ -1916,4 +1941,166 @@ test "goldmine css hyphens keep-all unicode-bidi border color ch logical sizing 
     assert css_test_approx(ps.width, 300.0) && css_test_approx(ps.height, 225.0)
     assert css_test_approx(ps.margin_top, 22.5) && css_test_approx(ps.margin_right, 15.0)
     assert ps.border_top.style == BorderStyle.Solid && css_test_approx(ps.border_top.width, 3.0)
+}
+
+test "css word-spacing percentage follows each element's font-size like Blink" {
+    let html = "<html><body><div id=\"p\" style=\"font-size: 10pt; word-spacing: 50%\"><span id=\"c\" style=\"font-size: 20pt\">x</span></div><div id=\"n\" style=\"word-spacing: normal\">y</div></body></html>"
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_approx(st.style_of(css_find_id(tree, "p")).word_spacing, 5.0)
+    assert css_test_approx(st.style_of(css_find_id(tree, "c")).word_spacing, 10.0)
+    assert css_test_approx(st.style_of(css_find_id(tree, "n")).word_spacing, 0.0)
+}
+
+test "css text-shadow list parsing inheritance and font-variant caps keywords" {
+    let html = "<html><body><div id=\"p\" style=\"color: #00f; text-shadow: 1pt 2pt 3pt red, -1pt 0 #0f0, 2pt 2pt\"><span id=\"c\">x</span><span id=\"n\" style=\"text-shadow: none\">y</span><span id=\"bad\" style=\"text-shadow: 1pt\">z</span></div><p id=\"asc\" style=\"font-variant-caps: all-small-caps\">a</p><p id=\"pc\" style=\"font-variant-caps: petite-caps\">a</p><p id=\"fsc\" style=\"font: small-caps 12pt serif\">a</p><p id=\"freset\" style=\"font-variant: small-caps; font: 12pt serif\">a</p></body></html>"
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let p = st.style_of(css_find_id(tree, "p"))
+    assert p.text_shadows.len() == 3u64
+    assert css_test_approx(p.text_shadows[0].offset_x, 1.0) && css_test_approx(p.text_shadows[0].offset_y, 2.0)
+    assert css_test_approx(p.text_shadows[0].blur, 3.0) && p.text_shadows[0].color == Color.rgb(255, 0, 0)
+    assert css_test_approx(p.text_shadows[1].offset_x, -1.0) && p.text_shadows[1].color == Color.rgb(0, 255, 0)
+    // no colour: currentColor
+    assert p.text_shadows[2].color == Color.rgb(0, 0, 255)
+    // inherited; `none` clears; an invalid value is ignored (keeps the inherited list)
+    assert st.style_of(css_find_id(tree, "c")).text_shadows.len() == 3u64
+    assert st.style_of(css_find_id(tree, "n")).text_shadows.is_empty()
+    assert st.style_of(css_find_id(tree, "bad")).text_shadows.len() == 3u64
+    assert st.style_of(css_find_id(tree, "asc")).font_variant == FontVariant.AllSmallCaps
+    assert st.style_of(css_find_id(tree, "pc")).font_variant == FontVariant.SmallCaps
+    assert st.style_of(css_find_id(tree, "fsc")).font_variant == FontVariant.SmallCaps
+    assert st.style_of(css_find_id(tree, "freset")).font_variant == FontVariant.Normal
+}
+
+test "css small large dynamic and logical viewport units" {
+    let a = parse_length_value("10dvh", 10.0, 12.0, 600.0, 800.0)
+    let b = parse_length_value("50svw", 10.0, 12.0, 600.0, 800.0)
+    let c = parse_length_value("10lvmax", 10.0, 12.0, 600.0, 800.0)
+    let d = parse_length_value("10vi", 10.0, 12.0, 600.0, 800.0)
+    let e = parse_length_value("10dvb", 10.0, 12.0, 600.0, 800.0)
+    assert a is .Some(_) && b is .Some(_) && c is .Some(_) && d is .Some(_) && e is .Some(_)
+    if a is .Some(l) { assert std.f64.abs(l.value - 80.0) < 0.01 }
+    if b is .Some(l) { assert std.f64.abs(l.value - 300.0) < 0.01 }
+    if c is .Some(l) { assert std.f64.abs(l.value - 80.0) < 0.01 }
+    if d is .Some(l) { assert std.f64.abs(l.value - 60.0) < 0.01 }
+    if e is .Some(l) { assert std.f64.abs(l.value - 80.0) < 0.01 }
+    assert css_text_depends_on_viewport(".a { width: 50vw }")
+    assert css_text_depends_on_viewport(".a { height: 10.5dvh }")
+    assert css_text_depends_on_viewport("@media print and (min-width: 400px) { a { color: red } }")
+    assert !css_text_depends_on_viewport(".a { width: 50%; color: navy; overflow: visible }")
+}
+
+test "css gradient colour stops keep two-position lengths hints and spread positions" {
+    // Two positions per stop, in px: kept as pt lengths for the painter (10px = 7.5pt).
+    let g = parse_linear_gradient("repeating-linear-gradient(90deg, #000 0 10px, #fff 10px 20px)")
+    assert g is .Some(_)
+    if g is .Some(lg) {
+        assert lg.repeating
+        assert lg.stops.len() == 4
+        assert lg.stops[1].unit == GRADIENT_STOP_LENGTH && css_test_approx(lg.stops[1].offset, 7.5)
+        assert lg.stops[3].unit == GRADIENT_STOP_LENGTH && css_test_approx(lg.stops[3].offset, 15.0)
+        assert lg.stops[2].color == Color.rgb(255, 255, 255)
+    }
+    // Percent-only lists are resolved at parse time; a hint becomes 9 curve stops.
+    let h = parse_linear_gradient("linear-gradient(red, 30%, blue)")
+    assert h is .Some(_)
+    if h is .Some(lg) {
+        assert lg.stops.len() == 11
+        assert lg.stops[0].unit == GRADIENT_STOP_FRACTION
+        assert !lg.stops[5].hint
+    }
+    // Missing positions spread evenly between positioned neighbours.
+    let sp = parse_linear_gradient("linear-gradient(red 20%, lime, blue, black 80%)")
+    if sp is .Some(lg) {
+        assert css_test_approx(lg.stops[1].offset, 0.4) && css_test_approx(lg.stops[2].offset, 0.6)
+    } else {
+        assert false
+    }
+    // calc() positions keep both parts: 100% - 20px (= 15pt).
+    if parse_linear_gradient("linear-gradient(red, blue calc(100% - 20px))") is .Some(lg) {
+        assert lg.stops[1].unit == GRADIENT_STOP_FRACTION && css_test_approx(lg.stops[1].offset, 1.0)
+        assert css_test_approx(lg.stops[1].extra_pt, -15.0)
+    } else {
+        assert false
+    }
+    // Position before the colour is valid too (`<color> && <position>`).
+    let rev = parse_linear_gradient("linear-gradient(0% red, 50% blue)")
+    if rev is .Some(lg) {
+        assert lg.stops.len() == 2 && css_test_approx(lg.stops[1].offset, 0.5)
+    } else {
+        assert false
+    }
+}
+
+test "css radial gradient default size is farthest-corner and keywords set the ending shape" {
+    if parse_radial_gradient("radial-gradient(red, blue)") is .Some(g) {
+        assert g.size_kw == RADIAL_SIZE_FARTHEST_CORNER && !g.circle
+    } else {
+        assert false
+    }
+    if parse_radial_gradient("radial-gradient(circle closest-side at 30% 40px, red, blue)") is .Some(g) {
+        assert g.size_kw == RADIAL_SIZE_CLOSEST_SIDE && g.circle
+        assert css_test_approx(g.cx, 0.3) && css_test_approx(g.cy, 0.0) && css_test_approx(g.cy_off, 30.0)
+    } else {
+        assert false
+    }
+    if parse_radial_gradient("radial-gradient(circle 40px, red, blue)") is .Some(g) {
+        assert g.size_kw == RADIAL_SIZE_EXPLICIT && g.circle && css_test_approx(g.rx_off, 30.0)
+    } else {
+        assert false
+    }
+}
+
+test "css conic gradient from angle position and angular stops" {
+    let g = parse_conic_gradient("conic-gradient(from 90deg at 25% 75%, red 0deg 90deg, blue 0.5turn, lime)")
+    assert g is .Some(_)
+    if g is .Some(cg) {
+        assert !cg.repeating
+        assert css_test_approx(cg.from_deg, 90.0)
+        assert css_test_approx(cg.cx, 0.25) && css_test_approx(cg.cy, 0.75)
+        assert cg.stops.len() == 4
+        assert css_test_approx(cg.stops[1].offset, 0.25)
+        assert css_test_approx(cg.stops[2].offset, 0.5)
+        assert css_test_approx(cg.stops[3].offset, 1.0)
+    }
+    let r = parse_conic_gradient("repeating-conic-gradient(#000 0 10deg, #fff 10deg 20deg)")
+    if r is .Some(cg) {
+        assert cg.repeating && cg.stops.len() == 4 && css_test_approx(cg.stops[3].offset, 20.0 / 360.0)
+    } else {
+        assert false
+    }
+    // A conic background wins over the other gradient kinds; the final layer gives the colour.
+    let html = "<div id=\"c\"></div><div id=\"s\"></div>"
+    let css = """
+        #c { background: conic-gradient(red, blue); }
+        #s { background: repeating-linear-gradient(45deg, transparent 0 4px, rgba(0,0,0,.4) 4px 8px), #ffdd00; }
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let c = st.style_of(css_find_id(tree, "c"))
+    assert c.background_conic_gradient is .Some(_)
+    assert c.background_gradient is .None && c.background_radial_gradient is .None
+    let s = st.style_of(css_find_id(tree, "s"))
+    assert s.background_gradient is .Some(_)
+    assert s.background_color == Color.rgb(255, 221, 0)
+}
+
+test "html dir attribute makes the element a bidi isolate unless css says otherwise" {
+    let html = """
+        <html><body>
+            <p id="p">x <span id="r" dir="rtl">a</span> <span id="l" dir="ltr">b</span> <span id="a" dir="auto">c</span>
+            <span id="n" dir="rtl" style="unicode-bidi: normal">d</span> <span id="plain">e</span>
+            <bdo id="o" dir="rtl">f</bdo></p>
+        </body></html>
+    """
+    let dom = parse_html(html)
+    let st = compute_styles(dom, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(dom, "r")).unicode_bidi == UnicodeBidi.Isolate
+    assert st.style_of(css_find_id(dom, "l")).unicode_bidi == UnicodeBidi.Isolate
+    assert st.style_of(css_find_id(dom, "a")).unicode_bidi == UnicodeBidi.Isolate
+    assert st.style_of(css_find_id(dom, "n")).unicode_bidi == UnicodeBidi.Normal
+    assert st.style_of(css_find_id(dom, "plain")).unicode_bidi == UnicodeBidi.Normal
+    // bdo keeps its override from the UA style sheet
+    assert st.style_of(css_find_id(dom, "o")).unicode_bidi == UnicodeBidi.BidiOverride
 }

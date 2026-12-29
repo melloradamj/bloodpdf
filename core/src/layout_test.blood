@@ -131,11 +131,13 @@ priv fn lt_has_bg_img(b: LayoutBox, lo: LayoutOutput) -> bool {
 }
 
 priv fn lt_col_rules(b: LayoutBox, lo: LayoutOutput) -> Vec<f64> {
+    let xs: Vec<f64> = []
     if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < lo.extras.len() {
-        lo.extras[b.extra_id.to_u64()].column_rule_xs.clone()
-    } else {
-        []
+        for r in lo.extras[b.extra_id.to_u64()].column_rules {
+            xs.push(r.x)
+        }
     }
+    xs
 }
 
 priv fn lt_count_kind(b: LayoutBox, target: BoxKind) -> u32 {
@@ -431,6 +433,34 @@ test "layout display none omitted vs visibility hidden reserves space and skips 
     }
     assert !saw_green
     assert !saw_ghost_text
+}
+
+priv fn lt_hidden_cell_table_html(table_vis: str, cell_vis: str) -> str {
+    "<html><head><style>body { margin: 0; } table { border-collapse: collapse; visibility: $table_vis; } td { border: 2pt solid #ff00ff; padding: 4pt; }</style></head><body><table><tr><td>A</td><td style=\"visibility: $cell_vis\">B</td></tr></table></body></html>"
+}
+
+priv fn lt_count_fill_color(page: PageDisplayList, want: Color) -> u32 {
+    let n: u32 = 0u32
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { color, .. } => {
+                if color == want { n += 1u32 }
+            }
+            _ => ()
+        }
+    }
+    n
+}
+
+test "layout collapsed borders of a visibility hidden cell are still painted unless the table is hidden" {
+    let magenta = Color.rgb(255u8, 0u8, 255u8)
+    // The hidden cell's collapsed edges are drawn exactly as if it were visible (Chrome).
+    let all_visible = lt_count_fill_color(lt_paint_single_page(lt_hidden_cell_table_html("visible", "visible"), 400.0, 600.0), magenta)
+    let cell_hidden = lt_count_fill_color(lt_paint_single_page(lt_hidden_cell_table_html("visible", "hidden"), 400.0, 600.0), magenta)
+    assert all_visible >= 4u32
+    assert cell_hidden == all_visible
+    let hidden_table = lt_count_fill_color(lt_paint_single_page(lt_hidden_cell_table_html("hidden", "hidden"), 400.0, 600.0), magenta)
+    assert hidden_table == 0u32
 }
 
 // ============================================================================
@@ -756,11 +786,12 @@ test "layout css grid tracks fr px percent auto repeat and minmax" {
     """
     let lo = lt_run_layout(html, 500.0, 800.0)
 
-    // Mixed tracks: avail_track_w = 430 - 30 = 400 -> 60, 80 (20% of 400), rem=260 -> 86.67, 173.33
+    // Mixed tracks: a percentage track resolves against the content box (gaps
+    // not subtracted, as in Chrome): 60, 86 (20% of 430), fr share 430 - 30 - 146 = 254
     assert lt_approx(lt_must_id(lo, "m0").rect.w, 60.0, 0.2)
-    assert lt_approx(lt_must_id(lo, "m1").rect.w, 80.0, 0.2)
-    assert lt_approx(lt_must_id(lo, "m2").rect.w, 260.0 / 3.0, 0.5)
-    assert lt_approx(lt_must_id(lo, "m3").rect.w, 520.0 / 3.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "m1").rect.w, 86.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "m2").rect.w, 254.0 / 3.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "m3").rect.w, 508.0 / 3.0, 0.5)
 
     // repeat(3, 1fr) with gap 15pt in 330pt -> 3 columns of 100pt at x=0, 115, 230
     let rp0 = lt_must_id(lo, "rp0")
@@ -781,6 +812,138 @@ test "layout css grid tracks fr px percent auto repeat and minmax" {
     assert lt_approx(lt_must_id(lo, "gr0").rect.h, 40.0, 0.2)
     assert lt_approx(lt_must_id(lo, "gr1").rect.h, 50.0, 0.2)
     assert lt_approx(lt_must_id(lo, "gr2").rect.h, 100.0, 0.2)
+}
+
+test "layout css grid content-sized tracks follow the grid track sizing algorithm" {
+    // Geometry checked against Chrome (same page, fixed-size content).
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      .g { display: grid; width: 400pt; }
+      .ib { display: inline-block; height: 10pt; }
+      .w80 { width: 80pt; }
+    </style></head><body>
+      <div class="g" style="grid-template-columns: fit-content(100pt) 1fr">
+        <div id="fc0"><span class="ib w80"></span> <span class="ib w80"></span></div><div id="fc1">b</div>
+      </div>
+      <div class="g" style="grid-template-columns: min-content 1fr">
+        <div id="mc0"><span class="ib w80"></span> <span class="ib w80"></span></div><div id="mc1">b</div>
+      </div>
+      <div class="g" style="grid-template-columns: max-content 1fr">
+        <div id="xc0"><span class="ib w80"></span> <span class="ib w80"></span></div><div id="xc1">b</div>
+      </div>
+      <div class="g" style="grid-template-columns: auto 1fr auto">
+        <div id="au0"><span class="ib w80"></span> <span class="ib w80"></span> <span class="ib w80"></span> <span class="ib w80"></span> <span class="ib w80"></span> <span class="ib w80"></span></div>
+        <div id="au1"><span class="ib" style="width: 20pt"></span></div>
+        <div id="au2"><span class="ib" style="width: 60pt"></span></div>
+      </div>
+      <div class="g" style="grid-template-columns: minmax(100pt, 200pt) 1fr">
+        <div id="mm0">m</div><div id="mm1">b</div>
+      </div>
+      <div class="g" style="grid-template-columns: auto auto; justify-content: start">
+        <div id="sp" style="grid-column: span 2; width: 200pt">s</div>
+        <div id="sp0" style="width: 40pt">a</div><div id="sp1" style="width: 60pt">b</div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+
+    // fit-content(100pt): max-content (~163pt) clamped to 100pt; the fr takes the rest.
+    assert lt_approx(lt_must_id(lo, "fc0").rect.w, 100.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "fc1").rect.x, 100.0, 0.5) && lt_approx(lt_must_id(lo, "fc1").rect.w, 300.0, 0.5)
+    // min-content: the widest unbreakable piece.
+    assert lt_approx(lt_must_id(lo, "mc0").rect.w, 80.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "mc1").rect.x, 80.0, 0.5)
+    // max-content: both pieces on one line (160pt + a space).
+    let xc1 = lt_must_id(lo, "xc1")
+    assert xc1.rect.x > 160.5 && xc1.rect.x < 166.0 && lt_approx(xc1.rect.x + xc1.rect.w, 400.0, 0.5)
+    // auto 1fr auto with too much content: the auto tracks take the free space up to
+    // their max-content (the narrow one is full, the wide one gets the rest) and the
+    // fr track keeps its min-content; nothing is pushed out of the grid.
+    assert lt_approx(lt_must_id(lo, "au0").rect.w, 320.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "au1").rect.x, 320.0, 0.5) && lt_approx(lt_must_id(lo, "au1").rect.w, 20.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "au2").rect.x, 340.0, 0.5) && lt_approx(lt_must_id(lo, "au2").rect.w, 60.0, 0.5)
+    // minmax(100pt, 200pt) grows to its max when there is room.
+    assert lt_approx(lt_must_id(lo, "mm0").rect.w, 200.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "mm1").rect.x, 200.0, 0.5)
+    // A spanning item's extra size is shared by the auto tracks it spans: 40+50, 60+50.
+    assert lt_approx(lt_must_id(lo, "sp0").rect.x, 0.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "sp1").rect.x, 90.0, 0.5)
+}
+
+test "layout css grid justify-content and align-content distribute the tracks" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      .g { display: grid; width: 400pt; grid-template-columns: repeat(3, 100pt); }
+    </style></head><body>
+      <div class="g" style="justify-content: space-between"><div id="j0">a</div><div id="j1">b</div><div id="j2">c</div></div>
+      <div class="g" style="justify-content: center"><div id="c0">a</div><div id="c1">b</div><div id="c2">c</div></div>
+      <div class="g" style="justify-content: space-evenly"><div id="e0">a</div><div id="e1">b</div><div id="e2">c</div></div>
+      <div class="g" style="place-content: end"><div id="p0">a</div><div id="p1">b</div><div id="p2">c</div></div>
+      <div id="ac" style="display: grid; width: 400pt; height: 200pt; align-content: center">
+        <div id="r0" style="height: 20pt">a</div><div id="r1" style="height: 20pt">b</div>
+      </div>
+      <div id="ab" style="display: grid; width: 400pt; height: 200pt; align-content: space-between">
+        <div id="q0" style="height: 20pt">a</div><div id="q1" style="height: 20pt">b</div>
+      </div>
+      <div id="as" style="display: grid; width: 400pt; height: 200pt">
+        <div id="t0">a</div><div id="t1">b</div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 1000.0)
+
+    assert lt_approx(lt_must_id(lo, "j0").rect.x, 0.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "j1").rect.x, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "j2").rect.x, 300.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "c0").rect.x, 50.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "c2").rect.x, 250.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e0").rect.x, 25.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e1").rect.x, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "p0").rect.x, 100.0, 0.1)
+
+    let ac_y = lt_must_id(lo, "ac").rect.y
+    assert lt_approx(lt_must_id(lo, "r0").rect.y - ac_y, 80.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "r1").rect.y - ac_y, 100.0, 0.1)
+    let ab_y = lt_must_id(lo, "ab").rect.y
+    assert lt_approx(lt_must_id(lo, "q0").rect.y - ab_y, 0.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "q1").rect.y - ab_y, 180.0, 0.1)
+    // normal (stretch): the auto rows share the free height.
+    let as_y = lt_must_id(lo, "as").rect.y
+    assert lt_approx(lt_must_id(lo, "t0").rect.h, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "t1").rect.y - as_y, 100.0, 0.1)
+}
+
+test "layout css grid implicit tracks, auto tracks and grid intrinsic width" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      .g { display: grid; width: 400pt; }
+    </style></head><body>
+      <div class="g" style="grid-auto-flow: column"><div id="f0" style="width: 50pt">a</div><div id="f1" style="width: 100pt">b</div></div>
+      <div class="g" style="grid-template-columns: 100pt"><div id="im" style="grid-column: span 2">a</div></div>
+      <div class="g" style="grid-template-columns: 1fr 1fr; grid-auto-rows: minmax(40pt, auto)">
+        <div id="ar0" style="height: 10pt">a</div><div>b</div><div id="ar2" style="height: 60pt">c</div><div>d</div>
+      </div>
+      <div id="fl" style="float: left; display: grid; grid-template-columns: auto auto; column-gap: 10pt">
+        <div style="width: 50pt">a</div><div id="fl1" style="width: 70pt">b</div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+
+    // Implicit columns are auto (not 1fr): max-content, then the free space is shared.
+    assert lt_approx(lt_must_id(lo, "f0").rect.x, 0.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f1").rect.x, 175.0, 0.1)
+    // A span past the explicit columns adds an implicit auto column.
+    assert lt_approx(lt_must_id(lo, "im").rect.w, 400.0, 0.1)
+    // grid-auto-rows: minmax(40pt, auto).
+    let ar0 = lt_must_id(lo, "ar0")
+    assert lt_approx(lt_must_id(lo, "ar2").rect.y - ar0.rect.y, 40.0, 0.1)
+    // A shrink-to-fit grid is as wide as its column tracks.
+    assert lt_approx(lt_must_id(lo, "fl").rect.w, 130.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "fl1").rect.x - lt_must_id(lo, "fl").rect.x, 60.0, 0.1)
 }
 
 test "layout css grid explicit column and row spans with auto-placement" {
@@ -1640,6 +1803,175 @@ test "layout multi-column balances blocks that cannot split" {
     assert lt_approx(lt_must_id(lo, "mc").rect.h, 70.0, 0.1)
 }
 
+priv fn lt_collect_lines(b: LayoutBox, mut out: Vec<Rect>) -> () {
+    if b.kind == BoxKind.TextLine {
+        out.push(b.rect)
+        return
+    }
+    for i in 0..b.children.len() {
+        lt_collect_lines(b.children[i], mut out)
+    }
+}
+
+priv fn lt_count_lines_at_x(lines: [Rect], x: f64) -> u32 {
+    let n: u32 = 0u32
+    for r in lines {
+        if lt_approx(r.x, x, 0.5) {
+            n = n + 1u32
+        }
+    }
+    n
+}
+
+test "layout multi-column splits a paragraph line by line into balanced columns" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; }
+      p { margin: 0; }
+    </style></head><body>
+      <div id="mc"><p>a1<br>a2<br>a3<br>a4<br>a5<br>a6<br>a7<br>a8<br>a9<br>a10</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    let lines: Vec<LayoutBox> = []
+    let rects: Vec<Rect> = []
+    lt_collect_lines(mc, mut rects)
+    // 10 lines of 10pt: 5 per column, the paragraph continues at the top of column 2
+    assert rects.len() == 10u64
+    assert lt_count_lines_at_x(rects.view_of(), mc.rect.x) == 5u32
+    assert lt_count_lines_at_x(rects.view_of(), mc.rect.x + 110.0) == 5u32
+    assert lt_approx(mc.rect.h, 50.0, 0.1)
+    let top2 = 1.0e9
+    for r in rects {
+        if lt_approx(r.x, mc.rect.x + 110.0, 0.5) {
+            top2 = std.f64.min(top2, r.y)
+        }
+    }
+    assert lt_approx(top2, mc.rect.y, 0.1)
+    let _ = lines
+}
+
+test "layout multi-column keeps orphans like Blink and truncates margins at column breaks" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; margin-bottom: 20pt; }
+      p { margin: 0; }
+      .m p { margin: 10pt 0 0 0; }
+    </style></head><body>
+      <div id="mc1" class="mc"><p id="s">s</p><p>w1<br>w2<br>w3</p></div>
+      <div id="mc2" class="mc"><p>v1<br>v2</p></div>
+      <div id="mc3" class="mc m"><p>m1</p><p>m2</p><p id="m3">m3</p><p>m4</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // s + 3 lines: not 2|2 (one orphan), but s,w1,w2 | w3 (a widow is allowed
+    // when the paragraph is too short for both)
+    let mc1 = lt_must_id(lo, "mc1")
+    let r1: Vec<Rect> = []
+    lt_collect_lines(mc1, mut r1)
+    // (the one-line paragraph "s" holds its text itself, not in a line box)
+    assert r1.len() == 3u64
+    assert lt_count_lines_at_x(r1.view_of(), mc1.rect.x) == 2u32
+    assert lt_count_lines_at_x(r1.view_of(), mc1.rect.x + 110.0) == 1u32
+    assert lt_approx(lt_must_id(lo, "s").rect.x, mc1.rect.x, 0.5)
+    assert lt_approx(mc1.rect.h, 30.0, 0.1)
+    // A two-line paragraph alone is not split
+    let mc2 = lt_must_id(lo, "mc2")
+    let r2: Vec<Rect> = []
+    lt_collect_lines(mc2, mut r2)
+    assert lt_count_lines_at_x(r2.view_of(), mc2.rect.x) == 2u32
+    assert lt_approx(mc2.rect.h, 20.0, 0.1)
+    // The top margin of the first paragraph in column 2 is truncated
+    let mc3 = lt_must_id(lo, "mc3")
+    let m3 = lt_must_id(lo, "m3")
+    assert lt_approx(m3.rect.x, mc3.rect.x + 110.0, 0.5)
+    assert lt_approx(m3.rect.y, mc3.rect.y, 0.1)
+    assert lt_approx(mc3.rect.h, 40.0, 0.1)
+}
+
+test "layout multi-column column-span all splits the flow into balanced rows" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; column-rule: 1pt solid #000; }
+      p { margin: 0; }
+      #sp { column-span: all; margin: 5pt 0; height: 20pt; }
+    </style></head><body>
+      <div id="mc"><p>a1<br>a2<br>a3<br>a4</p><h2 id="sp">Span</h2><p>b1<br>b2<br>b3<br>b4</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    let sp = lt_must_id(lo, "sp")
+    // The spanner is as wide as the container and sits below the first row (2 lines)
+    assert lt_approx(sp.rect.w, 210.0, 0.1)
+    assert lt_approx(sp.rect.y, mc.rect.y + 25.0, 0.1)
+    assert lt_approx(mc.rect.h, 20.0 + 5.0 + 20.0 + 5.0 + 20.0, 0.1)
+    let rects: Vec<Rect> = []
+    lt_collect_lines(mc, mut rects)
+    let below = 0u32
+    for r in rects {
+        if r.y > sp.rect.y + 1.0 && lt_approx(r.x, mc.rect.x + 110.0, 0.5) {
+            below = below + 1u32
+        }
+    }
+    assert below == 2u32
+    // One column rule per row; none crosses the spanner
+    let ex = lo.extras[mc.extra_id.to_u64()]
+    assert ex.column_rules.len() == 2u64
+    assert lt_approx(ex.column_rules[0].y, mc.rect.y, 0.1) && lt_approx(ex.column_rules[0].h, 20.0, 0.1)
+    assert lt_approx(ex.column_rules[1].y, sp.rect.y + 25.0, 0.1) && lt_approx(ex.column_rules[1].h, 20.0, 0.1)
+}
+
+test "layout multi-column break-inside avoid stays whole and gap normal is 1em" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; }
+      #mg { width: 212pt; columns: 2; font-size: 9pt; line-height: 10pt; }
+      p { margin: 0; }
+      #av { break-inside: avoid; }
+    </style></head><body>
+      <div id="mc"><div id="av">v1<br>v2<br>v3<br>v4</div><p>t1<br>t2<br>t3<br>t4<br>t5<br>t6</p></div>
+      <div id="mg"><p id="g1">g1</p><p id="g2">g2</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    let av = lt_must_id(lo, "av")
+    // 10 lines: at 5 per column the avoid box would need a break after it
+    // that leaves one t line (an orphan), so the columns grow to 6 lines:
+    // the avoid box whole plus t1 t2 | t3 to t6
+    assert lt_approx(av.rect.x, mc.rect.x, 0.5)
+    assert lt_approx(av.rect.h, 40.0, 0.1)
+    let rects: Vec<Rect> = []
+    lt_collect_lines(mc, mut rects)
+    assert lt_count_lines_at_x(rects.view_of(), mc.rect.x + 110.0) == 4u32
+    assert lt_approx(mc.rect.h, 60.0, 0.1)
+    // column-gap: normal = 1em (9pt = 12px): columns of (212 - 9) / 2 = 101.5pt
+    let mg = lt_must_id(lo, "mg")
+    assert lt_approx(lt_must_id(lo, "g2").rect.x, mg.rect.x + 110.5, 0.5)
+}
+
+test "layout multi-column right-to-left columns start at the right" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; direction: rtl; }
+      p { margin: 0; }
+    </style></head><body>
+      <div id="mc"><p id="p1">a1<br>a2</p><p id="p2">b1<br>b2</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    assert lt_approx(lt_must_id(lo, "p1").rect.x, mc.rect.x + 110.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "p2").rect.x, mc.rect.x, 0.5)
+}
+
 test "layout wave2 aspect-ratio object-fit contain cover and background-image url" {
     let png_uri = lt_make_rgb_png_data_uri(4u32, 2u32) // 2:1 natural aspect ratio
     let html = """
@@ -1717,10 +2049,10 @@ test "layout wave2 typography wbr small-caps text-overflow ellipsis text-align-l
     }
     assert saw_scaled
 
-    // text-overflow: ellipsis truncates with "..."
+    // text-overflow: ellipsis truncates with U+2026 (the font has the glyph), like Blink
     let ell_texts: Vec<str> = []
     lt_collect_texts(lt_must_id(lo, "ell-box"), lo, mut ell_texts)
-    assert !ell_texts.is_empty() && ell_texts[0].ends_with("...")
+    assert !ell_texts.is_empty() && ell_texts[0].ends_with("\u{2026}")
 
     // Turkish lang="tr" uppercase i->İ and lowercase I->ı
     let up_texts: Vec<str> = []
@@ -1764,7 +2096,8 @@ test "layout wave2 ol reversed start negative value type and list-style-position
 
     // list-style-position: inside places vector disc marker inside content_rect and shifts text right
     let in_li = lt_must_id(lo, "in-li")
-    let in_li_r = lt_runs(in_li, lo)
+    // The marker width is reserved at the start of the first line, whose runs sit in a TextLine child
+    let in_li_r = if in_li.run_len > 0u16 || in_li.children.is_empty() { lt_runs(in_li, lo) } else { lt_runs(in_li.children[0], lo) }
     assert lt_svg_len(in_li, lo) > 0u64
     assert !in_li_r.is_empty()
     assert in_li_r[0].x > box_content_rect(in_li, lo.edge_pool, lo.extras.view_of()).x + 2.0
@@ -2242,10 +2575,13 @@ test "layout rtl physical text-align left right vs logical start end and multi-r
     let r_right = lt_runs(lt_must_id(lo, "r-right").children[0], lo)
     let r_end = lt_runs(lt_must_id(lo, "r-end").children[0], lo)
     assert !r_def.is_empty() && !r_left.is_empty() && !r_right.is_empty() && !r_end.is_empty()
-    assert r_def[0].x > 200.0
-    assert lt_approx(r_left[0].x, 0.0, 0.5)
-    assert r_right[0].x > 200.0
-    assert lt_approx(r_end[0].x, 0.0, 0.5)
+    // The 300pt divs sit at the right of the 400pt RTL body (x = 100, CSS 2.1 §10.3.3)
+    let bx = lt_must_id(lo, "r-left").rect.x
+    assert lt_approx(bx, 100.0, 0.5)
+    assert r_def[0].x > bx + 200.0
+    assert lt_approx(r_left[0].x, bx, 0.5)
+    assert r_right[0].x > bx + 200.0
+    assert lt_approx(r_end[0].x, bx, 0.5)
 
     // Multi-run RTL line preserves UAX #9 visual ordering across spans/fonts
     let r_bidi = lt_must_id(lo, "r-bidi")
@@ -2626,14 +2962,920 @@ test "gh15 block-in-inline splitting exact repro, nesting, links, tables, chrome
     assert w_atom.children[0].kind == BoxKind.TextLine
 }
 
+// ============================================================================
+// Anonymous table / grid boxes (CSS 2.1 §17.2.1, CSS Grid 1 §6.1)
+// ============================================================================
 
+priv fn lt_collect_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_collect_runs(b.children[i], lo, mut out)
+    }
+}
 
+// First run whose text contains `word` (asserts there is one).
+priv fn lt_run_with(lo: LayoutOutput, word: str) -> TextRun {
+    let runs: Vec<TextRun> = []
+    lt_collect_runs(lo.root, lo, mut runs)
+    for i in 0..runs.len() {
+        if runs[i].text.contains(word) {
+            return runs[i].clone()
+        }
+    }
+    assert false
+    runs[0].clone()
+}
 
+priv fn lt_has_text(lo: LayoutOutput, word: str) -> bool {
+    let texts: Vec<str> = []
+    lt_collect_texts(lo.root, lo, mut texts)
+    for i in 0..texts.len() {
+        if texts[i].contains(word) {
+            return true
+        }
+    }
+    false
+}
 
+test "layout anonymous table boxes keep text directly inside table inline-table and inline-grid" {
+    let html = """
+    <html><head><style>body{margin:0}.x{background:#c7d2fe;padding:4pt;margin:4pt}</style></head><body>
+    <p>before <span class="x" style="display:table">spanTableText</span> <div class="x" style="display:table">divTableText</div> after</p>
+    <p>before <span class="x" style="display:inline-grid">inlineGridText</span> after</p>
+    <div class="x" style="display:inline-table">inlineTableText</div>
+    <div style="display:table;width:100%"><div style="display:table-cell;border:1pt solid">cell</div>looseAfterCell</div>
+    <div style="display:table-row">rowOnlyText</div><div style="display:table-cell">lonelyCellText</div>
+    <div style="display:grid">plainGridText</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    for w in ["spanTableText", "divTableText", "inlineGridText", "inlineTableText", "looseAfterCell", "rowOnlyText", "lonelyCellText", "plainGridText"] {
+        assert lt_has_text(lo, w)
+    }
+}
 
+test "layout anonymous table cell sits beside real cells and the table shrinks to its content" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <div id="t" style="display:table;background:#eee"><div id="c" style="display:table-cell">CellOne</div>LooseTwo</div>
+    <div id="s" style="display:table;background:#eee">ShortText</div>
+    <div id="w" style="display:table;width:300pt">WideTable</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let t = lt_must_id(lo, "t")
+    let c = lt_must_id(lo, "c")
+    let loose = lt_run_with(lo, "LooseTwo")
+    let one = lt_run_with(lo, "CellOne")
+    // Same anonymous row: one line, the loose text right of the real cell.
+    assert lt_approx(loose.y, one.y, 0.5)
+    assert loose.x >= c.rect.x + c.rect.w - 0.5
+    // Shrink-to-fit: the table is as wide as its two cells, not the 500pt line.
+    assert t.rect.w < 250.0
+    assert lt_approx(t.rect.w, c.rect.w + loose.width, 1.0)
+    let s = lt_must_id(lo, "s")
+    let short = lt_run_with(lo, "ShortText")
+    assert lt_approx(s.rect.w, short.width, 1.0)
+    let w = lt_must_id(lo, "w")
+    assert lt_approx(w.rect.w, 300.0, 0.5)
+}
 
+test "layout stray table cells and rows get an anonymous table" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <div>lead <span id="a" style="display:table-cell">StrayA</span><span id="b" style="display:table-cell">StrayB</span> tail</div>
+    <div id="r1" style="display:table-row"><span style="display:table-cell">RowOne</span></div><div id="r2" style="display:table-row"><span style="display:table-cell">RowTwo</span></div>
+    <div style="display:table"><div style="display:table-row">rowLoose <span id="rc" style="display:table-cell">RowCell</span></div></div>
+    <div style="display:table"><div style="display:table-row-group">groupLoose<div style="display:table-row"><div style="display:table-cell">GroupCell</div></div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let a = lt_must_id(lo, "a")
+    let b = lt_must_id(lo, "b")
+    // Consecutive stray cells share one anonymous row: side by side.
+    assert lt_approx(a.rect.y, b.rect.y, 0.5)
+    assert b.rect.x >= a.rect.x + a.rect.w - 0.5
+    // The anonymous table is a block: "lead" is on a line above it, "tail" below.
+    assert lt_run_with(lo, "lead").y < a.rect.y + 0.5
+    assert lt_run_with(lo, "tail").y > a.rect.y + a.rect.h - 0.5
+    // Consecutive stray rows share one anonymous table: stacked.
+    assert lt_run_with(lo, "RowTwo").y > lt_run_with(lo, "RowOne").y + 1.0
+    // Text in a row becomes an anonymous cell next to the real one.
+    let rl = lt_run_with(lo, "rowLoose")
+    let rc = lt_must_id(lo, "rc")
+    assert lt_approx(lt_run_with(lo, "RowCell").y, rl.y, 0.5)
+    assert rc.rect.x >= rl.x + rl.width - 0.5
+    // Text in a row group becomes an anonymous row above the real row.
+    assert lt_run_with(lo, "GroupCell").y > lt_run_with(lo, "groupLoose").y + 1.0
+}
 
+test "layout text directly in a grid container becomes anonymous grid items" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <div style="display:grid;grid-template-columns:100pt 100pt">gridFirst <span id="gs">GridSpan</span> gridLast</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let first = lt_run_with(lo, "gridFirst")
+    let gs = lt_must_id(lo, "gs")
+    let last = lt_run_with(lo, "gridLast")
+    assert lt_approx(first.x, 0.0, 0.5)
+    assert lt_approx(gs.rect.x, 100.0, 0.5)
+    // Third item: second row, first column.
+    assert lt_approx(last.x, 0.0, 0.5)
+    assert last.y > first.y + 1.0
+}
 
+test "layout anonymous flex item text drops its collapsible edge spaces" {
+    let lo_a = lt_run_layout("<html><body style=\"margin:0\"><div style=\"display:flex\">flex text <span id=\"s\">S</span></div></body></html>", 500.0, 800.0)
+    let lo_b = lt_run_layout("<html><body style=\"margin:0\"><div style=\"display:flex\">flex text<span id=\"s\">S</span></div></body></html>", 500.0, 800.0)
+    assert lt_approx(lt_must_id(lo_a, "s").rect.x, lt_must_id(lo_b, "s").rect.x, 0.01)
+}
 
+test "layout inline table grid and flex sit on their first baseline" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <p>tblA <span style="display:inline-table"><span style="display:table-row"><span style="display:table-cell">tblR1</span></span><span style="display:table-row"><span style="display:table-cell">tblR2</span></span></span> tblZ</p>
+    <p>grdA <span style="display:inline-grid;grid-template-columns:30pt"><span>grdR1</span><span>grdR2</span></span> grdZ</p>
+    <p>flxA <span style="display:inline-flex;flex-direction:column"><span>flxR1</span><span>flxR2</span></span> flxZ</p>
+    <p>blkA <span style="display:inline-block">blkR1<br>blkR2</span> blkZ</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    for p in ["tbl", "grd", "flx"] {
+        let a = lt_run_with(lo, "${p}A")
+        let r1 = lt_run_with(lo, "${p}R1")
+        let r2 = lt_run_with(lo, "${p}R2")
+        assert lt_approx(a.y, r1.y, 0.5)
+        assert r2.y > a.y + 1.0
+    }
+    // An inline-block keeps its last baseline.
+    assert lt_approx(lt_run_with(lo, "blkA").y, lt_run_with(lo, "blkR2").y, 0.5)
+}
 
+test "layout shrink-to-fit width of a table counts every cell of a row" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <div id="f" style="float:left"><div id="t" style="display:table;border-spacing:5pt"><div id="c1" style="display:table-cell">Left words</div><div id="c2" style="display:table-cell">Right words</div></div></div>
+    <div style="clear:both"><div style="display:table"><div id="ref" style="display:table-cell">One</div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let c1 = lt_must_id(lo, "c1")
+    let c2 = lt_must_id(lo, "c2")
+    let t = lt_must_id(lo, "t")
+    let f = lt_must_id(lo, "f")
+    // Neither cell wraps: each is one line high, like a one-word cell.
+    let ref_h = lt_must_id(lo, "ref").rect.h
+    assert lt_approx(c1.rect.h, ref_h, 0.5)
+    assert lt_approx(c2.rect.h, ref_h, 0.5)
+    assert lt_approx(t.rect.w, c1.rect.w + c2.rect.w + 15.0, 1.0)
+    assert lt_approx(f.rect.w, t.rect.w, 1.0)
+}
 
+test "layout before and after of table grid and flex containers are drawn once" {
+    let html = """
+    <html><head><style>body{margin:0;counter-reset:n}
+    .a::before{content:"PreB"}.a::after{content:"PostA"}
+    .f::before{counter-increment:n;content:"Num" counter(n) " "}
+    .d::before{content:attr(data-x)}
+    </style></head><body>
+    <div class="a" style="display:table">tableText</div>
+    <div class="a" style="display:grid;grid-template-columns:100pt 100pt 100pt">gridText</div>
+    <div class="a" style="display:flex">flexText</div>
+    <div class="f" style="display:flex">one</div>
+    <div class="f" style="display:flex">two</div>
+    <div class="d" data-x="FromAttr" style="display:flex">x</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let runs: Vec<TextRun> = []
+    lt_collect_runs(lo.root, lo, mut runs)
+    let pre_ys: Vec<f64> = []
+    let pre_xs: Vec<f64> = []
+    for i in 0..runs.len() {
+        if runs[i].text.contains("PreB") {
+            pre_ys.push(runs[i].y)
+            pre_xs.push(runs[i].x)
+        }
+    }
+    assert pre_ys.len() == 3u64
+    // Table: the ::before shares the anonymous cell line with the text, then the ::after.
+    let tt = lt_run_with(lo, "tableText")
+    assert lt_approx(pre_ys[0], tt.y, 0.5)
+    assert pre_xs[0] <= tt.x
+    // Grid: ::before, text and ::after are three items in three columns.
+    let gt = lt_run_with(lo, "gridText")
+    assert lt_approx(pre_ys[1], gt.y, 0.5)
+    assert lt_approx(gt.x, 100.0, 0.5)
+    // Flex: three items on one line.
+    let ft = lt_run_with(lo, "flexText")
+    assert lt_approx(pre_ys[2], ft.y, 0.5)
+    assert pre_xs[2] < ft.x
+    let post_count: u64 = 0
+    for i in 0..runs.len() {
+        if runs[i].text.contains("PostA") {
+            post_count = post_count + 1u64
+        }
+    }
+    assert post_count == 3u64
+    // The ::before counter-increment runs once per element.
+    assert lt_has_text(lo, "Num1")
+    assert lt_has_text(lo, "Num2")
+    assert !lt_has_text(lo, "Num3")
+    // attr() reads the element the pseudo-element belongs to.
+    assert lt_has_text(lo, "FromAttr")
+}
+
+test "layout inline grid and column flex shrink to their content" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <p>a <span id="g" style="display:inline-grid;grid-template-columns:30pt 30pt;column-gap:4pt"><span>x</span><span>y</span><span>z</span></span> b</p>
+    <p>a <span id="h" style="display:inline-grid;grid-template-columns:auto auto;column-gap:6pt"><span>wide item</span><span>qz</span></span> b</p>
+    <p>a <span id="f" style="display:inline-flex;flex-direction:column"><span>top</span><span>bottomword</span></span> b</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "g").rect.w, 64.0, 0.5)
+    let wide = lt_run_with(lo, "wide item")
+    let qz = lt_run_with(lo, "qz")
+    assert lt_approx(lt_must_id(lo, "h").rect.w, wide.width + 6.0 + qz.width, 1.0)
+    assert lt_approx(lt_must_id(lo, "f").rect.w, lt_run_with(lo, "bottomword").width, 1.0)
+}
+
+test "layout capitalize keeps the word open across inline elements" {
+    let html = """
+    <html><body><p id="p" style="text-transform: capitalize"><span>foo</span><b>bar</b> <i>x.</i><span>y</span></p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let texts: Vec<str> = []
+    lt_collect_texts(lt_must_id(lo, "p"), lo, mut texts)
+    let all = ""
+    for t in texts { all.push(t) }
+    assert all.contains("Foo") && all.contains("bar") && !all.contains("Bar")
+    assert all.contains("X.") && all.contains("Y")
+}
+
+test "layout text-overflow ellipsis keeps every character that fits before U+2026" {
+    // Helvetica 10pt: V 6.67 e 5.56 r 3.33 y 5.0, ellipsis 10.0 -> 30pt for the text in 40pt
+    let html = """
+    <html><body><div id="e" style="width: 40pt; font: 10pt Helvetica; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Veryyyyyyy</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let texts: Vec<str> = []
+    lt_collect_texts(lt_must_id(lo, "e"), lo, mut texts)
+    assert texts.len() == 1u64
+    assert texts[0] == "Veryy\u{2026}"
+}
+
+priv fn lt_runs_width(b: LayoutBox, lo: LayoutOutput) -> f64 {
+    let w = 0.0
+    for r in lt_runs(b, lo) { w = w + r.width }
+    for c in b.children { w = w + lt_runs_width(c, lo) }
+    w
+}
+
+test "layout word-spacing widens spaces in measured and drawn runs" {
+    let html = """
+    <html><body style="font: 10pt Helvetica"><p id="a">aa bb cc dd</p><p id="b" style="word-spacing: 5pt">aa bb cc dd</p><div id="c" style="display: inline-block; word-spacing: 5pt">aa bb</div><div id="d" style="display: inline-block">aa bb</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let wa = lt_runs_width(lt_must_id(lo, "a"), lo)
+    let wb = lt_runs_width(lt_must_id(lo, "b"), lo)
+    assert std.f64.abs(wb - wa - 15.0) < 0.01
+    // shrink-to-fit (intrinsic) width includes it too
+    assert std.f64.abs(lt_must_id(lo, "c").rect.w - lt_must_id(lo, "d").rect.w - 5.0) < 0.01
+}
+
+priv fn lt_doc_right(html: str) -> f64 {
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    document_overflow_right(lo.root, lo.style_pool, lo.edge_pool, lo.run_pool)
+}
+
+test "document overflow right counts what Chrome's print shrink-to-fit counts" {
+    let pre = "<html><head><style>body{margin:0} div{height:10pt}</style></head><body>"
+    // Content that fits: the page area width.
+    assert lt_approx(lt_doc_right("$pre<p>short text</p></body></html>"), 500.0, 0.01)
+    // A wide box, after the body's left margin (the paginator adds that margin).
+    assert lt_approx(lt_doc_right("<html><head><style>body{margin:0 0 0 6pt}</style></head><body><div style=\"width:700pt;height:5pt\"></div></body></html>"), 706.0, 0.01)
+    // Absolute boxes, relative offsets and transforms count.
+    assert lt_approx(lt_doc_right("$pre<div style=\"position:relative\"><div style=\"position:absolute;left:600pt;width:50pt\"></div></div></body></html>"), 650.0, 0.01)
+    assert lt_approx(lt_doc_right("$pre<div style=\"width:400pt;position:relative;left:300pt\"></div></body></html>"), 700.0, 0.01)
+    assert lt_approx(lt_doc_right("$pre<div style=\"width:400pt;transform:translateX(200pt)\"></div></body></html>"), 600.0, 0.01)
+    // An unbreakable line of text overflowing its block counts.
+    assert lt_doc_right("$pre<p style=\"white-space:nowrap\">a very long line of text that does not wrap at all and runs on and on past the right edge of the page, much further than the page is wide</p></body></html>") > 550.0
+    // Clipped overflow, fixed boxes, right margins and left overflow do not.
+    assert lt_approx(lt_doc_right("$pre<div style=\"overflow:hidden\"><div style=\"width:900pt\"></div></div></body></html>"), 500.0, 0.01)
+    assert lt_approx(lt_doc_right("$pre<div style=\"position:fixed;left:600pt;width:50pt\"></div></body></html>"), 500.0, 0.01)
+    assert lt_approx(lt_doc_right("$pre<div style=\"width:400pt;margin-right:300pt\"></div></body></html>"), 500.0, 0.01)
+    assert lt_approx(lt_doc_right("$pre<div style=\"width:600pt;margin-left:-300pt\"></div></body></html>"), 500.0, 0.01)
+}
+
+// ============================================================================
+// Floats, clearance and margins (CSS 2.1 §9.5.2), as Chrome prints them
+// ============================================================================
+
+test "layout cleared block border edge sits at the float bottom without its margin" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #f { float: left; width: 100pt; height: 80pt; }
+      p { margin: 0 0 12pt; height: 10pt; }
+      #c { clear: both; margin-top: 12pt; }
+    </style></head><body>
+      <div id="f"></div><p id="p1"></p><p id="c"></p><p id="d"></p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let f = lt_must_id(lo, "f")
+    let c = lt_must_id(lo, "c")
+    let d = lt_must_id(lo, "d")
+    assert lt_approx(f.rect.y, 0.0, 0.1)
+    // hypothetical position 10 + 12 = 22 is above the float: clearance puts
+    // the border edge at the float's bottom, 80, not 80 + 12.
+    assert lt_approx(c.rect.y, 80.0, 0.1)
+    assert lt_approx(d.rect.y, 102.0, 0.1)
+}
+
+test "layout clear with a top margin already past the float adds no clearance" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #a { height: 10pt; }
+      #f { float: left; width: 50pt; height: 20pt; }
+      #c { clear: left; margin-top: 40pt; height: 10pt; }
+    </style></head><body>
+      <div id="a"></div><div id="f"></div><div id="c"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // float bottom 30 is above the hypothetical position 10 + 40 = 50
+    assert lt_approx(lt_must_id(lo, "c").rect.y, 50.0, 0.1)
+}
+
+test "layout float sits below the previous block's bottom margin" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #a { height: 10pt; margin-bottom: 20pt; }
+      #f { float: left; width: 50pt; height: 10pt; }
+      #b { margin-top: 5pt; margin-left: 60pt; height: 10pt; }
+      #g { float: left; width: 50pt; height: 10pt; }
+      #e { margin-top: 30pt; height: 10pt; }
+    </style></head><body>
+      <div id="a"></div><div id="f"></div><div id="b"></div><div id="g"></div><div id="e"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "f").rect.y, 30.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.y, 30.0, 0.1)
+    // Chrome's margin strut: the float takes the margins before it (b's
+    // bottom margin is 0), not the 30pt top margin of the block after it.
+    assert lt_approx(lt_must_id(lo, "g").rect.y, 40.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e").rect.y, 70.0, 0.1)
+}
+
+test "layout leading float does not stop the parent and first child margins collapsing" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #pad { padding-top: 1pt; }
+      #w { margin-top: 10pt; }
+      #f { float: left; width: 20pt; height: 5pt; }
+      #i { margin-top: 30pt; height: 10pt; }
+    </style></head><body>
+      <div id="pad"><div id="w"><div id="f"></div><div id="i"></div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // w's 10pt and i's 30pt top margins collapse into one 30pt margin above w
+    assert lt_approx(lt_must_id(lo, "w").rect.y, 31.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "i").rect.y, 31.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f").rect.y, 31.0, 0.1)
+}
+
+test "layout float before body's first block sits level with that block" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #f { float: left; width: 20pt; height: 5pt; }
+      #p { margin-top: 12pt; height: 10pt; }
+    </style></head><body><div id="f"></div><div id="p"></div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "p").rect.y, 12.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f").rect.y, 12.0, 0.1)
+}
+
+test "layout clearfix after pseudo-element makes the parent contain its floats" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .cf::after { content: ""; display: table; clear: both; }
+      .fl { float: left; width: 50pt; height: 60pt; }
+      #after { height: 10pt; }
+    </style></head><body>
+      <div id="row" class="cf"><div class="fl"></div><div class="fl" style="height: 70pt"></div></div>
+      <div id="after"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "row").rect.h, 70.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "after").rect.y, 70.0, 0.1)
+}
+
+// ============================================================================
+// position: sticky (offsets as printed with every scroller at its start)
+// ============================================================================
+
+test "layout sticky top offset against the viewport is limited by its containing block" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .s { position: sticky; height: 30pt; width: 50pt; }
+    </style></head><body>
+      <div id="s1" class="s" style="top: 20pt"></div>
+      <div id="box" style="height: 40pt"><div id="s2" class="s" style="top: 100pt; left: 15pt"></div></div>
+      <div id="far" style="height: 50pt"><div id="s3" class="s" style="top: 20pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "s1").rect.y, 20.0, 0.1)
+    // s2's static top 30 wants to move to 100, but only 10 fits in its 40pt parent;
+    // left: 15pt moves it right
+    let box = lt_must_id(lo, "box")
+    let s2 = lt_must_id(lo, "s2")
+    assert lt_approx(s2.rect.y, box.rect.y + 10.0, 0.1)
+    assert lt_approx(s2.rect.x, 15.0, 0.1)
+    // already below 20pt: not moved
+    assert lt_approx(lt_must_id(lo, "s3").rect.y, lt_must_id(lo, "far").rect.y, 0.1)
+}
+
+test "layout sticky inside a scroll container uses its content box and bottom" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .sc { height: 100pt; overflow: hidden; padding-top: 10pt; }
+      .s { position: sticky; height: 20pt; }
+    </style></head><body>
+      <div id="sc1" class="sc"><div id="t" class="s" style="top: 30pt"></div></div>
+      <div id="sc2" class="sc" style="padding-top: 0"><div style="height: 150pt"></div><div id="b" class="s" style="bottom: 10pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let sc1 = lt_must_id(lo, "sc1")
+    assert lt_approx(lt_must_id(lo, "t").rect.y, sc1.rect.y + 10.0 + 30.0, 0.1)
+    let sc2 = lt_must_id(lo, "sc2")
+    // pulled up from 150 so its bottom is 10pt above the scrollport's bottom
+    assert lt_approx(lt_must_id(lo, "b").rect.y, sc2.rect.y + 100.0 - 10.0 - 20.0, 0.1)
+}
+
+// ============================================================================
+// Flexbox sizing (CSS Flexbox §4.5, §9.2, §9.7)
+// ============================================================================
+
+test "layout flex item min-width auto keeps its min-content width" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .r { display: flex; width: 200pt; }
+      .w { display: inline-block; width: 150pt; height: 10pt; }
+    </style></head><body>
+      <div class="r"><div id="a"><span class="w"></span></div><div id="b" style="width: 150pt"></div></div>
+      <div class="r"><div id="c" style="min-width: 0"><span class="w"></span></div><div id="d" style="width: 150pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // a cannot go below its 150pt content, b (empty) takes all the shrinking
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 50.0, 0.1)
+    // min-width: 0 lets c shrink with b in proportion to their base sizes
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, 100.0, 0.1)
+}
+
+test "layout flex shrink is scaled by flex base size and a set width is not a minimum" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .r { display: flex; width: 200pt; }
+      .w { display: inline-block; width: 150pt; height: 10pt; }
+    </style></head><body>
+      <div class="r"><div id="a" style="width: 300pt"></div><div id="b" style="width: 100pt"></div></div>
+      <div class="r"><div id="c" style="width: 100pt; flex-shrink: 3"></div><div id="d" style="width: 200pt"></div></div>
+      <div class="r"><div id="e"><span class="w"></span> <span class="w"></span></div><div id="g" style="min-width: 0"><span class="w" style="width: 100pt"></span></div></div>
+      <div class="r"><div id="h" style="width: 100pt; padding-left: 100pt"></div><div id="k" style="width: 200pt"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // 200pt too much: 300 * 200/400 and 100 * 200/400 come off
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 50.0, 0.1)
+    // weights 3 * 100 and 1 * 200: c loses 60, d loses 40
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 40.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, 160.0, 0.1)
+    // e's base size is its max-content width (300pt and a space), wider than
+    // the container, not the container width: e ~150, g ~50 (was 133 / 67)
+    let e = lt_must_id(lo, "e")
+    let g = lt_must_id(lo, "g")
+    assert e.rect.w > 148.0 && e.rect.w < 153.0
+    assert lt_approx(e.rect.w + g.rect.w, 200.0, 0.1)
+    // shrinking is weighted by the inner (content-box) base size: 100 vs 200,
+    // so h loses 66.7 and k 133.3 (padding does not count)
+    assert lt_approx(lt_must_id(lo, "h").rect.w, 133.33, 0.1)
+    assert lt_approx(lt_must_id(lo, "k").rect.w, 66.67, 0.1)
+}
+
+test "layout flex 1 grows from a zero basis but not below min-content" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .r { display: flex; width: 300pt; }
+      .r > div { flex: 1; }
+      .w { display: inline-block; width: 150pt; height: 10pt; }
+    </style></head><body>
+      <div class="r"><div id="a"></div><div id="b"></div><div id="c"></div></div>
+      <div class="r"><div id="d"></div><div id="e"><span class="w"></span></div><div id="f"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e").rect.w, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, 75.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "f").rect.w, 75.0, 0.1)
+}
+
+test "layout column flex item min-height auto keeps its content height" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .col { display: flex; flex-direction: column; width: 100pt; height: 100pt; }
+      .tall { display: block; height: 60pt; }
+    </style></head><body>
+      <div class="col"><div id="a"><span class="tall"></span></div><div id="b" style="height: 80pt"></div></div>
+      <div style="display: flex; flex-direction: column; width: 100pt"><div id="c" style="flex: 1"><span class="tall"></span></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // a cannot shrink below its 60pt content; b has no content and takes the rest
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 60.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.h, 40.0, 0.1)
+    // flex: 1 (basis 0) in an auto-height column is still as tall as its content
+    assert lt_approx(lt_must_id(lo, "c").rect.h, 60.0, 0.1)
+}
+
+// First MoveTo point of a box's first vector marker path (a disc bullet starts at (cx + r, cy))
+priv fn lt_first_svg_move(b: LayoutBox, lo: LayoutOutput) -> Option<(f64, f64)> {
+    if b.extra_id == BOX_EXTRA_NONE || b.extra_id.to_u64() >= lo.extras.len() {
+        return .None
+    }
+    let cmds = lo.extras[b.extra_id.to_u64()].svg_commands
+    for i in 0..cmds.len() {
+        if cmds[i] is DrawCommand.DrawPath { path } {
+            if !path.ops.is_empty() {
+                if path.ops[0] is PathOp.MoveTo { x, y } {
+                    return .Some((x, y))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lt_all_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_all_runs(b.children[i], lo, mut out)
+    }
+}
+
+test "layout rtl list indents on the right and puts outside markers right of the text" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      #wrap { width: 300pt; }
+    </style></head><body><div id="wrap" dir="rtl">
+      <ul id="ul"><li id="u1">Alef</li></ul>
+      <ol id="ol"><li id="o1">Bet</li><li id="o2">Gimel</li></ol>
+      <dl><dt>T</dt><dd id="dd">Def</dd></dl>
+    </div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // UA `padding-inline-start: 40px` is on the right in RTL: the item spans 0..270pt
+    let u1 = lt_must_id(lo, "u1")
+    let u1_cr = box_content_rect(u1, lo.edge_pool, lo.extras.view_of())
+    assert lt_approx(u1_cr.x, 0.0, 0.2)
+    assert lt_approx(u1_cr.x + u1_cr.w, 270.0, 0.2)
+    // The disc sits right of the content box (svg coordinates are relative to the content box)
+    let .Some((bx, _by)) = lt_first_svg_move(u1, lo) else {
+        assert false
+        return
+    }
+    assert bx > u1_cr.w + 4.0
+    assert bx < u1_cr.w + 15.0
+    // The text is right-aligned against the content edge
+    let u1_runs: Vec<TextRun> = []
+    lt_all_runs(u1, lo, mut u1_runs)
+    assert !u1_runs.is_empty()
+    assert u1_runs[0].x > 200.0
+    // A counter marker reads " .1" (RTL order) and starts at the content's right edge
+    let o2 = lt_must_id(lo, "o2")
+    let o2_cr = box_content_rect(o2, lo.edge_pool, lo.extras.view_of())
+    // The marker is the last run of the item box itself
+    let o2_own = lt_runs(o2, lo)
+    assert !o2_own.is_empty()
+    let o2_mk = o2_own[o2_own.len() - 1u64]
+    assert lo.run_pool.run_text_at(o2.run_start.to_u64() + o2_own.len() - 1u64).trim() == ".2"
+    assert lt_approx(o2_mk.x, o2_cr.x + o2_cr.w, 0.2)
+    // UA `dd { margin-inline-start: 40px }` is on the right too
+    let dd = lt_must_id(lo, "dd")
+    assert lt_approx(dd.rect.x, 0.0, 0.2)
+    assert lt_approx(dd.rect.x + dd.rect.w, 270.0, 0.2)
+}
+
+test "layout list inside marker reserves first line space in ltr and rtl" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      ul, ol { list-style-position: inside; padding: 0; margin: 0; width: 150pt; }
+    </style></head><body>
+      <ul><li id="l1">one two three four five six seven eight nine ten eleven twelve</li></ul>
+      <ol dir="rtl"><li id="r1">one two three four five six seven eight nine ten eleven twelve</li></ol>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // LTR: the first line starts after the marker box (bullet + 2px - 1px + 1em = 17px), wrapped lines at 0
+    let l1 = lt_must_id(lo, "l1")
+    assert l1.children.len() >= 2u64
+    let l1_a = lt_runs(l1.children[0], lo)
+    let l1_b = lt_runs(l1.children[1], lo)
+    assert !l1_a.is_empty() && !l1_b.is_empty()
+    assert l1_a[0].x > 10.0
+    assert lt_approx(l1_b[0].x, 0.0, 0.2)
+    // Every line fits the 150pt content box (the marker width was taken from the first line)
+    for li in 0..l1.children.len() {
+        let rr = lt_runs(l1.children[li], lo)
+        for k in 0..rr.len() { assert rr[k].x + rr[k].width <= 150.5 }
+    }
+    // The bullet is drawn at the start of the line, left of the text
+    let .Some((lbx, _lby)) = lt_first_svg_move(l1, lo) else {
+        assert false
+        return
+    }
+    assert lbx < l1_a[0].x
+    // RTL: the first line ends before the marker on the right; the marker " .1" sits right of it
+    let r1 = lt_must_id(lo, "r1")
+    assert r1.children.len() >= 2u64
+    let r1_a = lt_runs(r1.children[0], lo)
+    assert !r1_a.is_empty()
+    let r1_end = 0.0
+    for k in 0..r1_a.len() { r1_end = std.f64.max(r1_end, r1_a[k].x + r1_a[k].width) }
+    assert r1_end < 140.0
+    let r1_own = lt_runs(r1, lo)
+    assert !r1_own.is_empty()
+    assert lo.run_pool.run_text_at(r1.run_start.to_u64() + r1_own.len() - 1u64).trim() == ".1"
+    let mk = r1_own[r1_own.len() - 1u64]
+    assert mk.x >= r1_end - 0.2
+    assert mk.x + mk.width <= 150.5
+}
+
+test "layout list marker sits on the first line baseline when the line is taller" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+    </style></head><body>
+      <ol><li id="t1">small <span style="font-size:36px">BIG</span></li></ol>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let t1 = lt_must_id(lo, "t1")
+    let own = lt_runs(t1, lo)
+    assert !own.is_empty() && !t1.children.is_empty()
+    let line = lt_runs(t1.children[0], lo)
+    assert !line.is_empty()
+    // The marker run (the item's own last run) shares the baseline of the line's text runs
+    let mk = own[own.len() - 1u64]
+    assert lt_approx(mk.y, line[0].y, 0.05)
+}
+
+test "layout rtl containing block puts fixed-width blocks tables and abs boxes on the right" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      #rc { width: 300pt; position: relative; height: 200pt; }
+      #lc { width: 300pt; }
+    </style></head><body>
+      <div id="rc" dir="rtl">
+        <div id="fw" style="width:100pt">A</div>
+        <div id="mr" style="width:100pt;margin-right:20pt">B</div>
+        <div id="ml" style="width:100pt;margin-left:auto;margin-right:auto">C</div>
+        <div id="lt" dir="ltr" style="width:100pt">D</div>
+        <table id="tb" style="width:120pt"><tr><td>E</td></tr></table>
+        <div id="ab" style="position:absolute;width:50pt;height:10pt"></div>
+        <div id="ab2" style="position:absolute;width:50pt;height:10pt;left:10pt;right:10pt"></div>
+      </div>
+      <div id="lc"><div id="rl" dir="rtl" style="width:100pt">F</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Over-constrained margins: in an RTL containing block margin-left gives way (CSS 2.1 §10.3.3)
+    let fw = lt_must_id(lo, "fw")
+    assert lt_approx(fw.rect.x, 200.0, 0.2)
+    let mr = lt_must_id(lo, "mr")
+    assert lt_approx(mr.rect.x, 180.0, 0.2)
+    // auto margins still center
+    let ml = lt_must_id(lo, "ml")
+    assert lt_approx(ml.rect.x, 100.0, 0.2)
+    // it is the containing block's direction that counts, not the box's own
+    let lt = lt_must_id(lo, "lt")
+    assert lt_approx(lt.rect.x, 200.0, 0.2)
+    let rl = lt_must_id(lo, "rl")
+    assert lt_approx(rl.rect.x, 0.0, 0.2)
+    let tb = lt_must_id(lo, "tb")
+    assert lt_approx(tb.rect.x + tb.rect.w, 300.0, 0.3)
+    // An absolute box with left/right auto goes to the inline-start (right) edge in RTL, and with
+    // left, width and right all set, `left` gives way
+    let ab = lt_must_id(lo, "ab")
+    assert lt_approx(ab.rect.x, 250.0, 0.2)
+    let ab2 = lt_must_id(lo, "ab2")
+    assert lt_approx(ab2.rect.x, 240.0, 0.2)
+}
+
+test "layout rtl flex column cross axis and grid track origin start from the right" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      .c { width: 300pt; direction: rtl; }
+      .i { width: 50pt; height: 10pt; }
+    </style></head><body>
+      <div class="c" style="display:flex;flex-direction:column;align-items:flex-start">
+        <div id="fs" class="i"></div>
+        <div id="fe" class="i" style="align-self:flex-end"></div>
+        <div id="fml" class="i" style="align-self:flex-start;margin-left:auto;margin-right:10pt"></div>
+      </div>
+      <div class="c" style="display:grid;grid-template-columns:100pt 100pt">
+        <div id="g1" style="height:10pt"></div>
+        <div id="g2" style="height:10pt"></div>
+      </div>
+      <div class="c" style="display:grid;grid-template-columns:100pt 100pt;justify-items:start">
+        <div id="j1" class="i"></div>
+        <div id="j2" class="i" style="justify-self:end"></div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Column flex: flex-start is the right edge in RTL, flex-end the left
+    assert lt_approx(lt_must_id(lo, "fs").rect.x, 250.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "fe").rect.x, 0.0, 0.2)
+    // margin-left:auto pushes it to the right; its margin-right keeps 10pt from the edge
+    assert lt_approx(lt_must_id(lo, "fml").rect.x, 240.0, 0.2)
+    // Grid: column 1 starts at the right edge, the free 100pt stay on the left
+    assert lt_approx(lt_must_id(lo, "g1").rect.x, 200.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g2").rect.x, 100.0, 0.2)
+    // justify-self start = right side of the area, end = left side
+    assert lt_approx(lt_must_id(lo, "j1").rect.x, 250.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "j2").rect.x, 100.0, 0.2)
+}
+
+// x of the first run (in a box subtree) whose text contains `needle`
+priv fn lt_run_x_with(b: LayoutBox, lo: LayoutOutput, needle: str) -> Option<f64> {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        if lo.run_pool.run_text_at(rs + ri).contains(needle) {
+            return .Some(lo.run_pool.materialize(rs + ri).x)
+        }
+    }
+    for i in 0..b.children.len() {
+        if lt_run_x_with(b.children[i], lo, needle) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+test "layout span with dir attribute isolates its rtl content inside an ltr paragraph" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+    </style></head><body>
+      <p id="p">Date: <span dir="rtl">2026 תאריך</span> ok</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let p = lt_must_id(lo, "p")
+    let .Some(num_x) = lt_run_x_with(p, lo, "2026") else {
+        assert false
+        return
+    }
+    let .Some(ok_x) = lt_run_x_with(p, lo, "ok") else {
+        assert false
+        return
+    }
+    let .Some(heb_x) = lt_run_x_with(p, lo, "ת") else {
+        assert false
+        return
+    }
+    // RTL isolate: the number (logically first) is drawn right of the Hebrew word, both before "ok"
+    assert num_x > heb_x
+    assert ok_x > num_x
+}
+
+test "layout rtl inline box padding sits on its visual ends and inner fragment sides stay open" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      .k { padding: 0 10pt 0 2pt; border: 1pt solid #c90; background: #ff0; }
+    </style></head><body>
+      <p id="p" dir="rtl"><span class="k">abc שלום עולם</span> x</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let p = lt_must_id(lo, "p")
+    assert !p.children.is_empty()
+    let line = p.children[0]
+    // The span's fragments (one per run) in visual order
+    let xs: Vec<f64> = []
+    let lefts: Vec<f64> = []
+    let rights: Vec<f64> = []
+    let minx = 1.0e9
+    let maxx = -1.0e9
+    for i in 0..line.children.len() {
+        let c = line.children[i]
+        if c.kind != BoxKind.Inline { continue }
+        let e = lo.edge_pool.edges[c.edges_id.to_u64()]
+        xs.push(c.rect.x)
+        lefts.push(e.padding.left + e.border.left)
+        rights.push(e.padding.right + e.border.right)
+        minx = std.f64.min(minx, c.rect.x)
+        maxx = std.f64.max(maxx, c.rect.x + c.rect.w)
+    }
+    assert xs.len() >= 2u64
+    // Exactly one fragment owns the left side (2pt + border) and one the right side (10pt + border)
+    let n_l: u64 = 0
+    let n_r: u64 = 0
+    for i in 0..xs.len() {
+        if lefts[i] > 0.0 {
+            n_l = n_l + 1u64
+            assert lt_approx(lefts[i], 2.75, 0.3)
+            assert lt_approx(xs[i], minx, 0.05)
+        }
+        if rights[i] > 0.0 {
+            n_r = n_r + 1u64
+            assert lt_approx(rights[i], 10.75, 0.3)
+        }
+    }
+    assert n_l == 1u64
+    assert n_r == 1u64
+    // The span's right end touches the line's right edge (text-align start in RTL, then " x")
+    assert maxx < 400.0
+}
+
+test "layout rtl overflowing line is start aligned and its ellipsis goes on the left" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      div { width: 100pt; white-space: nowrap; }
+      #e { overflow: hidden; text-overflow: ellipsis; }
+    </style></head><body>
+      <div id="o" dir="rtl" style="text-align:left">אאאא בבבב גגגג דדדד הההה וווו זזזז</div>
+      <div id="e" dir="rtl">אאאא בבבב גגגג דדדד הההה וווו זזזז</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Overflow: the line's right end stays at the right edge (start), it spills out on the left
+    let o = lt_must_id(lo, "o")
+    let o_runs: Vec<TextRun> = []
+    lt_all_runs(o, lo, mut o_runs)
+    assert !o_runs.is_empty()
+    let o_min = 1.0e9
+    let o_max = -1.0e9
+    for k in 0..o_runs.len() {
+        o_min = std.f64.min(o_min, o_runs[k].x)
+        o_max = std.f64.max(o_max, o_runs[k].x + o_runs[k].width)
+    }
+    assert lt_approx(o_max, 100.0, 0.3)
+    assert o_min < 0.0
+    // Ellipsis: everything drawn stays inside the box and exactly one run carries the ellipsis
+    let e = lt_must_id(lo, "e")
+    let n_ell: u64 = 0
+    let e_texts: Vec<str> = []
+    lt_collect_texts(e, lo, mut e_texts)
+    // The ellipsis is U+2026 when the font has it (Blink), else "..."
+    for k in 0..e_texts.len() { if e_texts[k].contains("...") || e_texts[k].contains("\u{2026}") { n_ell = n_ell + 1u64 } }
+    assert n_ell == 1u64
+    let e_runs: Vec<TextRun> = []
+    lt_all_runs(e, lo, mut e_runs)
+    for k in 0..e_runs.len() {
+        if e_runs[k].width > 0.0 {
+            assert e_runs[k].x >= -0.05
+            assert e_runs[k].x + e_runs[k].width <= 100.3
+        }
+    }
+    // The first word (logically) is still whole at the right edge
+    assert lt_run_x_with(e, lo, "אאאא") is .Some(_)
+}

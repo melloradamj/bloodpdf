@@ -50,6 +50,9 @@ priv struct PageBuilder {
     content_h: f64
     margin_left_lu: f64
     raw_right_x: f64
+    // content_scale of the page: content_w / content_h are in the scaled-up
+    // layout units, content_x / content_y (the margins) are real page points.
+    scale: f64
     boxes: Vec<LayoutBox>
     string_first: Vec<(str, str)>
     string_last: Vec<(str, str)>
@@ -200,6 +203,56 @@ priv fn tan_f64(x: f64) -> f64 {
 // Page Spec Resolution
 // ============================================================================
 
+// Margin boxes inherit from the page context, which inherits from the root element
+// (CSS Paged Media 3 §3.3, §5.3): fill what a box leaves out from the root's style,
+// as Chrome does (font, size, weight, style, color, letter-spacing, text-transform,
+// direction, white-space).
+priv fn pg_inherit_margin_box(mut mb: PageMarginBox, root: ComputedStyle) -> () {
+    let set = mb.set_props
+    if (set & MB_SET_FONT_FAMILY) == 0u16 {
+        mb.font_families = root.font_family.clone()
+        mb.font_family = if root.font_family.is_empty() { "" } else { root.font_family[0].clone() }
+    }
+    if (set & MB_SET_FONT_SIZE) == 0u16 && root.font_size > 0.0 { mb.font_size = root.font_size }
+    if (set & MB_SET_FONT_WEIGHT) == 0u16 { mb.font_weight = root.font_weight }
+    if (set & MB_SET_FONT_STYLE) == 0u16 { mb.font_style = root.font_style }
+    if (set & MB_SET_COLOR) == 0u16 { mb.color = root.color }
+    if (set & MB_SET_LETTER_SPACING) == 0u16 { mb.letter_spacing = root.letter_spacing }
+    if (set & MB_SET_TEXT_TRANSFORM) == 0u16 { mb.text_transform = root.text_transform }
+    if (set & MB_SET_DIRECTION) == 0u16 { mb.direction = root.direction }
+    if (set & MB_SET_WHITE_SPACE) == 0u16 { mb.white_space = root.white_space }
+    mb.set_props = 0x1FFu16
+}
+
+priv fn pg_sheet_inherit_margin_boxes(mut sheet: Stylesheet, root: ComputedStyle) -> () {
+    for pi in 0..sheet.page_rules.len() {
+        for bi in 0..sheet.page_rules[pi].margin_boxes.len() {
+            pg_inherit_margin_box(mut sheet.page_rules[pi].margin_boxes[bi], root)
+        }
+    }
+}
+
+// Resolves margin boxes against the computed style of <html> (the root element). Called
+// once styles are computed; Paginator.new falls back to the layout root's style.
+pub fn sheet_inherit_margin_boxes_from_root(mut sheet: Stylesheet, dom: DomTree, pool: StylePool, node_style: [u32]) -> () {
+    let has_mb = for pr in sheet.page_rules {
+        if !pr.margin_boxes.is_empty() { break true }
+    } else {
+        false
+    }
+    if !has_mb {
+        return
+    }
+    let hid = dom_find_html(dom).to_u64()
+    if hid >= node_style.len() {
+        return
+    }
+    let sid = node_style[hid].to_u64()
+    if sid < pool.styles.len() {
+        pg_sheet_inherit_margin_boxes(mut sheet, pool.styles[sid])
+    }
+}
+
 priv fn pg_merge_margin_box(mut boxes: Vec<PageMarginBox>, move incoming: PageMarginBox) -> () {
     for i in 0..boxes.len() {
         if boxes[i].kind == incoming.kind {
@@ -343,9 +396,20 @@ pub fn resolve_page_content_area(
     let mb_lu = blink_layout_unit_trunc_pt(raw.margin_bottom)
     let bw_h = page_bdr_w(raw.border_left) + page_bdr_w(raw.border_right)
     let bw_v = page_bdr_w(raw.border_top) + page_bdr_w(raw.border_bottom)
-    let cw = std.f64.max(36.0, blink_ceil_px_pt(w_lu - ml_lu - mr_lu - bw_h))
-    let ch = std.f64.max(36.0, blink_ceil_px_pt(h_lu - mt_lu - mb_lu - bw_v))
+    // A shrunk document (content_scale < 1) is laid out on a page box zoomed
+    // by 1/content_scale (Blink PageContainerLayoutAlgorithm: page style with
+    // zoom = PaginationScaleFactor), whose page area is then Ceil()'d as
+    // usual; the page draws it scaled down by content_scale.
+    let zoom = 1.0 / page_content_scale(options)
+    let cw = std.f64.max(36.0, blink_ceil_px_pt((w_lu - ml_lu - mr_lu - bw_h) * zoom))
+    let ch = std.f64.max(36.0, blink_ceil_px_pt((h_lu - mt_lu - mb_lu - bw_v) * zoom))
     (cw, ch)
+}
+
+// The content scale of the pages, kept in (0, 1]; 1.0 for any value out of range.
+pub fn page_content_scale(options: RenderOptions) -> f64 {
+    let s = options.content_scale
+    if s > 0.0 && s < 1.0 { s } else { 1.0 }
 }
 
 pub fn resolve_named_page_geometry(
@@ -377,6 +441,9 @@ pub fn resolve_named_page_geometry(
         margin_right: blink_snap_px_pt(raw.margin_right)
         margin_bottom: blink_snap_px_pt(raw.margin_bottom)
         margin_left: blink_snap_px_pt(raw.margin_left)
+        raw_margin_top: raw.margin_top
+        raw_margin_bottom: raw.margin_bottom
+        raw_height: raw.height
         background: raw.background
         margin_boxes: raw.margin_boxes
         border_top: raw.border_top
@@ -405,9 +472,10 @@ priv fn new_page_builder_named(
     let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank)
     let spec = resolve_named_page_geometry(sheet, options, page_index, page_name, is_blank)
     let (content_w, content_h) = resolve_page_content_area(sheet, options, page_index, page_name, is_blank)
+    let scale = page_content_scale(options)
     if root_dir == Direction.Rtl {
         // Blink anchors RTL page content box to right edge of LayoutUnit page box minus margin_right
-        spec.margin_left = blink_layout_unit_pt(raw.width) - spec.margin_right - content_w
+        spec.margin_left = blink_layout_unit_pt(raw.width) - spec.margin_right - content_w * scale
     }
     let margin_left_lu = blink_layout_unit_trunc_pt(raw.margin_left)
     let raw_right_x = raw.width - blink_layout_unit_trunc_pt(raw.margin_right)
@@ -418,6 +486,7 @@ priv fn new_page_builder_named(
         content_h
         margin_left_lu
         raw_right_x
+        scale
         spec
         page_name: page_name.clone()
         is_blank
@@ -439,11 +508,16 @@ priv fn Paginator.new(
     move run_pool: TextRunPool,
     move extras: Vec<LayoutExtra>,
     root_dir: Direction,
+    root_sid: u64,
 ) -> Paginator {
-    let first = new_page_builder_named(sheet, options, 0u32, "", false, root_dir)
+    let own_sheet = sheet.clone()
+    if root_sid < style_pool.styles.len() {
+        pg_sheet_inherit_margin_boxes(mut own_sheet, style_pool.styles[root_sid])
+    }
+    let first = new_page_builder_named(own_sheet, options, 0u32, "", false, root_dir)
     let orig_y = first.content_y
     Paginator {
-        sheet: sheet.clone()
+        sheet: own_sheet
         options: options.clone()
         style_pool
         edge_pool
@@ -520,7 +594,7 @@ priv fn paint_page_bg(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_bg: Co
     }
     if !pb.is_blank && !canvas_bg.is_transparent() {
         cmds.push(DrawCommand.FillRect {
-            rect: Rect { x: pb.content_x, y: pb.content_y, w: pb.content_w, h: pb.content_h }
+            rect: Rect { x: pb.content_x, y: pb.content_y, w: pb.content_w * pb.scale, h: pb.content_h * pb.scale }
             radii: CornerRadii.zero()
             color: canvas_bg
         })
@@ -540,6 +614,49 @@ priv fn paint_page_bg(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_bg: Co
     }
 }
 
+// Opens the content of a shrunk page (scale < 1): the layout's page area
+// (content_w x content_h at content_x, content_y) is drawn scaled by `scale`
+// onto the real page area and cut at its left and right edges, as Chrome
+// clips page content to the page area. An unscaled page gets no commands.
+priv fn begin_page_content_scale(mut cmds: Vec<DrawCommand>, pb: PageBuilder) -> () {
+    let s = pb.scale
+    if s >= 1.0 {
+        return
+    }
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.Transform {
+        matrix: Matrix2D { a: s, b: 0.0, c: 0.0, d: s, e: pb.content_x * (1.0 - s), f: pb.content_y * (1.0 - s) }
+    })
+    // In layout units the real page spans y from content_y - content_y / s, for height / s.
+    cmds.push(DrawCommand.ClipRect {
+        rect: Rect { x: pb.content_x, y: pb.content_y - pb.content_y / s, w: pb.content_w, h: pb.spec.height / s }
+        radii: CornerRadii.zero()
+    })
+}
+
+priv fn end_page_content_scale(mut cmds: Vec<DrawCommand>, scale: f64) -> () {
+    if scale < 1.0 {
+        cmds.push(DrawCommand.RestoreState)
+    }
+}
+
+// Fixed boxes are laid out against the page area (Chrome's print viewport)
+// and repeat on every page, moved to that page's content origin (ox, oy).
+// Chrome prints page content clipped to the page area (inside the @page margins). Only the
+// left and top edges are used: content cannot scroll there, so Chrome never shows what lies
+// beyond them. Content past the right edge is shown by Chrome (it shrinks the page to fit)
+// and content past the bottom flows on to the next page, so neither side culls here.
+priv fn page_content_clip(pb: PageBuilder) -> Rect {
+    let far: f64 = 1.0e9
+    Rect { x: pb.content_x, y: pb.content_y, w: far, h: far }
+}
+
+// position: fixed boxes are laid out in page-box coordinates (they may sit in the margins), so
+// they are only culled against the sheet itself.
+priv fn page_sheet_clip(pw: f64, ph: f64) -> Rect {
+    Rect { x: 0.0, y: 0.0, w: std.f64.max(0.0, pw), h: std.f64.max(0.0, ph) }
+}
+
 priv fn paint_fixed_boxes_into(
     mut cmds: Vec<DrawCommand>,
     fixed_boxes: [LayoutBox],
@@ -549,8 +666,9 @@ priv fn paint_fixed_boxes_into(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
-    origin_x: f64,
-    origin_y: f64,
+    ox: f64,
+    oy: f64,
+    page_clip: Rect,
 ) -> () {
     if fixed_boxes.is_empty() {
         return
@@ -559,12 +677,10 @@ priv fn paint_fixed_boxes_into(
     let saved_extras = extras.len()
     for fi in 0..fixed_boxes.len() {
         let fb = clone_box_tree_pools(fixed_boxes[fi], mut run_pool, mut extras)
-        // position: fixed boxes are laid out against the page area (the viewport in print), so
-        // they sit at the page's content origin, like Chrome, not at the page box corner.
-        if std.f64.abs(origin_x) > 0.001 || std.f64.abs(origin_y) > 0.001 {
-            shift_box_tree_pools(mut fb, origin_x, origin_y, mut run_pool, mut extras)
+        if ox != 0.0 || oy != 0.0 {
+            shift_box_tree_pools(mut fb, ox, oy, mut run_pool, mut extras)
         }
-        paint_box(mut cmds, move fb, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+        paint_box(mut cmds, move fb, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
     }
     run_pool.truncate(saved_runs)
     extras.truncate(saved_extras)
@@ -587,6 +703,7 @@ priv fn is_plain_table_style(st: ComputedStyle) -> bool {
         && st.border_radius.is_zero()
         && st.background_gradient.is_none()
         && st.background_radial_gradient.is_none()
+        && st.background_conic_gradient.is_none()
         && st.overflow == Overflow.Visible
         && st.outline.width <= 0.0
 }
@@ -663,12 +780,88 @@ priv fn is_solid_vis_border(b: BorderSide) -> bool {
     b.width > 0.0 && b.style == BorderStyle.Solid && !b.color.is_transparent()
 }
 
+// text-shadow (CSS Text Decoration 3): each shadow is the run's glyphs in the shadow colour,
+// offset, painted before the text, the list's last shadow first (the first ends on top).
+// The copies are filled glyph outlines, not text, so copy-and-paste and search see the text
+// once. PDF has no blur: a blurred shadow is a filled copy with a thin stroke plus a wider,
+// fainter stroke (Gaussian sigma = blur / 2), with alphas set so a stroke's centre reaches the
+// peak a blurred stroke would (erf(w / (2*sqrt(2)*sigma)), w = 9% of the font size).
+// Runs not drawn from an embedded TrueType font keep run.shadows: the PDF writer draws those
+// copies as text marked /Artifact with an empty /ActualText.
+priv fn push_text_shadow_paths(mut cmds: Vec<DrawCommand>, mut run: TextRun, fonts: FontRegistry) -> () {
+    let go_opt = fonts.text_run_outline(run)
+    let go = if go_opt is .Some(g) { g } else { return }
+    let sc = go.scale
+    if sc <= 0.0 {
+        return
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(go.xs.len())
+    for si in 0..go.shapes.len() {
+        for gi in 0..go.xs.len() {
+            if go.shape_of[gi].to_u64() == si { order.push(gi) }
+        }
+    }
+    let n = run.shadows.len()
+    for ri in 0..n {
+        let sh = run.shadows[n - 1 - ri]
+        if sh.color.is_transparent() {
+            continue
+        }
+        let opaque = Color.rgb(sh.color.r, sh.color.g, sh.color.b)
+        let a = sh.color.alpha_f64()
+        let sigma = sh.blur * 0.5
+        let blurred = sigma >= 0.3
+        let peak = if blurred {
+            std.f64.clamp(a * shadow_erf(run.font_size * 0.09 / (2.8284271247 * sigma)), 0.0, 0.999)
+        } else {
+            a
+        }
+        let halo_a = peak * 0.4
+        let core_a = if blurred { 1.0 - (1.0 - peak) / (1.0 - halo_a) } else { a }
+        // Same colour and alpha for every copy of one shadow, so the painting order of the
+        // copies does not change the result: draw them grouped by glyph, which puts identical
+        // path bytes next to each other for the stream compressor.
+        for gi in move order.clone() {
+            let shape = go.shapes[go.shape_of[gi].to_u64()].view_of()
+            cmds.push(DrawCommand.SaveState)
+            cmds.push(DrawCommand.Transform {
+                matrix: Matrix2D { a: sc, b: 0.0, c: 0.0, d: -sc, e: go.xs[gi] + sh.offset_x, f: go.ys[gi] + sh.offset_y }
+            })
+            if blurred {
+                let halo = VectorPath.empty()
+                halo.ops = shape.to_vec()
+                halo.stroke_color = .Some(opaque)
+                halo.stroke_width = sigma * 2.5 / sc
+                halo.stroke_opacity = halo_a
+                halo.line_join = LineJoin.Round
+                halo.line_cap = LineCap.Round
+                cmds.push(DrawCommand.DrawPath { path: move halo })
+            }
+            let core = VectorPath.empty()
+            core.ops = shape.to_vec()
+            core.fill_color = .Some(opaque)
+            core.fill_opacity = core_a
+            if blurred {
+                core.stroke_color = .Some(opaque)
+                core.stroke_width = sigma / sc
+                core.stroke_opacity = core_a
+                core.line_join = LineJoin.Round
+                core.line_cap = LineCap.Round
+            }
+            cmds.push(DrawCommand.DrawPath { path: move core })
+            cmds.push(DrawCommand.RestoreState)
+        }
+    }
+    run.shadows = []
+}
+
 priv fn emit_box_runs_fast(
     mut p: Paginator,
     b: LayoutBox,
     pw: f64,
     ph: f64,
     fonts: FontRegistry,
+    page_clip: Rect,
 ) -> () {
     let rl = b.run_len.to_u64()
     if rl == 0u64 {
@@ -685,11 +878,21 @@ priv fn emit_box_runs_fast(
         } else {
             rc.y
         }
-        if !p.stream_enc.emit_pool_run_fast(p.run_pool, r_idx, ph, y_eff) {
-            let run = p.run_pool.materialize(r_idx)
-            run.y = y_eff
-            p.stream_cmds.push(DrawCommand.DrawText { run: move run })
-            p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
+        let fid = rst.font_id.to_u32()
+        let fsz = rst.font_size.to_f64()
+        let has_marks = (rst.flags & COMPACT_RUN_FLAG_HAS_Y_OFF) != 0u16
+        let (cx0, cy0, cx1, cy1) = run_conservative_ink(fonts, fid, fsz, rc.x.to_f64(), y_eff, rc.width.to_f64(), has_marks)
+        let inside = paint_clip_contains_box(page_clip, cx0, cy0, cx1, cy1)
+        if !inside || !p.stream_enc.emit_pool_run_fast(p.run_pool, r_idx, ph, y_eff) {
+            let run_full = p.run_pool.materialize(r_idx)
+            run_full.y = y_eff
+            if cull_run_to_clip(move run_full, page_clip, fonts) is .Some(run) {
+                if !run.shadows.is_empty() {
+                    push_text_shadow_paths(mut p.stream_cmds, mut run, fonts)
+                }
+                p.stream_cmds.push(DrawCommand.DrawText { run: move run })
+                p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
+            }
         }
     }
 }
@@ -707,7 +910,7 @@ priv fn extra_has_paint_content(b: LayoutBox, extras: [LayoutExtra]) -> bool {
         || ex.image_id.is_some()
         || !ex.svg_commands.is_empty()
         || ex.background_image_id.is_some()
-        || !ex.column_rule_xs.is_empty()
+        || !ex.column_rules.is_empty()
 }
 
 priv fn is_plain_text_block_fast(b: LayoutBox, style_pool: StylePool, extras: [LayoutExtra]) -> bool {
@@ -748,6 +951,7 @@ priv fn paint_plain_table_rows_batch(
     pw: f64,
     ph: f64,
     fonts: FontRegistry,
+    page_clip: Rect,
 ) -> () {
     if !p.stream_cmds.is_empty() {
         p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
@@ -779,7 +983,7 @@ priv fn paint_plain_table_rows_batch(
         for ri in start_i..end_i {
             let row = boxes[ri]
             if ci >= row.children.len() { continue }
-            emit_box_runs_fast(mut p, row.children[ci], pw, ph, fonts)
+            emit_box_runs_fast(mut p, row.children[ci], pw, ph, fonts, page_clip)
         }
     }
 
@@ -834,10 +1038,11 @@ priv fn flush_paint_one_box(
     ph: f64,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     paint_box(
         mut p.stream_cmds, move top_b, p.style_pool, p.edge_pool,
-        p.run_pool, mut p.extras, fonts, images,
+        p.run_pool, mut p.extras, fonts, images, page_clip,
     )
     if p.stream_cmds.len() >= 64u64 {
         p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
@@ -867,21 +1072,26 @@ priv fn flush_ready_pages(
         }
         let pw = p.pages[pg_u].spec.width
         let ph = p.pages[pg_u].spec.height
+        let page_clip = page_content_clip(p.pages[pg_u])
         let boxes = std.mem.take(mut p.pages[pg_u].boxes)
+        order_floats_for_paint(mut boxes, p.style_pool)
         let needs_writer = !direct_sw
             && (p.stream_fixed_needs_writer
                 || box_tree_needs_writer_objects(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32))
         p.stream_cmds.truncate(0u64)
+        let pg_scale = p.pages[pg_u].scale
         if needs_writer {
             paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
+            begin_page_content_scale(mut p.stream_cmds, p.pages[pg_u])
             paint_children_z_ordered(
                 mut p.stream_cmds, move boxes, p.style_pool, p.edge_pool,
-                p.run_pool, mut p.extras, fonts, images,
+                p.run_pool, mut p.extras, fonts, images, page_clip,
             )
+            end_page_content_scale(mut p.stream_cmds, pg_scale)
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
-                p.pages[pg_u].content_x, p.pages[pg_u].content_y,
+                p.pages[pg_u].content_x, p.pages[pg_u].content_y, page_sheet_clip(pw, ph),
             )
             let fb_cmds = std.mem.take(mut p.stream_cmds)
             p.stream_pages[pg_u] = .Some(CompressedPage {
@@ -898,6 +1108,7 @@ priv fn flush_ready_pages(
         } else {
             p.stream_enc.begin_page(fonts)
             paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
+            begin_page_content_scale(mut p.stream_cmds, p.pages[pg_u])
             let n_top = boxes.len()
             let any_z = for bi in 0..n_top {
                 if box_z_index(boxes[bi], p.extras.view_of()) != 0 {
@@ -919,7 +1130,7 @@ priv fn flush_ready_pages(
                             prev_bot = boxes[run_end].rect.y + boxes[run_end].rect.h
                             run_end += 1u64
                         }
-                        paint_plain_table_rows_batch(mut p, boxes.view_of(), bi, run_end, pw, ph, fonts)
+                        paint_plain_table_rows_batch(mut p, boxes.view_of(), bi, run_end, pw, ph, fonts, page_clip)
                         for clr_i in bi..run_end {
                             boxes[clr_i].children = []
                         }
@@ -928,15 +1139,15 @@ priv fn flush_ready_pages(
                         if !p.stream_cmds.is_empty() {
                             p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
                         }
-                        emit_box_runs_fast(mut p, boxes[bi], pw, ph, fonts)
+                        emit_box_runs_fast(mut p, boxes[bi], pw, ph, fonts, page_clip)
                         for ci in 0..boxes[bi].children.len() {
-                            emit_box_runs_fast(mut p, boxes[bi].children[ci], pw, ph, fonts)
+                            emit_box_runs_fast(mut p, boxes[bi].children[ci], pw, ph, fonts, page_clip)
                         }
                         boxes[bi].children = []
                         bi += 1u64
                     } else {
                         let top_b = std.mem.replace(mut boxes[bi], empty_box_sid(BoxKind.Block, 0u32))
-                        flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images)
+                        flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images, page_clip)
                         bi += 1u64
                     }
                 }
@@ -956,14 +1167,15 @@ priv fn flush_ready_pages(
                 let slots = wrap_box_slots(move boxes)
                 for bi in 0..n_top {
                     if std.mem.take(mut slots[idxs[bi]]) is .Some(top_b) {
-                        flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images)
+                        flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images, page_clip)
                     }
                 }
             }
+            end_page_content_scale(mut p.stream_cmds, pg_scale)
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
-                p.pages[pg_u].content_x, p.pages[pg_u].content_y,
+                p.pages[pg_u].content_x, p.pages[pg_u].content_y, page_sheet_clip(pw, ph),
             )
             p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
             let empty_links: Vec<LinkAnnotation> = []
@@ -1003,8 +1215,8 @@ priv fn flush_ready_pages(
                             page_num: pg_u32 + 1u32
                             width: pw
                             height: ph
-                            content_w: p.pages[pg_u].content_w
-                            content_h: p.pages[pg_u].content_h
+                            content_w: p.pages[pg_u].content_w * pg_scale
+                            content_h: p.pages[pg_u].content_h * pg_scale
                             margin_left_lu: p.pages[pg_u].margin_left_lu
                             raw_right_x: p.pages[pg_u].raw_right_x
                             spec_idx: sidx
@@ -1076,8 +1288,9 @@ priv fn Paginator.mark_current_page_blank(mut p: Paginator) -> () {
     p.pages[u].is_blank = true
     p.pages[u].content_x = blank_spec.margin_left
     p.pages[u].content_y = blank_spec.margin_top
-    p.pages[u].content_w = std.f64.max(36.0, blank_spec.width - blank_spec.margin_left - blank_spec.margin_right)
-    p.pages[u].content_h = std.f64.max(36.0, blank_spec.height - blank_spec.margin_top - blank_spec.margin_bottom)
+    let s = p.pages[u].scale
+    p.pages[u].content_w = std.f64.max(36.0, blank_spec.width - blank_spec.margin_left - blank_spec.margin_right) / s
+    p.pages[u].content_h = std.f64.max(36.0, blank_spec.height - blank_spec.margin_top - blank_spec.margin_bottom) / s
     p.pages[u].spec = blank_spec
 }
 
@@ -1237,6 +1450,28 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32) 
     }
 }
 
+// A y position on page `page_index`, from layout units to real page points
+// (they differ on a shrunk page, see begin_page_content_scale).
+priv fn Paginator.real_y(p: Paginator, page_index: u32, y: f64) -> f64 {
+    let u = page_index.to_u64()
+    if u >= p.pages.len() || p.pages[u].scale >= 1.0 {
+        return y
+    }
+    let cy = p.pages[u].content_y
+    cy + (y - cy) * p.pages[u].scale
+}
+
+priv fn Paginator.real_rect(p: Paginator, page_index: u32, r: Rect) -> Rect {
+    let u = page_index.to_u64()
+    if u >= p.pages.len() || p.pages[u].scale >= 1.0 {
+        return r
+    }
+    let s = p.pages[u].scale
+    let cx = p.pages[u].content_x
+    let cy = p.pages[u].content_y
+    Rect { x: cx + (r.x - cx) * s, y: cy + (r.y - cy) * s, w: r.w * s, h: r.h * s }
+}
+
 priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index: u32, depth: u32) -> () {
     if depth >= MAX_PAGINATE_DEPTH {
         return
@@ -1247,16 +1482,18 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
         if eidx < p.extras.len() {
             if !p.extras[eidx].anchor_id.is_empty() && !p.anchor_ids.contains(p.extras[eidx].anchor_id) {
                 let aid = p.anchors.len().to_u32()
-                p.anchors.push(AnchorPos { page_index, y: b.rect.y })
+                let ay = p.real_y(page_index, b.rect.y)
+                p.anchors.push(AnchorPos { page_index, y: ay })
                 p.anchor_ids.insert(p.extras[eidx].anchor_id.clone(), aid)
             }
             let h_lvl = p.extras[eidx].heading_level
             if h_lvl >= 1u8 && h_lvl <= 6u8 && !p.extras[eidx].heading_text.is_empty() {
+                let oy = p.real_y(page_index, b.rect.y)
                 p.outlines.push(OutlineEntry {
                     title: p.extras[eidx].heading_text.clone()
                     level: h_lvl
                     page_index
-                    y: b.rect.y
+                    y: oy
                 })
             }
             if !p.extras[eidx].link_href.is_empty() && b.rect.w > 0.0 && b.rect.h > 0.0 {
@@ -1267,9 +1504,10 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
                     || b.kind == BoxKind.Svg
                     || b.children.is_empty()
                 if is_link_carrier {
+                    let lr = p.real_rect(page_index, b.rect)
                     p.raw_links.push(RawLink {
                         page_index
-                        rect: b.rect
+                        rect: lr
                         href: p.extras[eidx].link_href.clone()
                     })
                 }
@@ -1292,16 +1530,18 @@ priv fn record_box_own_metadata(mut p: Paginator, b: LayoutBox, page_index: u32,
         if eidx < p.extras.len() {
             if !p.extras[eidx].anchor_id.is_empty() && !p.anchor_ids.contains(p.extras[eidx].anchor_id) {
                 let aid = p.anchors.len().to_u32()
-                p.anchors.push(AnchorPos { page_index, y: y_pos })
+                let ay = p.real_y(page_index, y_pos)
+                p.anchors.push(AnchorPos { page_index, y: ay })
                 p.anchor_ids.insert(p.extras[eidx].anchor_id.clone(), aid)
             }
             let h_lvl = p.extras[eidx].heading_level
             if h_lvl >= 1u8 && h_lvl <= 6u8 && !p.extras[eidx].heading_text.is_empty() {
+                let oy = p.real_y(page_index, y_pos)
                 p.outlines.push(OutlineEntry {
                     title: p.extras[eidx].heading_text.clone()
                     level: h_lvl
                     page_index
-                    y: y_pos
+                    y: oy
                 })
             }
         }
@@ -1374,6 +1614,18 @@ priv fn children_have_forced_break(b: LayoutBox, style_pool: StylePool, cur_page
         }
     }
     false
+}
+
+// For an inline box fragment: is its left / right side open (the style has padding or a border there,
+// but layout gave this fragment no room for it)?
+priv fn inline_fragment_open_sides(b: LayoutBox, edge_pool: EdgePool, st: ComputedStyle) -> (bool, bool) {
+    if b.kind != BoxKind.Inline || b.edges_id.to_u64() >= edge_pool.edges.len() {
+        return (false, false)
+    }
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    let has_l = (st.border_left.style != BorderStyle.None && st.border_left.width > 0.0) || st.padding_left.resolve(0.0) > 0.0
+    let has_r = (st.border_right.style != BorderStyle.None && st.border_right.width > 0.0) || st.padding_right.resolve(0.0) > 0.0
+    (has_l && e.border.left == 0.0 && e.padding.left == 0.0, has_r && e.border.right == 0.0 && e.padding.right == 0.0)
 }
 
 priv fn is_table_box(kind: BoxKind) -> bool {
@@ -1506,19 +1758,10 @@ priv fn clone_shell_box(
         if src_eidx < extras.len() {
             let has_bg_img = extras[src_eidx].background_image_id.is_some()
             let z = extras[src_eidx].z_index
-            let n_rules = extras[src_eidx].column_rule_xs.len()
-            if has_bg_img || z != 0 || n_rules > 0u64 {
+            if has_bg_img || z != 0 {
                 let dst_eidx = box_extra_ensure(mut out, mut extras)
                 extras[dst_eidx].background_image_id = extras[src_eidx].background_image_id
                 extras[dst_eidx].z_index = z
-                if n_rules > 0u64 {
-                    let rule_dx = rect.x - b.rect.x
-                    let shifted_rules: Vec<f64> = Vec.with_capacity<f64>(n_rules)
-                    for i in 0..n_rules {
-                        shifted_rules.push(extras[src_eidx].column_rule_xs[i] + rule_dx)
-                    }
-                    extras[dst_eidx].column_rule_xs = move shifted_rules
-                }
             }
         }
     }
@@ -1531,7 +1774,7 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     let extra_chrome = if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < extras.len() {
-            extras[eidx].background_image_id.is_some() || !extras[eidx].column_rule_xs.is_empty()
+            extras[eidx].background_image_id.is_some() || !extras[eidx].column_rules.is_empty()
         } else {
             false
         }
@@ -1541,6 +1784,7 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     !style_pool.styles[sid].background_color.is_transparent()
         || style_pool.styles[sid].background_gradient.is_some()
         || style_pool.styles[sid].background_radial_gradient.is_some()
+        || style_pool.styles[sid].background_conic_gradient.is_some()
         || extra_chrome
         || !style_pool.styles[sid].box_shadows.is_empty()
         || bdr.top > 0.0
@@ -1588,20 +1832,17 @@ priv fn Paginator.flow_used_since(p: Paginator, start_page: u32, start_y: f64) -
     d + p.cursor_y
 }
 
-// Advances the cursor by h of breakable empty space (the part of a fixed-height box below its
-// content), starting new pages as needed: a 2000px spacer makes blank pages like Chrome.
-priv fn Paginator.consume_breakable_space(mut p: Paginator, h_in: f64) -> () {
-    let h = h_in
-    let guard = 0u32
-    while h > p.remaining_h() + 0.5 && guard < 100000u32 {
-        h = h - p.remaining_h()
+// The block-end border+padding of a box that keeps its height across pages: Blink does not
+// split it, so if it does not fit after the content box it goes whole to the next page.
+priv fn Paginator.place_block_end_inset(mut p: Paginator, bot: f64) -> () {
+    if bot <= 0.0 {
+        return
+    }
+    if bot > p.remaining_h() + 0.5 && p.cursor_y > 0.0 {
         p.advance_page()
-        guard = guard + 1u32
     }
-    if h > 0.0 {
-        p.cursor_y = p.cursor_y + h
-        p.page_is_empty = false
-    }
+    p.cursor_y = p.cursor_y + bot
+    p.page_is_empty = false
 }
 
 // The space between two in-flow siblings (margins). At a break it is truncated (CSS
@@ -1659,17 +1900,9 @@ priv fn Paginator.finish_frame_block_end(mut p: Paginator, frame: PlaceFrame) ->
         let used = p.flow_used_since(frame.slice_start_page, frame.slice_start_y)
         let fill = frame.box_h - used - bot
         if fill > 0.0 {
-            p.consume_breakable_space(fill)
+            p.advance_cursor_sliced(fill)
         }
-        if bot > 0.0 {
-            // Blink does not split block-end border+padding: if it does not fit after the
-            // content box, it goes whole to the next page.
-            if bot > p.remaining_h() + 0.5 && p.cursor_y > 0.0 {
-                p.advance_page()
-            }
-            p.cursor_y = p.cursor_y + bot
-            p.page_is_empty = false
-        }
+        p.place_block_end_inset(bot)
         return
     }
     let trailing = (frame.box_rect_y + frame.box_h) - frame.prev_child_end_y
@@ -1793,6 +2026,145 @@ priv fn Paginator.place_atomic_slot(mut p: Paginator, mut slot: Option<LayoutBox
     }
 }
 
+// Moves the cursor down by `h`, onto the next pages when it runs past the
+// end of this one (the block size of a box that fragments).
+priv fn Paginator.advance_cursor_sliced(mut p: Paginator, h: f64) -> () {
+    let left = h
+    let guard: u32 = 0u32
+    while left > p.remaining_h() + 0.5 && guard < 100000u32 {
+        left = left - std.f64.max(0.0, p.remaining_h())
+        p.advance_page()
+        guard = guard + 1u32
+    }
+    p.cursor_y = p.cursor_y + left
+    p.page_is_empty = false
+}
+
+// Places a content-less block taller than the space left on the page in
+// slices: its background and borders are drawn on each page it spans
+// (box-decoration-break: slice), the cursor ends below its last slice.
+priv fn Paginator.place_empty_block_sliced(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
+    let .Some(box) = std.mem.take(mut slot) else { return }
+    let box_e = p.edge_pool.edges[box.edges_id.to_u64()]
+    let top_inset = box_e.border.top + box_e.padding.top
+    let bot_inset = box_e.border.bottom + box_e.padding.bottom
+    // Do not leave only a sliver of its top border/padding at the page end.
+    if !p.page_is_empty && top_inset + 1.0 > p.remaining_h() + 0.5 {
+        p.advance_page()
+    }
+    let start_page = p.cur_page
+    let start_y = p.cursor_y
+    let start_idx = p.pages[start_page.to_u64()].boxes.len()
+    record_box_own_metadata(mut p, box, start_page, p.page_origin_y() + p.cursor_y)
+    p.advance_cursor_sliced(std.f64.max(0.0, box.rect.h - bot_inset))
+    p.place_block_end_inset(bot_inset)
+    if has_visible_chrome(box, p.style_pool, p.edge_pool, p.extras.view_of()) {
+        emit_block_container_chrome(mut p, box, x_offset, start_page, start_y, start_idx, top_inset, bot_inset)
+    }
+}
+
+priv fn Paginator.multicol_can_refragment(p: Paginator, slot: Option<LayoutBox>) -> bool {
+    if slot is .Some(box) {
+        if box.extra_id != BOX_EXTRA_NONE && box.extra_id.to_u64() < p.extras.len() {
+            let ex = p.extras[box.extra_id.to_u64()]
+            if ex.mc_info is .Some(info) {
+                return info.fixed_h < 0.0 && !ex.mc_flow.is_empty()
+            }
+        }
+    }
+    false
+}
+
+// Refragments a multi-column container from its unfragmented column flow
+// (kept by layout) with the space left on this page for the first share and
+// whole pages after it, and places one sliced container per page.
+priv fn Paginator.place_multicol_slot(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
+    let .Some(box) = std.mem.take(mut slot) else { return }
+    let eidx = box.extra_id.to_u64()
+    let .Some(info) = p.extras[eidx].mc_info else {
+        p.place_atomic(move box, x_offset)
+        return
+    }
+    let flow = std.mem.take(mut p.extras[eidx].mc_flow)
+    let e = p.edge_pool.edges[box.edges_id.to_u64()]
+    let top_inset = e.border.top + e.padding.top
+    let bot_inset = e.border.bottom + e.padding.bottom
+    let ox = box.rect.x
+    let oy = box.rect.y
+    let bw = box.rect.w
+    let src_kind = box.kind
+    let src_sid = box.style_id
+    let src_eid = box.edges_id
+    for fb in mut flow {
+        shift_box_tree_pools(mut fb, ox, oy, mut p.run_pool, mut p.extras)
+    }
+    // Like Blink, if the columns on this page would have to end at a break
+    // that is not perfect, break before the container instead (when there is
+    // content before it on this page) and start it on the next page.
+    let spare: Vec<LayoutBox> = []
+    if !p.page_is_empty {
+        for i in 0..flow.len() {
+            spare.push(clone_box_tree_pools(flow[i], mut p.run_pool, mut p.extras))
+        }
+    }
+    let first_avail = std.f64.max(0.0, p.remaining_h() - top_inset)
+    let pieces = mc_fragment_flow(
+        move flow, info, first_avail, p.page_content_h(), p.page_is_empty,
+        mut p.style_pool, mut p.edge_pool, mut p.run_pool, mut p.extras,
+    )
+    if pieces.len() > 1u64 && pieces[0].appeal < 3u8 && !spare.is_empty() {
+        p.advance_page()
+        pieces = mc_fragment_flow(
+            move spare, info, std.f64.max(0.0, p.remaining_h() - top_inset), p.page_content_h(), true,
+            mut p.style_pool, mut p.edge_pool, mut p.run_pool, mut p.extras,
+        )
+    }
+    let n = pieces.len()
+    let i: u64 = 0
+    let first_box: Option<LayoutBox> = .Some(move box)
+    for piece in move pieces {
+        let is_first = i == 0u64
+        let is_last = i + 1u64 == n
+        let top_part = if is_first { top_inset } else { 0.0 }
+        let h = top_part + piece.h + if is_last { bot_inset } else { 0.0 }
+        let kids = move piece.boxes
+        for k in mut kids {
+            shift_box_tree_pools(mut k, 0.0, oy + top_part, mut p.run_pool, mut p.extras)
+        }
+        let rect = Rect { x: ox, y: oy, w: bw, h }
+        let cr = Rect {
+            x: ox + e.border.left + e.padding.left
+            y: oy + top_part
+            w: std.f64.max(0.0, bw - e.border.left - e.border.right - e.padding.left - e.padding.right)
+            h: piece.h
+        }
+        let shell: LayoutBox = if std.mem.take(mut first_box) is .Some(orig) {
+            let (sid2, eid2) = strip_slice_style_and_edges(src_sid, src_eid, true, is_last, mut p.style_pool, mut p.edge_pool)
+            let ob = move orig
+            ob.style_id = sid2
+            ob.edges_id = eid2
+            ob.rect = rect
+            ob.children = move kids
+            box_set_content_rect(mut ob, cr, p.edge_pool, mut p.extras)
+            ob
+        } else {
+            let src = make_layout_box(src_kind, rect, src_sid, src_eid, 0u32, 0u16, [])
+            clone_shell_box(src, rect, cr, false, is_last, move kids, mut p.style_pool, mut p.edge_pool, mut p.extras)
+        }
+        let rules: Vec<Rect> = []
+        for r in piece.rules {
+            rules.push(Rect { x: r.x + ox, y: r.y + oy + top_part, w: r.w, h: r.h })
+        }
+        let dst = box_extra_ensure(mut shell, mut p.extras)
+        p.extras[dst].column_rules = move rules
+        if !is_first {
+            p.advance_page()
+        }
+        p.place_atomic(move shell, x_offset)
+        i = i + 1u64
+    }
+}
+
 priv fn Paginator.place_abs_slot(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
     if p.abs_cb_token != 0u32 {
         if slot.is_some() {
@@ -1912,6 +2284,8 @@ priv struct PlaceFrame {
     prev_abs_y: f64
     prev_abs_orig_y: f64
     prev_child_end_y: f64
+    // Layout y of the box's content-box bottom: a set height (or min-height)
+    // taller than the children still takes up its space after them.
     child_start_ys: Vec<f64>
     child_keep_hs: Vec<f64>
     child_slots: Vec<Option<LayoutBox>>
@@ -2096,7 +2470,10 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let flex_dir = FlexDirection.Row
     let box_h = 0.0
     let is_empty_kids = true
+    let box_run_len: u16 = 0u16
+    let is_float_box = false
     let has_col_rules = false
+    let is_multicol = false
     let has_forced = false
     let all_text = false
     let has_own_runs = false
@@ -2122,10 +2499,22 @@ priv fn Paginator.try_dispatch_or_push_frame(
             brk_inside = p.style_pool.styles[sid].break_inside
             flex_dir = p.style_pool.styles[sid].flex_direction
             box_h = box.rect.h
+            // In-flow children that overflow a box with a set height still
+            // flow onto the next page in Chrome; measure what they need.
+            if p.style_pool.styles[sid].overflow == Overflow.Visible {
+                for ci in 0..box.children.len() {
+                    let cpos = p.style_pool.styles[box.children[ci].style_id.to_u64()].position
+                    if cpos != Position.Absolute && cpos != Position.Fixed {
+                        box_h = std.f64.max(box_h, box.children[ci].rect.y + box.children[ci].rect.h - box.rect.y)
+                    }
+                }
+            }
+            box_run_len = box.run_len
+            is_float_box = p.style_pool.styles[sid].float != FloatKind.None
             is_empty_kids = box.children.is_empty()
-            has_col_rules = box.extra_id != BOX_EXTRA_NONE
+            is_multicol = box.extra_id != BOX_EXTRA_NONE
                 && box.extra_id.to_u64() < p.extras.len()
-                && !p.extras[box.extra_id.to_u64()].column_rule_xs.is_empty()
+                && p.extras[box.extra_id.to_u64()].mc_info.is_some()
             all_text = all_children_are_text_lines(box)
             has_own_runs = box.run_len > 0u16
             if has_own_runs && box.children.is_empty() && kind == BoxKind.Block && box.run_len == 1u16 {
@@ -2193,18 +2582,52 @@ priv fn Paginator.try_dispatch_or_push_frame(
         p.advance_page()
     }
 
-    // An empty block, flex or grid container is not monolithic: a fixed-height one taller than
-    // the space left is sliced across pages like Chrome (CSS Fragmentation 3 §4.1). Replaced
-    // content, lines and inline-blocks stay monolithic.
+    // A block with no content (a band, spacer or `height: 100vh` box) that does
+    // not fit is sliced at the page end like Chrome does, not moved whole.
+    // (Not floats: the paginator places them in the flow, so the content
+    // beside a sliced float would follow it onto the next page.)
+    if is_empty_kids
+        && box_run_len == 0u16
+        && !is_float_box
+        && (kind == BoxKind.Block || kind == BoxKind.Anonymous || kind == BoxKind.Flex || kind == BoxKind.Grid)
+        && (brk_inside != BreakValue.Avoid || box_h > page_h + 0.5)
+        && !has_col_rules
+        && (p.depth + frames.len().to_u32()) < MAX_PAGINATE_DEPTH
+    {
+        p.place_empty_block_sliced(mut slot, x_offset)
+        if is_named_participant {
+            p.cur_page_committed = true
+        }
+        p.ensure_page_for_side(brk_after)
+        return false
+    }
+
+    // Multi-column container that does not fit in the space left: columns fill
+    // the page and the rest continues (balanced) on the next pages.
+    if is_multicol
+        && !(brk_inside == BreakValue.Avoid && box_h <= page_h + 0.5)
+        && (p.depth + frames.len().to_u32()) < MAX_PAGINATE_DEPTH
+        && p.multicol_can_refragment(slot)
+    {
+        p.place_multicol_slot(mut slot, x_offset)
+        if is_named_participant {
+            p.cur_page_committed = true
+        }
+        p.ensure_page_for_side(brk_after)
+        return false
+    }
+
+    // Floats, replaced content, lines and inline-blocks stay monolithic; so does a content-sized
+    // one-line block (a fixed-height one goes through the block path, breakable below its line).
     let frag_kind = kind == BoxKind.Block || kind == BoxKind.Anonymous || kind == BoxKind.Flex || kind == BoxKind.Grid
-    let monolithic_empty = is_empty_kids && (!frag_kind || (has_own_runs && own_line_need <= 0.0))
+    let monolithic_empty = is_empty_kids && (!frag_kind || is_float_box || (has_own_runs && own_line_need <= 0.0))
 
     // Atomic box (or leaf box with no children, or break-inside: avoid / single-page multicol / depth cap)
     if (p.depth + frames.len().to_u32()) >= MAX_PAGINATE_DEPTH
         || is_atomic_kind(kind)
         || monolithic_empty
         || (brk_inside == BreakValue.Avoid && box_h <= page_h + 0.5)
-        || (has_col_rules && box_h <= page_h + 0.5)
+        || (is_multicol && box_h <= page_h + 0.5)
     {
         let need_h = box_h + end_reserve
         if !p.page_is_empty && (box_h > rem + 0.5 || (need_h > rem + 0.5 && need_h <= page_h + 0.5)) {
@@ -4481,6 +4904,76 @@ priv fn compose_transforms(ops: [TransformOp], rect: Rect, origin: TransformOrig
     Matrix2D.mul(m, Matrix2D.translate(-ox, -oy))
 }
 
+// The bounding box (x0, y0, x1, y1) of a box's scrollable overflow, in its
+// parent's coordinates: its border box, plus its text runs' and children's
+// overflow unless it clips them (overflow other than visible), mapped through
+// its transform. Margins, shadows and outlines are not part of it, nor are
+// position: fixed boxes (laid out apart), as in Blink's document rect.
+priv fn box_scrollable_overflow(
+    b: LayoutBox,
+    style_pool: StylePool,
+    run_pool: TextRunPool,
+    depth: u32,
+) -> (f64, f64, f64, f64) {
+    let x0 = b.rect.x
+    let y0 = b.rect.y
+    let x1 = b.rect.x + std.f64.max(0.0, b.rect.w)
+    let y1 = b.rect.y + std.f64.max(0.0, b.rect.h)
+    let sid = b.style_id.to_u64()
+    if sid >= style_pool.styles.len() {
+        return (x0, y0, x1, y1)
+    }
+    if style_pool.styles[sid].overflow == Overflow.Visible && depth < MAX_PAGINATE_DEPTH {
+        let rs = b.run_start.to_u64()
+        for k in 0..b.run_len.to_u64() {
+            if rs + k >= run_pool.len() {
+                break
+            }
+            let rc = run_pool.get(rs + k)
+            let rx = rc.x.to_f64()
+            x0 = std.f64.min(x0, rx)
+            x1 = std.f64.max(x1, rx + std.f64.max(0.0, rc.width.to_f64()))
+        }
+        for i in 0..b.children.len() {
+            let (cx0, cy0, cx1, cy1) = box_scrollable_overflow(b.children[i], style_pool, run_pool, depth + 1u32)
+            x0 = std.f64.min(x0, cx0)
+            y0 = std.f64.min(y0, cy0)
+            x1 = std.f64.max(x1, cx1)
+            y1 = std.f64.max(y1, cy1)
+        }
+    }
+    if !style_pool.styles[sid].transforms.is_empty() {
+        let m = compose_transforms(
+            style_pool.styles[sid].transforms.view_of(),
+            snap_rect_px(b.rect),
+            style_pool.styles[sid].transform_origin,
+        )
+        let p00 = m.apply(Point { x: x0, y: y0 })
+        let p10 = m.apply(Point { x: x1, y: y0 })
+        let p01 = m.apply(Point { x: x0, y: y1 })
+        let p11 = m.apply(Point { x: x1, y: y1 })
+        return (
+            std.f64.min(std.f64.min(p00.x, p10.x), std.f64.min(p01.x, p11.x)),
+            std.f64.min(std.f64.min(p00.y, p10.y), std.f64.min(p01.y, p11.y)),
+            std.f64.max(std.f64.max(p00.x, p10.x), std.f64.max(p01.x, p11.x)),
+            std.f64.max(std.f64.max(p00.y, p10.y), std.f64.max(p01.y, p11.y)),
+        )
+    }
+    (x0, y0, x1, y1)
+}
+
+// The right edge of a laid-out document's content (in layout units, from the
+// left of the page area): what Chrome compares with the page width to decide
+// whether to shrink the document when printing. Overflow to the left does not
+// count (it cannot be scrolled to either). The root box is laid out at x = 0;
+// the paginator places it after its left margin, so that margin counts.
+pub fn document_overflow_right(root: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, run_pool: TextRunPool) -> f64 {
+    let (_, _, x1, _) = box_scrollable_overflow(root, style_pool, run_pool, 0u32)
+    let eid = root.edges_id.to_u64()
+    let root_x = if eid < edge_pool.edges.len() { edge_pool.edges[eid].margin.left } else { 0.0 }
+    root_x + x1
+}
+
 priv fn push_rounded_rect_path_ops(mut ops: Vec<PathOp>, rect: Rect, radii: CornerRadii) -> () {
     let x = rect.x
     let y = rect.y
@@ -5161,6 +5654,141 @@ priv fn paint_borders_sides(
     emit_border_flat_edge(mut cmds, border_right, Rect { x: rect.x + rect.w - br, y: rect.y, w: br, h: rect.h }, rect.x + rect.w - br * 0.5, rect.y, rect.x + rect.w - br * 0.5, rect.y + rect.h)
 }
 
+// ============================================================================
+// Clip culling: Chrome's PDF backend (Skia SkPDFDevice) drops every glyph whose ink box misses
+// the current clip bounds (overflow clips and the page area), so text that is clipped away
+// never reaches the PDF text layer. We do the same so copy/paste and text extraction match.
+// ============================================================================
+
+// A clip with w < 0 is unbounded (culling disabled, e.g. under rotate/scale transforms).
+priv fn paint_clip_unbounded() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: -1.0, h: -1.0 }
+}
+
+priv fn paint_clip_active(c: Rect) -> bool {
+    c.w >= 0.0
+}
+
+priv fn paint_clip_intersect(c: Rect, r: Rect) -> Rect {
+    if !paint_clip_active(c) {
+        return r
+    }
+    let x0 = std.f64.max(c.x, r.x)
+    let y0 = std.f64.max(c.y, r.y)
+    let x1 = std.f64.min(c.x + c.w, r.x + r.w)
+    let y1 = std.f64.min(c.y + c.h, r.y + r.h)
+    Rect { x: x0, y: y0, w: std.f64.max(0.0, x1 - x0), h: std.f64.max(0.0, y1 - y0) }
+}
+
+// Does the box [x0, x1] x [y0, y1] touch the clip? (Skia: SkRect::intersects.)
+priv fn paint_clip_touches(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    !paint_clip_active(c) || (x0 < c.x + c.w && x1 > c.x && y0 < c.y + c.h && y1 > c.y)
+}
+
+priv fn paint_clip_contains_box(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    !paint_clip_active(c) || (x0 >= c.x && x1 <= c.x + c.w && y0 >= c.y && y1 <= c.y + c.h)
+}
+
+priv fn paint_clip_contains_point(c: Rect, x: f64, y: f64) -> bool {
+    !paint_clip_active(c) || (x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h)
+}
+
+// Conservative ink box of a whole run from the font bbox: (x0, y0, x1, y1) in page space.
+priv fn run_conservative_ink(fonts: FontRegistry, font_id: u32, font_size: f64, x: f64, y: f64, width: f64, has_marks: bool) -> (f64, f64, f64, f64) {
+    let m = fonts.metrics(font_id)
+    let upem = if m.units_per_em > 0 { m.units_per_em.to_f64() } else { 1000.0 }
+    let k = font_size / upem
+    let top = std.f64.max(m.bbox_max_y.to_f64() * k, font_size)
+    let bot = std.f64.max(-(m.bbox_min_y.to_f64()) * k, font_size * 0.5)
+    let left = std.f64.max(-(m.bbox_min_x.to_f64()) * k, 0.0)
+    let right = std.f64.max(m.bbox_max_x.to_f64() * k, font_size)
+    let slack = if has_marks { font_size } else { 0.0 }
+    (x - left - slack, y - top - slack, x + std.f64.max(0.0, width) + right + slack, y + bot + slack)
+}
+
+// Drops a run entirely outside the clip (None) or trims it to the glyphs from the first to the
+// last one whose ink box touches the clip. Glyphs without ink (spaces) count by their origin.
+// Runs that cannot be analysed per glyph (Standard 14 fonts, mark offsets, ActualText) are
+// only dropped when their conservative box misses the clip.
+priv fn cull_run_to_clip(move run: TextRun, clip: Rect, fonts: FontRegistry) -> Option<TextRun> {
+    if !paint_clip_active(clip) {
+        return .Some(run)
+    }
+    let has_marks = !run.y_offsets.is_empty()
+    let (cx0, cy0, cx1, cy1) = run_conservative_ink(fonts, run.font_id, run.font_size, run.x, run.y, run.width, has_marks)
+    if paint_clip_contains_box(clip, cx0, cy0, cx1, cy1) {
+        return .Some(run)
+    }
+    if !paint_clip_touches(clip, cx0, cy0, cx1, cy1) {
+        return .None
+    }
+    let n = run.gids.len()
+    if !fonts.is_truetype(run.font_id) || n == 0 || has_marks || run.actual_text {
+        return .Some(run)
+    }
+    let fs = run.font_size
+    let k = fs / 1000.0
+    let text_cps: Vec<u32> = []
+    for ch in run.text.chars() {
+        let cp: u32 = ch
+        text_cps.push(cp)
+    }
+    let text_matches = text_cps.len() == n
+    let ws_on = run.word_spacing != 0.0 && text_matches && fs > 0.0
+    if run.word_spacing != 0.0 && !ws_on {
+        return .Some(run)
+    }
+    let pens: Vec<f64> = Vec.with_capacity<f64>(n + 1)
+    let pen = run.x
+    let first: u64 = n
+    let last: u64 = 0
+    for i in 0..n {
+        let .Some(gi) = fonts.subset_glyph_ink(run.font_id, run.gids[i]) else { return .Some(run) }
+        pens.push(pen)
+        let hit = if gi.has_ink {
+            paint_clip_touches(clip, pen + gi.x0 * k, run.y - gi.y1 * k, pen + gi.x1 * k, run.y - gi.y0 * k)
+        } else {
+            paint_clip_contains_point(clip, pen, run.y)
+        }
+        if hit {
+            if first == n { first = i }
+            last = i
+        }
+        pen = pen + gi.adv * k + run.letter_spacing
+        if i + 1 < n {
+            if i < run.kerns.len() { pen = pen + run.kerns[i] * k }
+            if ws_on && text_cps[i] == 32u32 { pen = pen + run.word_spacing }
+        }
+    }
+    pens.push(pen)
+    if first == n {
+        return .None
+    }
+    if first == 0 && last + 1 == n {
+        return .Some(run)
+    }
+    let gids: Vec<u16> = Vec.with_capacity<u16>(last + 1 - first)
+    let kerns: Vec<f64> = []
+    for i in first..(last + 1) {
+        gids.push(run.gids[i])
+        if i < run.kerns.len() { kerns.push(run.kerns[i]) }
+    }
+    let text = if text_matches {
+        let kept: Vec<u32> = Vec.with_capacity<u32>(last + 1 - first)
+        for i in first..(last + 1) { kept.push(text_cps[i]) }
+        encode_utf8_codepoints(kept)
+    } else {
+        run.text.clone()
+    }
+    let new_w = pens[last + 1] - pens[first]
+    run.x = pens[first]
+    run.width = new_w
+    run.gids = gids
+    run.kerns = kerns
+    run.text = text
+    .Some(run)
+}
+
 priv enum PaintTask {
     Enter { box: LayoutBox, depth: u32 }
     Exit {
@@ -5190,6 +5818,50 @@ priv fn box_z_index(b: LayoutBox, extras: [LayoutExtra]) -> i32 {
         }
     }
     0
+}
+
+// CSS 2.1 Appendix E: in-flow blocks paint their backgrounds before floats,
+// and floats before positioned boxes. Siblings are painted in that order
+// (keeping tree order inside each group) when there is a float among them,
+// so a float is not hidden under the background of a block next to it.
+priv fn order_floats_for_paint(mut boxes: Vec<LayoutBox>, style_pool: StylePool) -> () {
+    let n = boxes.len()
+    if n < 2u64 {
+        return
+    }
+    let any_float = for i in 0..n {
+        let st = style_pool.styles[boxes[i].style_id.to_u64()]
+        if st.float != FloatKind.None && st.position == Position.Static && boxes[i].kind != BoxKind.TextLine {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_float {
+        return
+    }
+    let groups: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let st = style_pool.styles[boxes[i].style_id.to_u64()]
+        let g: u8 = if st.position != Position.Static {
+            2u8
+        } else if st.float != FloatKind.None && boxes[i].kind != BoxKind.TextLine {
+            1u8
+        } else {
+            0u8
+        }
+        groups.push(g)
+    }
+    let slots = wrap_box_slots(std.mem.take(mut boxes))
+    for g in 0u8..3u8 {
+        for i in 0..n {
+            if groups[i] == g {
+                if std.mem.take(mut slots[i]) is .Some(b) {
+                    boxes.push(move b)
+                }
+            }
+        }
+    }
 }
 
 priv fn push_children_z_ordered_tasks(
@@ -5254,8 +5926,12 @@ priv fn run_paint_stack(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     let deferred_collapsed: Vec<(Rect, BorderSide, BorderSide, BorderSide, BorderSide)> = []
+    // Effective clip (in the current local coordinates) for each box being painted; one entry
+    // per Enter, popped by its Exit.
+    let clip_stack: Vec<Rect> = []
     while !stack.is_empty() {
         let task_opt: Option<PaintTask> = try {
             .Some(stack.pop()?)
@@ -5281,6 +5957,8 @@ priv fn run_paint_stack(
                     && style_pool.styles[sid].border_collapse == BorderCollapse.Collapse
                 let paint_r = snap_rect_px(b.rect)
 
+                let parent_clip = if clip_stack.is_empty() { page_clip } else { clip_stack[clip_stack.len() - 1u64] }
+                let box_clip = parent_clip
                 let pushed_transform = !style_pool.styles[sid].transforms.is_empty()
                 let is_pure_translate = false
                 if pushed_transform {
@@ -5295,6 +5973,11 @@ priv fn run_paint_stack(
                         mat.e = blink_snap_px_pt(mat.e)
                         mat.f = blink_snap_px_pt(mat.f)
                     }
+                    box_clip = if is_pure_translate && paint_clip_active(box_clip) {
+                        Rect { x: box_clip.x - mat.e, y: box_clip.y - mat.f, w: box_clip.w, h: box_clip.h }
+                    } else {
+                        paint_clip_unbounded()
+                    }
                     cmds.push(DrawCommand.Transform { matrix: mat })
                 }
 
@@ -5305,9 +5988,32 @@ priv fn run_paint_stack(
                 }
 
                 let radii = clamp_radii_to_rect(style_pool.styles[sid].border_radius, paint_r)
+                // An inline box fragment that layout left open on a side (no padding/border room there:
+                // the box continues on another line or in another run) draws no border and no rounded
+                // corners on that side (CSS 2.1 §8.6, box-decoration-break: slice)
+                let (frag_open_l, frag_open_r) = inline_fragment_open_sides(b, edge_pool, style_pool.styles[sid])
+                if frag_open_l {
+                    radii.tl = 0.0
+                    radii.bl = 0.0
+                    radii.tl_y = -1.0f32
+                    radii.bl_y = -1.0f32
+                }
+                if frag_open_r {
+                    radii.tr = 0.0
+                    radii.br = 0.0
+                    radii.tr_y = -1.0f32
+                    radii.br_y = -1.0f32
+                }
                 let has_extra = b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len()
+                // A box entirely outside the clip paints none of its own decoration (children
+                // may still overflow into view, so they are visited as usual).
+                let own_culled = paint_clip_active(box_clip)
+                    && style_pool.styles[sid].box_shadows.is_empty()
+                    && style_pool.styles[sid].outline.width <= 0.0
+                    && !paint_clip_touches(box_clip, paint_r.x, paint_r.y, paint_r.x + paint_r.w, paint_r.y + paint_r.h)
+                let deco_visible = visible && !own_culled
 
-                if visible && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                if deco_visible && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     if !style_pool.styles[sid].box_shadows.is_empty() {
                         paint_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of())
                     }
@@ -5352,6 +6058,13 @@ priv fn run_paint_stack(
                             gradient: rgrad.clone()
                         })
                     }
+                    if style_pool.styles[sid].background_conic_gradient is .Some(cgrad) {
+                        cmds.push(DrawCommand.FillConicGradient {
+                            rect: bg_r
+                            radii: bg_rad
+                            gradient: cgrad.clone()
+                        })
+                    }
                     if has_extra {
                         if extras[b.extra_id.to_u64()].background_image_id is .Some(bg_img_id) {
                             paint_background_image(mut cmds, bg_img_id, paint_r, radii, style_pool.styles[sid], images)
@@ -5372,12 +6085,14 @@ priv fn run_paint_stack(
                 if clip_overflow {
                     cmds.push(DrawCommand.SaveState)
                     cmds.push(DrawCommand.ClipRect { rect: paint_r, radii })
+                    box_clip = paint_clip_intersect(box_clip, paint_r)
                 }
+                clip_stack.push(box_clip)
 
                 if visible {
                     if has_extra {
                         let eidx = b.extra_id.to_u64()
-                        if extras[eidx].image_id is .Some(img_id) {
+                        if extras[eidx].image_id is .Some(img_id) && !own_culled {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let img_r = if pushed_transform { cr } else { snap_rect_px(cr) }
                             cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: img_r })
@@ -5419,17 +6134,45 @@ priv fn run_paint_stack(
                             if r_idx >= run_pool.len() {
                                 break
                             }
-                            let run = run_pool.materialize(r_idx)
+                            let run_full = run_pool.materialize(r_idx)
                             // Blink/Skia snaps non-transformed TTF text baselines to integer CSS px
                             // (Round(line_top) + Floor(asc + half_leading)), preserving fractional
                             // sub/sup shifts and padded inline <code> span baselines.
-                            if !pushed_transform && fonts.is_truetype(run.font_id) {
+                            if !pushed_transform && fonts.is_truetype(run_full.font_id) {
                                 if b.kind == BoxKind.Inline && box_e.padding.top > 0.0 {
-                                    let asc = fonts.ascent_pt(run.font_id, run.font_size)
-                                    run.y = paint_r.y + box_e.border.top + box_e.padding.top + asc
-                                } else if run.snap_y {
-                                    run.y = blink_snap_px_pt(run.y)
+                                    let asc = fonts.ascent_pt(run_full.font_id, run_full.font_size)
+                                    run_full.y = paint_r.y + box_e.border.top + box_e.padding.top + asc
+                                } else if run_full.snap_y {
+                                    run_full.y = blink_snap_px_pt(run_full.y)
                                 }
+                            }
+                            let .Some(run) = cull_run_to_clip(move run_full, box_clip, fonts) else { continue }
+                            if !run.shadows.is_empty() {
+                                // text-shadow also shadows the decoration lines (Blink paints them with the text)
+                                if has_deco {
+                                    let deco_st = style_pool.styles[sid].clone()
+                                    let nsh = run.shadows.len()
+                                    for ri in 0..nsh {
+                                        let sh = run.shadows[nsh - 1 - ri]
+                                        if sh.color.is_transparent() { continue }
+                                        let dcol = if sh.blur * 0.5 >= 0.3 {
+                                            let a = sh.color.alpha_f64() * shadow_erf(run.font_size * 0.06 / (1.4142135624 * sh.blur))
+                                            Color.rgba(sh.color.r, sh.color.g, sh.color.b, std.f64.clamp(a * 255.0 + 0.5, 1.0, 255.0).to_u8())
+                                        } else {
+                                            sh.color
+                                        }
+                                        deco_st.text_decoration_color = .Some(dcol)
+                                        let sh_cmds = build_text_decoration_commands_geom(
+                                            run.x + sh.offset_x, run.y + sh.offset_y, run.width, run.font_size, dcol,
+                                            deco_st,
+                                            fonts.metrics(run.font_id),
+                                        )
+                                        for dc in move sh_cmds {
+                                            cmds.push(move dc)
+                                        }
+                                    }
+                                }
+                                push_text_shadow_paths(mut cmds, mut run, fonts)
                             }
                             if has_deco {
                                 let rx = run.x
@@ -5455,20 +6198,19 @@ priv fn run_paint_stack(
 
                     if has_extra {
                         let eidx = b.extra_id.to_u64()
-                        if !extras[eidx].column_rule_xs.is_empty()
+                        if !extras[eidx].column_rules.is_empty()
                             && style_pool.styles[sid].column_rule.width > 0.0
                             && style_pool.styles[sid].column_rule.style != BorderStyle.None
                             && !style_pool.styles[sid].column_rule.color.is_transparent()
                         {
-                            let cr = box_content_rect(b, edge_pool, extras.view_of())
-                            if cr.h > 0.0 {
-                                for ci in 0..extras[eidx].column_rule_xs.len() {
-                                    let rx = extras[eidx].column_rule_xs[ci]
+                            for ci in 0..extras[eidx].column_rules.len() {
+                                let rr = extras[eidx].column_rules[ci]
+                                if rr.h > 0.0 {
                                     cmds.push(DrawCommand.DrawLine {
-                                        x1: rx
-                                        y1: cr.y
-                                        x2: rx
-                                        y2: cr.y + cr.h
+                                        x1: rr.x
+                                        y1: rr.y
+                                        x2: rr.x
+                                        y2: rr.y + rr.h
                                         color: style_pool.styles[sid].column_rule.color
                                         width: style_pool.styles[sid].column_rule.width
                                         style: style_pool.styles[sid].column_rule.style
@@ -5485,7 +6227,7 @@ priv fn run_paint_stack(
                 stack.push(PaintTask.Exit {
                     rect: exit_rect
                     radii
-                    visible
+                    visible: deco_visible
                     clip_overflow
                     pushed_clip_path
                     pushed_transform
@@ -5493,12 +6235,13 @@ priv fn run_paint_stack(
                     is_collapsed_cell
                     is_table_box
                     border_top: style_pool.styles[sid].border_top
-                    border_right: style_pool.styles[sid].border_right
+                    border_right: if frag_open_r { BorderSide.none() } else { style_pool.styles[sid].border_right }
                     border_bottom: style_pool.styles[sid].border_bottom
-                    border_left: style_pool.styles[sid].border_left
+                    border_left: if frag_open_l { BorderSide.none() } else { style_pool.styles[sid].border_left }
                     outline: style_pool.styles[sid].outline
                     outline_offset: style_pool.styles[sid].outline_offset
                 })
+                order_floats_for_paint(mut kids, style_pool)
                 push_children_z_ordered_tasks(mut stack, move kids, extras.view_of(), depth + 1u32)
             }
             PaintTask.Exit {
@@ -5518,19 +6261,27 @@ priv fn run_paint_stack(
                 outline,
                 outline_offset,
             } => {
+                if !clip_stack.is_empty() {
+                    clip_stack.truncate(clip_stack.len() - 1u64)
+                }
                 if clip_overflow {
                     cmds.push(DrawCommand.RestoreState)
                 }
-                if visible && rect.w > 0.0 && rect.h > 0.0 {
+                if rect.w > 0.0 && rect.h > 0.0 {
                     if is_collapsed_cell {
+                        // Collapsed borders belong to the table, not the cell: Chrome draws
+                        // them even around a `visibility: hidden` cell (but not when the table
+                        // itself is hidden, checked when the table exits below).
                         deferred_collapsed.push((rect, border_top, border_right, border_bottom, border_left))
-                    } else {
+                    } else if visible {
                         paint_borders_sides(mut cmds, rect, radii, border_top, border_right, border_bottom, border_left)
                     }
                 }
                 if is_table_box && !deferred_collapsed.is_empty() {
-                    for dcb in move deferred_collapsed {
-                        paint_collapsed_cell_borders(mut cmds, dcb.0, dcb.1, dcb.2, dcb.3, dcb.4)
+                    if visible {
+                        for dcb in move deferred_collapsed {
+                            paint_collapsed_cell_borders(mut cmds, dcb.0, dcb.1, dcb.2, dcb.3, dcb.4)
+                        }
                     }
                     deferred_collapsed = []
                 }
@@ -5586,9 +6337,10 @@ priv fn paint_box(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     let stack: Vec<PaintTask> = [PaintTask.Enter { box: move b, depth: 0u32 }]
-    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
 }
 
 priv fn paint_children_z_ordered(
@@ -5600,10 +6352,13 @@ priv fn paint_children_z_ordered(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     let stack: Vec<PaintTask> = []
-    push_children_z_ordered_tasks(mut stack, move children, extras.view_of(), 0u32)
-    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    let kids = move children
+    order_floats_for_paint(mut kids, style_pool)
+    push_children_z_ordered_tasks(mut stack, move kids, extras.view_of(), 0u32)
+    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
 }
 
 // ============================================================================
@@ -5760,9 +6515,16 @@ priv fn paint_margin_boxes(
             continue
         }
 
-        let mrect = margin_box_region(mb.kind, spec, content_w, content_h, margin_left_lu, raw_right_x)
-        if mrect.w <= 2.0 || mrect.h <= 2.0 {
+        let area = margin_box_region(mb.kind, spec, content_w, content_h, margin_left_lu, raw_right_x)
+        if area.w <= 2.0 || area.h <= 2.0 {
             continue
+        }
+        // The box's own margins move its edges inside the page-margin area (negative grows it)
+        let mrect = Rect {
+            x: area.x + mb.margin.left
+            y: area.y + mb.margin.top
+            w: std.f64.max(1.0, area.w - mb.margin.left - mb.margin.right)
+            h: std.f64.max(1.0, area.h - mb.margin.top - mb.margin.bottom)
         }
 
         let is_top = mb.kind == MarginBoxKind.TopLeft
@@ -5785,13 +6547,6 @@ priv fn paint_margin_boxes(
             })
         }
 
-        let box_rect = Rect {
-            x: mrect.x + mb.padding.left
-            y: mrect.y + mb.padding.top
-            w: std.f64.max(1.0, mrect.w - mb.padding.left - mb.padding.right)
-            h: std.f64.max(1.0, mrect.h - mb.padding.top - mb.padding.bottom)
-        }
-
         // Draw optional margin box border rules
         let y_top = if is_top { mrect.y + mb.padding.top } else { mrect.y + 4.0 }
         let y_bot = if is_top { mrect.y + mrect.h - 4.0 } else { mrect.y + mrect.h - mb.padding.bottom }
@@ -5804,51 +6559,316 @@ priv fn paint_margin_boxes(
             continue
         }
 
-        let families: Vec<str> = if mb.font_family.is_empty() {
-            ["sans-serif"]
+        // Vertical extent of the box. Like Blink's page layout, the page height is a
+        // LayoutUnit, margins are truncated to LayoutUnits, and the page border box is the
+        // page area ceiled to whole px (resolve_page_content_area): top boxes span
+        // [0, margin-top], bottom boxes [margin-top + border box height, page height].
+        let ph_raw = if spec.raw_height > 0.0 { spec.raw_height } else { spec.height }
+        let mt_lu = blink_layout_unit_trunc_pt(if spec.raw_margin_top >= 0.0 { spec.raw_margin_top } else { spec.margin_top })
+        let mb_lu = blink_layout_unit_trunc_pt(if spec.raw_margin_bottom >= 0.0 { spec.raw_margin_bottom } else { spec.margin_bottom })
+        let ph_lu = blink_layout_unit_pt(ph_raw)
+        let (area_y0, area_y1) = if is_side {
+            (mrect.y, mrect.y + mrect.h)
+        } else if is_top {
+            (mb.margin.top, mt_lu - mb.margin.bottom)
         } else {
-            [mb.font_family.clone(), "sans-serif"]
+            let bw_v = page_bdr_w(spec.border_top) + page_bdr_w(spec.border_bottom)
+            let border_box_h = std.f64.max(36.0, blink_ceil_px_pt(ph_lu - mt_lu - mb_lu - bw_v)) + bw_v
+            (mt_lu + border_box_h + mb.margin.top, ph_lu - mb.margin.bottom)
         }
-        let font_id = fonts.resolve(families, mb.font_weight, mb.font_style)
-        let font_size = if mb.font_size > 0.0 { mb.font_size } else { 8.5 }
-        let text_w = fonts.measure_text(font_id, text, font_size, 0.0)
-        let ascent = fonts.ascent_pt(font_id, font_size)
-        let descent = -fonts.descent_pt(font_id, font_size)
-
-        let align = match mb.kind {
-            MarginBoxKind.TopLeft
-            | MarginBoxKind.BottomLeft
-            | MarginBoxKind.LeftTop
-            | MarginBoxKind.LeftMiddle
-            | MarginBoxKind.LeftBottom => TextAlign.Left
-            MarginBoxKind.TopCenter
-            | MarginBoxKind.BottomCenter
-            | MarginBoxKind.TopLeftCorner
-            | MarginBoxKind.TopRightCorner
-            | MarginBoxKind.BottomLeftCorner
-            | MarginBoxKind.BottomRightCorner => TextAlign.Center
-            MarginBoxKind.TopRight
-            | MarginBoxKind.BottomRight
-            | MarginBoxKind.RightTop
-            | MarginBoxKind.RightMiddle
-            | MarginBoxKind.RightBottom => TextAlign.Right
-        }
-        let tx = align_line_x(box_rect.x, box_rect.w, text_w, align)
-        let ty = if is_side {
+        let side_inset: f64 = if is_side { 4.0 } else { 0.0 }
+        let content_y0 = area_y0 + mb.padding.top + side_inset
+        let content_y1 = area_y1 - mb.padding.bottom - side_inset
+        let content_x = mrect.x + mb.padding.left
+        let text_w = std.f64.max(1.0, mrect.w - mb.padding.left - mb.padding.right)
+        let valign = if is_side {
             match mb.kind {
-                MarginBoxKind.LeftTop | MarginBoxKind.RightTop => box_rect.y + ascent + 4.0
-                MarginBoxKind.LeftBottom | MarginBoxKind.RightBottom => box_rect.y + box_rect.h - descent - 4.0
-                _ => box_rect.y + box_rect.h * 0.5 + (ascent - descent) * 0.5
+                MarginBoxKind.LeftTop | MarginBoxKind.RightTop => VerticalAlign.Top
+                MarginBoxKind.LeftBottom | MarginBoxKind.RightBottom => VerticalAlign.Bottom
+                _ => mb.vertical_align
             }
         } else {
-            // Blink default vertical-align: middle inside the @page margin box!
-            box_rect.y + box_rect.h * 0.5 + (ascent - descent) * 0.5
+            mb.vertical_align
         }
-        if fonts.is_truetype(font_id) {
-            ty = blink_snap_px_pt(ty)
+        paint_margin_box_text(mut cmds, mb, text, content_x, text_w, content_y0, content_y1, valign, mut fonts)
+    }
+}
+
+// One laid-out margin box line: shaped runs in visual order and its line box metrics.
+priv struct MbLine {
+    runs: Vec<TextRun>
+    width: f64
+    ascent: f64
+    descent: f64
+}
+
+// [start, end) code point ranges of `cps[from..to]` drawn with one font each: per-character
+// font fallback over the box's font-family list, as body text does (resolve_word_run_font).
+priv fn mb_font_runs(
+    fonts: FontRegistry,
+    primary: u32,
+    families: Vec<str>,
+    weight: u16,
+    style: FontStyle,
+    cps: [u32],
+    from: u64,
+    to: u64,
+) -> Vec<(u32, u64, u64)> {
+    let out: Vec<(u32, u64, u64)> = []
+    let i = from
+    while i < to {
+        let k = i
+        while k + 1u64 < to && (cps[k] == 0x200Cu32 || cps[k] == 0x200Du32) {
+            k += 1u64
         }
-        let run = fonts.shape_run(font_id, text, font_size, mb.color, tx, ty, 0.0, 0.0)
-        cmds.push(DrawCommand.DrawText { run: move run })
+        let fid = fonts.resolve_for_codepoint_with_primary(primary, families, weight, style, cps[k])
+        let start = i
+        i += 1u64
+        while i < to {
+            let c = cps[i]
+            if c == 0x200Cu32 || c == 0x200Du32 || (text_is_combining_mark(c) && fonts.has_glyph(fid, c)) {
+                i += 1u64
+                continue
+            }
+            if fonts.resolve_for_codepoint_with_primary(primary, families, weight, style, c) != fid {
+                break
+            }
+            i += 1u64
+        }
+        out.push((fid, start, i))
+    }
+    out
+}
+
+priv fn mb_cps_str(cps: [u32], from: u64, to: u64) -> str {
+    let v: Vec<u32> = Vec.with_capacity<u32>(to - from)
+    for k in from..to {
+        v.push(cps[k])
+    }
+    encode_utf8_codepoints(v)
+}
+
+priv fn mb_measure(
+    fonts: FontRegistry,
+    primary: u32,
+    mb: PageMarginBox,
+    families: Vec<str>,
+    font_size: f64,
+    cps: [u32],
+    from: u64,
+    to: u64,
+) -> f64 {
+    let w: f64 = 0.0
+    for r in mb_font_runs(fonts, primary, families, mb.font_weight, mb.font_style, cps, from, to) {
+        let (fid, s0, s1) = r
+        w += fonts.measure_text(fid, mb_cps_str(cps, s0, s1), font_size, mb.letter_spacing)
+    }
+    w
+}
+
+// Breaks one hard line of the box's text at spaces so each line fits `max_w`
+// (a block container's normal wrapping; a word wider than the box stays on its own line).
+priv fn mb_wrap_line(
+    fonts: FontRegistry,
+    primary: u32,
+    mb: PageMarginBox,
+    families: Vec<str>,
+    font_size: f64,
+    line: str,
+    max_w: f64,
+    mut out: Vec<str>,
+) -> () {
+    let cps = decode_utf8_codepoints(line)
+    let n = cps.len()
+    let can_wrap = mb.white_space != WhiteSpace.Nowrap && mb.white_space != WhiteSpace.Pre
+    if !can_wrap || mb_measure(fonts, primary, mb, families, font_size, cps.view_of(), 0u64, n) <= max_w + 0.01 {
+        out.push(line.clone())
+        return
+    }
+    let space_w = fonts.measure_text(primary, " ", font_size, mb.letter_spacing)
+    let line_s: u64 = 0
+    let line_e: u64 = 0
+    let line_w: f64 = 0.0
+    let has_word = false
+    let i: u64 = 0
+    while i < n {
+        while i < n && cps[i] == 32u32 {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let ws = i
+        while i < n && cps[i] != 32u32 {
+            i += 1u64
+        }
+        let ww = mb_measure(fonts, primary, mb, families, font_size, cps.view_of(), ws, i)
+        if has_word && line_w + space_w + ww > max_w + 0.01 {
+            out.push(mb_cps_str(cps.view_of(), line_s, line_e))
+            line_s = ws
+            line_w = ww
+        } else if has_word {
+            line_w += space_w + ww
+        } else {
+            line_s = ws
+            line_w = ww
+            has_word = true
+        }
+        line_e = i
+    }
+    if has_word {
+        out.push(mb_cps_str(cps.view_of(), line_s, line_e))
+    }
+}
+
+// Shapes one line: UAX #9 levels and visual order (Rule L2), then per-character font
+// fallback inside each level run, shaped like body text (emit_bidi_line_atoms).
+priv fn mb_shape_line(
+    mut fonts: FontRegistry,
+    primary: u32,
+    mb: PageMarginBox,
+    families: Vec<str>,
+    font_size: f64,
+    line: str,
+) -> MbLine {
+    let base_rtl = mb.direction == Direction.Rtl
+    let cps = decode_utf8_codepoints(line)
+    let n = cps.len()
+    let spans: Vec<BidiRunSpan> = if base_rtl || text_has_rtl_chars(line) || text_has_bidi_controls(line) {
+        bidi_split_visual_runs(cps.view_of(), base_rtl)
+    } else {
+        [BidiRunSpan { start: 0u64, end: n, is_rtl: false }]
+    }
+    let runs: Vec<TextRun> = []
+    let width: f64 = 0.0
+    let used: Vec<u32> = [primary]
+    for span in spans {
+        let parts = mb_font_runs(fonts, primary, families, mb.font_weight, mb.font_style, cps.view_of(), span.start, span.end)
+        let np = parts.len()
+        for pi in 0..np {
+            let (fid, s0, s1) = if span.is_rtl { parts[np - 1u64 - pi] } else { parts[pi] }
+            let txt = mb_cps_str(cps.view_of(), s0, s1)
+            if text_strip_format_ignorables(txt).is_empty() {
+                continue
+            }
+            let has_rtl = text_has_rtl_chars(txt)
+            let eff = if span.is_rtl {
+                if has_rtl || txt == " " || !fonts.is_truetype(fid) {
+                    txt.clone()
+                } else {
+                    let wrapped = "\u{202E}"
+                    wrapped.push(txt)
+                    wrapped.push("\u{200F}\u{202C}")
+                    wrapped
+                }
+            } else if has_rtl {
+                let wrapped = "\u{202D}"
+                wrapped.push(txt)
+                wrapped.push("\u{202C}")
+                wrapped
+            } else {
+                txt.clone()
+            }
+            let run = fonts.shape_run(fid, eff, font_size, mb.color, 0.0, 0.0, mb.letter_spacing, 0.0)
+            width += run.width
+            runs.push(move run)
+            let seen = for u in used { if u == fid { break true } } else { false }
+            if !seen {
+                used.push(fid)
+            }
+        }
+    }
+    // Line box of line-height: normal: the strut plus every used font, with Blink's
+    // integer-px metrics and floored half-leading (blink_leading_space).
+    let asc_max: f64 = 0.0
+    let desc_max: f64 = 0.0
+    for fid in used {
+        let a = fonts.ascent_pt(fid, font_size)
+        let d = -fonts.descent_pt(fid, font_size)
+        let lh = fonts.normal_line_height_pt(fid, font_size)
+        let (asc_lead, desc_lead) = blink_leading_space(fonts.is_truetype(fid), lh, a, d)
+        asc_max = std.f64.max(asc_max, a + asc_lead)
+        desc_max = std.f64.max(desc_max, d + desc_lead)
+    }
+    MbLine { runs, width, ascent: asc_max, descent: desc_max }
+}
+
+// Chrome draws a margin box baseline at its LayoutUnit position rounded to whole px,
+// with exact halves going up the page (measured: 1078.5px -> 1078px, 1100.52px -> 1101px).
+priv fn mb_snap_baseline_pt(pt: f64) -> f64 {
+    let lu = std.f64.floor(pt * (96.0 / 72.0) * 64.0 + 0.5)
+    std.f64.ceil((lu - 32.0) / 64.0) * 0.75
+}
+
+// Draws a margin box's text in its content box: wrapped to the box width, each line
+// bidi-reordered and font-fallback shaped, aligned by text-align and stacked by
+// vertical-align (top / middle / bottom) like a one-cell block.
+priv fn paint_margin_box_text(
+    mut cmds: Vec<DrawCommand>,
+    mb: PageMarginBox,
+    raw_text: str,
+    x: f64,
+    w: f64,
+    y0: f64,
+    y1: f64,
+    valign: VerticalAlign,
+    mut fonts: FontRegistry,
+) -> () {
+    let families: Vec<str> = if !mb.font_families.is_empty() {
+        mb.font_families.clone()
+    } else if !mb.font_family.is_empty() {
+        [mb.font_family.clone()]
+    } else {
+        []
+    }
+    let primary = fonts.resolve(families, mb.font_weight, mb.font_style)
+    let font_size = if mb.font_size > 0.0 { mb.font_size } else { 12.0 }
+    let transformed = transform_text(raw_text, mb.text_transform)
+    let collapsed = collapse_whitespace(transformed, mb.white_space)
+    let trims = mb.white_space == WhiteSpace.Normal || mb.white_space == WhiteSpace.Nowrap || mb.white_space == WhiteSpace.PreLine
+    let line_texts: Vec<str> = []
+    for hard in collapsed.split("\n") {
+        let h = if trims { hard.trim() } else { hard.clone() }
+        mb_wrap_line(fonts, primary, mb, families, font_size, h, w, mut line_texts)
+    }
+    let lines: Vec<MbLine> = []
+    let total_h: f64 = 0.0
+    for lt in line_texts {
+        let l = mb_shape_line(mut fonts, primary, mb, families, font_size, lt)
+        total_h += l.ascent + l.descent
+        lines.push(move l)
+    }
+    if lines.is_empty() {
+        return
+    }
+    let rtl = mb.direction == Direction.Rtl
+    let align = match mb.text_align {
+        TextAlign.Start | TextAlign.Justify => if rtl { TextAlign.Right } else { TextAlign.Left }
+        TextAlign.End => if rtl { TextAlign.Left } else { TextAlign.Right }
+        other => other
+    }
+    let top = match valign {
+        VerticalAlign.Top => y0
+        VerticalAlign.Bottom => y1 - total_h
+        _ => y0 + (y1 - y0 - total_h) * 0.5
+    }
+    let snap = fonts.is_truetype(primary)
+    let line_top = top
+    for l in move lines {
+        let base = line_top + l.ascent
+        let ty = if snap { mb_snap_baseline_pt(base) } else { base }
+        let pen = align_line_x(x, w, l.width, align)
+        if rtl && align == TextAlign.Right && l.width > w {
+            pen = x + w - l.width
+        }
+        line_top += l.ascent + l.descent
+        for r in move l.runs {
+            let rw = r.width
+            r.x = pen
+            r.y = ty
+            pen += rw
+            cmds.push(DrawCommand.DrawText { run: move r })
+        }
     }
 }
 
@@ -5916,7 +6936,7 @@ priv fn paginate_into_builders_impl(
     } else {
         Direction.Ltr
     }
-    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir)
+    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir, root_box.style_id.to_u64())
     // CSS Backgrounds 3 §2.11.2: propagate <body> / root canvas background to the page area on every page
     let root_sid_u = root_box.style_id.to_u64()
     if root_sid_u < p.style_pool.styles.len() && !p.style_pool.styles[root_sid_u].background_color.is_transparent() {
@@ -6060,6 +7080,7 @@ priv fn box_tree_needs_writer_objects(
         if style_pool.styles[sid].opacity < 0.999
             || style_pool.styles[sid].background_gradient.is_some()
             || style_pool.styles[sid].background_radial_gradient.is_some()
+            || style_pool.styles[sid].background_conic_gradient.is_some()
         {
             return true
         }
@@ -6102,25 +7123,32 @@ priv fn paint_single_page_builder(
 ) -> (f64, f64) {
     let pw = pb.spec.width
     let ph = pb.spec.height
+    let fixed_ox = pb.content_x
+    let fixed_oy = pb.content_y
 
     // Optional @page background fill + propagated <body> canvas background
     paint_page_bg(mut cmds, pb, canvas_bg)
+    begin_page_content_scale(mut cmds, pb)
+    let pg_scale = pb.scale
 
     // Paint page flow boxes in z-index order (moves boxes & text runs with 0 clones!)
-    paint_children_z_ordered(mut cmds, move pb.boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    let page_clip = page_content_clip(pb)
+    let page_boxes = move pb.boxes
+    order_floats_for_paint(mut page_boxes, style_pool)
+    paint_children_z_ordered(mut cmds, move page_boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
+    end_page_content_scale(mut cmds, pg_scale)
 
-    // Paint position: fixed elements on EVERY page, relative to the page area
+    // Paint position: fixed elements on EVERY page, against its page area
     paint_fixed_boxes_into(
-        mut cmds, fixed_boxes, style_pool, edge_pool, mut run_pool, mut extras, fonts, images,
-        pb.content_x, pb.content_y,
+        mut cmds, fixed_boxes, style_pool, edge_pool, mut run_pool, mut extras, fonts, images, fixed_ox, fixed_oy, page_sheet_clip(pw, ph),
     )
 
     // Paint @page margin boxes with live counter(page), counter(pages), and string() values
     paint_margin_boxes(
         mut cmds,
         pb.spec,
-        pb.content_w,
-        pb.content_h,
+        pb.content_w * pg_scale,
+        pb.content_h * pg_scale,
         pb.margin_left_lu,
         pb.raw_right_x,
         page_num,
@@ -6270,8 +7298,8 @@ pub fn paginate_document_compressed(
             paint_margin_boxes(
                 mut built.stream_cmds,
                 pb.spec,
-                pb.content_w,
-                pb.content_h,
+                pb.content_w * pb.scale,
+                pb.content_h * pb.scale,
                 pb.margin_left_lu,
                 pb.raw_right_x,
                 page_num,
@@ -6378,7 +7406,7 @@ pub fn StreamingPaginatorSession.begin(
     } else {
         Direction.Ltr
     }
-    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir)
+    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir, root_box.style_id.to_u64())
     p.stream_active = true
     p.stream_compress = options.compress
     p.lazy_ctx = .Some(move lazy_ctx)
@@ -6949,7 +7977,7 @@ pub fn StreamingPaginatorSession.finish_trailer(
     mut sess: StreamingPaginatorSession,
     meta: DocumentMeta,
     fonts: [PdfFontResource],
-    images: [DecodedImage],
+    mut images: Vec<DecodedImage>,
 ) -> () {
     if std.mem.take(mut sess.p.sw) is .Some(sw) {
         // Resolve & emit any deferred /Annots arrays (if streamed pages contained links)
@@ -6968,7 +7996,7 @@ pub fn StreamingPaginatorSession.finish_trailer(
         }
         sess.p.deferred_annots = []
         sess.p.raw_links = []
-        sw.write_trailer_and_eof(meta, fonts, images, sess.p.outlines.view_of())
+        sw.write_trailer_and_eof(meta, fonts, mut images, sess.p.outlines.view_of())
         sess.p.sw = .Some(move sw)
     }
 }

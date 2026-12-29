@@ -312,6 +312,44 @@ test "engine keeps tfoot and trailing content after a long streamed table" {
     }
 }
 
+test "engine draws text in anonymous table boxes around a long streamed table" {
+    // A long table streams in batches, and the DOM goes back to the parser after the
+    // first one: the anonymous wrappers made for the earlier content must not leak into
+    // it. Text directly in display:table / stray cells must show before and after it.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for n in [20u64, 300u64] {
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("<html><head><style>.p::before{content:\"PSEUDO\" attr(data-k)}</style></head><body>")
+        sb.push_str("<div style=\"display:table\">ANONBEFORE</div><div class=\"p\" data-k=\"FLEXBEFORE\" style=\"display:flex\">x</div>")
+        sb.push_str("<div><span style=\"display:table-cell\">STRAYCELL</span></div>")
+        sb.push_str("<table><tbody>")
+        for i in 1..(n + 1u64) {
+            sb.push_str("<tr><td>R")
+            sb.push_u64(i)
+            sb.push_str("</td><td>V</td></tr>")
+        }
+        sb.push_str("</tbody></table><div style=\"display:table\">ANONAFTER</div>")
+        sb.push_str("<div style=\"display:grid\">GRIDAFTER</div><div class=\"p\" data-k=\"GRIDAFTER2\" style=\"display:grid\">y</div><p>TAILMARKER</p></body></html>")
+        let html = sb.to_str()?
+        let res = render_html_to_pdf(html, opts)
+        let bytes = res.pdf_bytes.view_of()
+        assert engine_test_bytes_contains_ascii(bytes, "ANONBEFORE")
+        assert engine_test_bytes_contains_ascii(bytes, "STRAYCELL")
+        assert engine_test_bytes_contains_ascii(bytes, "ANONAFTER")
+        assert engine_test_bytes_contains_ascii(bytes, "GRIDAFTER")
+        assert engine_test_bytes_contains_ascii(bytes, "PSEUDOFLEXBEFORE")
+        assert engine_test_bytes_contains_ascii(bytes, "PSEUDOGRIDAFTER2")
+        assert engine_test_bytes_contains_ascii(bytes, "TAILMARKER")
+        let last = std.bytes.Bytes.new()
+        last.push_str("(R")
+        last.push_u64(n)
+        last.push_str(")")
+        let last_s = last.to_str()?
+        assert engine_test_bytes_contains_ascii(bytes, last_s)
+    }
+}
+
 // ============================================================================
 // Adversarial, Boundary, Multimedia, I18N & Options Tests
 // ============================================================================
@@ -1007,6 +1045,301 @@ test "engine gh6 soft hyphen pdf output unbroken vs narrow broken" {
 
 
 
+
+test "engine small-caps keeps the source letters in the text layer and text-shadow draws paths" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: "SynthSc", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let opts = RenderOptions.default()
+    opts.compress = false
+    // small-caps: "v" is drawn as a small "V" but copies as "v" (/ActualText <FEFF0076>)
+    let sc = render_html_to_pdf_with_registries("<p style=\"font-family: 'SynthSc'; font-variant: small-caps\">Av</p>", opts.clone(), mut fonts, mut imgs)
+    assert engine_test_bytes_contains_ascii(sc.pdf_bytes.view_of(), "/ActualText <FEFF0076>")
+
+    // text-shadow on an embedded font: a red filled glyph outline (path, not text) behind the text
+    fonts.reset_render_state()
+    let sh = render_html_to_pdf_with_registries("<p style=\"font-family: 'SynthSc'; text-shadow: 2px 2px 0 red\">AV</p>", opts.clone(), mut fonts, mut imgs)
+    let b = sh.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "1 0 0 rg")
+    assert engine_test_bytes_contains_ascii(b, " cm\n")
+    assert engine_test_count_ascii(b, " TJ") + engine_test_count_ascii(b, " Tj") == 1u32
+
+    // Standard-14 text: the shadow copy is text, marked so text extraction skips it
+    let s14 = render_html_to_pdf("<p style=\"font-family: Helvetica; text-shadow: 1px 1px 0 #00f\">Hi</p>", opts)
+    assert engine_test_bytes_contains_ascii(s14.pdf_bytes.view_of(), "/Artifact BMC\n/Span << /ActualText () >> BDC")
+    assert engine_test_bytes_contains_ascii(s14.pdf_bytes.view_of(), "0 0 1 rg")
+}
+
+test "engine shrinks a document wider than the page to fit, like Chrome printing" {
+    // Default page: A4, 42.52pt margins, page area 681px (510.75pt) wide. A
+    // 1000px box after the 8px body margin makes the document 1008px wide:
+    // Chrome lays it out again 1008/681 times wider and draws it at 68%.
+    let html = "<html><body><div style=\"width:1000px;height:20px;background:#ccc;text-align:right\"><a href=\"https://x.test/\">link</a></div><p>Hello</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0] == "content wider than page: shrunk to 68%"
+    // The page content is drawn scaled (0.675595 = 510.75 / 756) and clipped to the page area.
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "q\n0.675595 0 0 0.675595 ")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " re\nW n\n")
+    // The link at the box's right end is moved with the content, onto the page.
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/Rect [541.339 ")
+
+    // Content that fits is not touched.
+    let fits = render_html_to_pdf("<html><body><div style=\"width:600px;height:20px\"></div><p>Hello</p></body></html>", opts)
+    assert fits.warnings.is_empty()
+    assert !engine_test_bytes_contains_ascii(fits.pdf_bytes.view_of(), " re\nW n\n")
+}
+
+test "engine shrinks at most to two thirds and cuts content still wider" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf("<html><body><p style=\"white-space:nowrap\">wide</p><div style=\"width:3000px;height:20px\"></div></body></html>", opts)
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0] == "content wider than page: shrunk to 67%, cut at the right edge"
+}
+
+test "engine shrink to fit makes pages taller in layout units, so fewer pages" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><head><style>p{margin:0;line-height:20px}</style></head><body>")
+    for i in 0..120u64 {
+        b.push_str("<p>Line ")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    let raw_narrow = b.clone()
+    b.push_str("<div style=\"width:1000px;height:1px\"></div></body></html>")
+    raw_narrow.push_str("</body></html>")
+    let opts = RenderOptions.default()
+    let narrow_vec = std.bytes.Bytes.into_vec(move raw_narrow)
+    let wide_vec = std.bytes.Bytes.into_vec(move b)
+    let narrow = render_html_to_pdf(std.bytes.to_str(narrow_vec.view_of())?, opts)
+    let wide = render_html_to_pdf(std.bytes.to_str(wide_vec.view_of())?, opts)
+    assert narrow.page_count == 3u32
+    assert wide.page_count == 2u32
+}
+
+test "engine shrinks a wide document on the streaming table path too" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body><div style=\"width:900px;height:10px\"></div><table><tbody>")
+    for i in 1..301u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(std.bytes.to_str(raw.view_of())?, opts)
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0] == "content wider than page: shrunk to 75%"
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "Row 300")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " re\nW n\n")
+}
+
+test "engine viewport units, media queries and fixed boxes use the page area" {
+    let html = """
+    <html><head><style>
+      @page { size: A4; margin: 72pt; }
+      body { margin: 0; }
+      .b { width: 50vw; height: 10pt; background: #ff0000; }
+      @media (min-width: 500pt) { .m::after { content: "WIDEVIEW"; } }
+      @media (max-width: 460pt) { .m::before { content: "PAGEAREA"; } }
+    </style></head><body>
+      <div class="b"></div><div class="m">x</div>
+      <div style="position: fixed; left: 10pt; top: 20pt; width: 10vw; height: 5pt; background: #00ff00"></div>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let bytes = res.pdf_bytes.view_of()
+    // page area 451.28pt (602px): 50vw = 225.75pt, not half the 595pt page
+    assert engine_test_bytes_contains_ascii(bytes, " 225.75 ")
+    assert engine_test_bytes_contains_ascii(bytes, "PAGEAREA")
+    assert !engine_test_bytes_contains_ascii(bytes, "WIDEVIEW")
+    // the fixed box starts 10pt into the page area (72 + 10), 10vw wide
+    assert engine_test_bytes_contains_ascii(bytes, "81.75 745.17 45.75 ")
+}
+
+test "engine visibility hidden text is not emitted but visible descendants are" {
+    let html = "<!doctype html><html><head><style>body { font-family: Helvetica; font-size: 11pt; } td { border: 1pt solid #000; }</style></head><body><p>Shown <span style=\"visibility: hidden\">SpanGhost</span> tail</p><div style=\"visibility: hidden; width: 200pt\">BlockGhost words that wrap onto more than one line here <span style=\"visibility: visible\">KeptChild</span> AfterGhost</div><div style=\"visibility: collapse\">CollapseGhost</div><table style=\"border-collapse: collapse\"><tr><td>CellShown</td><td style=\"visibility: hidden\">CellGhost</td></tr></table></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "Shown")
+    assert engine_test_bytes_contains_ascii(b, "KeptChild")
+    assert engine_test_bytes_contains_ascii(b, "CellShown")
+    assert !engine_test_bytes_contains_ascii(b, "SpanGhost")
+    assert !engine_test_bytes_contains_ascii(b, "BlockGhost")
+    assert !engine_test_bytes_contains_ascii(b, "AfterGhost")
+    assert !engine_test_bytes_contains_ascii(b, "CollapseGhost")
+    assert !engine_test_bytes_contains_ascii(b, "CellGhost")
+}
+
+test "engine text clipped away by overflow or outside the page area is not emitted" {
+    let html = "<!doctype html><html><head><style>body { font-family: Helvetica; font-size: 10pt; margin: 0; } p { margin: 0; }</style></head><body><div style=\"height: 5pt; overflow: hidden\"><p>FirstLineKept</p><p>SecondLineCut</p><p>ThirdLineCut</p></div><div style=\"max-height: 5pt; overflow: clip\"><p>ClipKept</p><p>ClipGone</p></div><div style=\"height: 14pt\"><p>VisibleOverflowA</p><p>VisibleOverflowB</p></div><p style=\"margin-top: 30pt; margin-left: -2000pt\">OffPageLeft</p><p>LastLineKept</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "FirstLineKept")
+    assert engine_test_bytes_contains_ascii(b, "ClipKept")
+    assert engine_test_bytes_contains_ascii(b, "VisibleOverflowA")
+    assert engine_test_bytes_contains_ascii(b, "VisibleOverflowB")
+    assert engine_test_bytes_contains_ascii(b, "LastLineKept")
+    assert !engine_test_bytes_contains_ascii(b, "SecondLineCut")
+    assert !engine_test_bytes_contains_ascii(b, "ThirdLineCut")
+    assert !engine_test_bytes_contains_ascii(b, "ClipGone")
+    assert !engine_test_bytes_contains_ascii(b, "OffPageLeft")
+}
+
+test "engine conic gradients are drawn and two-position repeating stops keep their size" {
+    let html = "<!doctype html><html><head><style>body { margin: 0; } div { width: 300pt; height: 75pt; }</style></head><body><div style=\"background: conic-gradient(from 90deg, red, blue)\"></div><div style=\"background: repeating-linear-gradient(90deg, #000 0 10px, #fff 10px 20px)\"></div><div style=\"background: repeating-radial-gradient(circle, #000 0 10px, #fff 10px 20px)\"></div></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    // Conic: a function-based shading driven by atan, starting at 90deg.
+    assert engine_test_bytes_contains_ascii(b, "/ShadingType 1")
+    assert engine_test_bytes_contains_ascii(b, "atan 90 sub 360 div")
+    // 20px period on a 300pt (400px) line: 0.05 of the line, not twice that.
+    assert engine_test_bytes_contains_ascii(b, "0 sub 20 mul dup floor sub 0.05 mul 0 add")
+    // Radial rings: 20px = 15pt period measured along the ray (here: the farthest corner).
+    assert engine_test_count_ascii(b, "/FunctionType 4") >= 3u32
+}
+
+test "engine margin box text with arabic uses the family's fallback font without missing glyph warnings" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert pt_mb_fonts(mut fonts)
+    let html = "<html><head><style>@page { margin: 15mm; @bottom-right { content: \"AV بلا\"; font-family: MbSans; font-size: 9px; } @top-left { content: \"بلا AV\"; } }</style></head><body style=\"font-family: MbSans\"><p>AV</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf_with_registries(html, opts, mut fonts, mut imgs)
+    assert res.page_count == 1u32
+    // Before: one font for the whole box -> "no glyph for U+0628 / U+0644 / U+0627"
+    assert res.warnings.is_empty()
+}
+
+priv fn engine_test_png_uri_of(width: u32, height: u32, bit_depth: u8, color_type: u8, raw_rows: [u8]) -> str {
+    let png = std.bytes.Bytes.new()
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0u64..8u64 { png.push_byte(sig[i]) }
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    engine_test_push_png_chunk(mut png, "IHDR", ihdr.view_of())
+    let zdata = zlib_compress(raw_rows)
+    engine_test_push_png_chunk(mut png, "IDAT", zdata.view_of())
+    let empty: Vec<u8> = []
+    engine_test_push_png_chunk(mut png, "IEND", empty.view_of())
+    let b64 = engine_test_base64_encode(png.view_of())
+    "data:image/png;base64,$b64"
+}
+
+test "engine writes 16-bit png idat as is and alpha png as predicted flate with smask" {
+    // 2x1 RGB 16-bit and 2x1 gray 16-bit: IDAT passthrough at 16 bits per component
+    let rgb16: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 200, 201, 202, 203, 204, 205]
+    let gray16: Vec<u8> = [0, 9, 9, 250, 250]
+    // 2x2 RGBA 8-bit: decoded row by row into colour + alpha Flate streams with /Predictor 15
+    let rgba_uri = engine_test_make_png_uri()
+    let rgb_uri = engine_test_png_uri_of(2u32, 1u32, 16u8, 2u8, rgb16.view_of())
+    let gray_uri = engine_test_png_uri_of(2u32, 1u32, 16u8, 0u8, gray16.view_of())
+    let html = """
+    <!doctype html><html><body>
+      <img src="$rgb_uri" style="width: 40pt"><img src="$gray_uri" style="width: 40pt">
+      <img src="$rgba_uri" style="width: 40pt">
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "/ColorSpace /DeviceRGB /BitsPerComponent 16 /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 16 /Columns 2 >>")
+    assert engine_test_bytes_contains_ascii(pdf, "/ColorSpace /DeviceGray /BitsPerComponent 16 /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 16 /Columns 2 >>")
+    assert engine_test_bytes_contains_ascii(pdf, "/Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns 2 >> /Filter /FlateDecode")
+    assert engine_test_bytes_contains_ascii(pdf, "/Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 2 >> /SMask ")
+    assert engine_test_count_ascii(pdf, "/Subtype /Image") == 4u32
+}
+
+test "engine draws one xobject for a long data uri used twice" {
+    // 40x30 gray: a data URI longer than the 256 bytes kept as a cache key
+    let rows: Vec<u8> = []
+    for y in 0u64..30u64 {
+        rows.push(0u8)
+        for x in 0u64..40u64 {
+            rows.push(((x * 7u64 + y * 13u64) % 251u64).to_u8())
+        }
+    }
+    let uri = engine_test_png_uri_of(40u32, 30u32, 8u8, 0u8, rows.view_of())
+    assert uri.len() > 256u64
+    let html = """
+    <!doctype html><html><body>
+      <img src="$uri" style="width: 40pt"><img src="$uri" style="width: 80pt">
+      <div style="width: 60pt; height: 30pt; background-image: url('$uri')"></div>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Subtype /Image") == 1u32
+}
+
+test "engine draws css backgrounds and font faces from long data uris kept out of the css" {
+    // 80x60 gray noise PNG: a data URI of several KiB
+    let rows: Vec<u8> = []
+    let s: u32 = 7u32
+    for _ in 0u64..60u64 {
+        rows.push(0u8)
+        for _ in 0u64..80u64 {
+            rows.push(img_test_lcg(mut s))
+        }
+    }
+    let uri = engine_test_png_uri_of(80u32, 60u32, 8u8, 0u8, rows.view_of())
+    assert uri.len() > 4096u64
+    // A TrueType font with zero padding after its tables: a data URI over 4 KiB
+    let ttf = font_test_build_synthetic_ttf()
+    for _ in 0u64..4000u64 {
+        ttf.push(0u8)
+    }
+    let ttf_b64 = engine_test_base64_encode(ttf.view_of())
+    let html = """
+    <!doctype html><html><head><style>
+      @font-face { font-family: "BigFont"; src: url("data:font/ttf;base64,$ttf_b64") format("truetype"); }
+      .bg { width: 90pt; height: 60pt; background: url("$uri") no-repeat; background-size: 30pt 20pt }
+      p { font-family: "BigFont" }
+    </style></head><body>
+      <div class="bg"></div>
+      <div style="width: 90pt; height: 60pt; background-image: url('$uri')"></div>
+      <img src="$uri" style="width: 30pt">
+      <p>AV</p>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    let pdf = res.pdf_bytes.view_of()
+    // One image for the three uses (the <img> and both backgrounds; the repeating one draws 4 tiles)
+    assert engine_test_count_ascii(pdf, "/Subtype /Image") == 1u32
+    assert engine_test_count_ascii(pdf, "/Im1 Do") == 6u32
+    // The font face was registered and embedded
+    assert engine_test_bytes_contains_ascii(pdf, "/FontFile2")
+}
 
 test "engine viewport units and media queries use the page area" {
     // A4 with 15mm margins: page area about 510 x 757pt. 90vh of the page area leaves room for

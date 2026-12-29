@@ -1,14 +1,18 @@
 #!/bin/sh
+# BLOODPDF_MAX_MEMORY_BYTES (a multiple of 65536) caps the module's linear memory: a render that
+# needs more traps cleanly instead of growing past a host's memory limit (Workers: 128 MB).
+EXTRA=""
+if [ -n "$BLOODPDF_MAX_MEMORY_BYTES" ]; then EXTRA="--max-memory=$BLOODPDF_MAX_MEMORY_BYTES"; fi
 for bin in wasm-ld-23 wasm-ld-22 /opt/homebrew/opt/lld/bin/wasm-ld wasm-ld; do
   if [ -x "$bin" ] || command -v "$bin" >/dev/null 2>&1; then
-    exec "$bin" "$@" -z stack-size=262144
+    exec "$bin" "$@" -z stack-size=262144 $EXTRA
   fi
 done
 for candidate in \
   "$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-lld" \
   "$HOME/.rustup/toolchains/"*/lib/rustlib/*/bin/rust-lld; do
   if [ -x "$candidate" ]; then
-    exec "$candidate" -flavor wasm "$@" -z stack-size=262144
+    exec "$candidate" -flavor wasm "$@" -z stack-size=262144 $EXTRA
   fi
 done
 echo "bloodpdf: wasm-ld not found (install lld-22+ or rustup)" >&2

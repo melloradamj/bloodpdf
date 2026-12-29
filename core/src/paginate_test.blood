@@ -1162,6 +1162,22 @@ test "paginate negative top margin at the start of the document pulls content ov
     assert pt_approx(pt_fills_bottom(fills.view_of()), 60.0, 0.6)
 }
 
+test "paginate root top padding moves its first child down on the first page" {
+    // body { padding-top } without a visible border or background: its first child starts below
+    // the padding (it was dropped, the child sat at the page area top)
+    let html = """
+    <html><head><style>
+      @page { size: 300pt 300pt; margin: 20pt; }
+      body { margin: 0; padding-top: 50pt; }
+      div { margin-top: 6pt; height: 30pt; background: #102030; }
+    </style></head><body><div></div></body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let fills = pt_page_fills(out.pages[0], 16u8, 32u8, 48u8)
+    assert fills.len() == 1u64
+    assert pt_approx(pt_fills_top(fills.view_of()), 76.0, 0.6)
+}
+
 test "paginate wave2 table tbody background survives split and rowspan group stays together" {
     // Content height = 160 - 40 = 120pt. thead=20pt, 3 normal rows=75pt -> used=95pt, rem=25pt.
     // Row 4 has rowspan=2 (50pt total > 25pt) -> whole rowspan pair moves cleanly to page 2!

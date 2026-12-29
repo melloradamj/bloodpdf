@@ -1871,6 +1871,19 @@ priv fn Paginator.apply_flow_gap(mut p: Paginator, gap: f64, next_h: f64, next_t
     }
 }
 
+// Where the root's first in-flow child starts on the first page, below the page area top: the
+// root's top margin, padding and border, then the child's margin (`gap`, from the root's content
+// top), collapsed with the root's margin when nothing separates them. A negative result (a
+// negative margin at the start of the document) pulls the content up over the page's top edge,
+// as in Chrome, which cuts it off there.
+priv fn root_first_child_top(root_e: BoxEdges, root_mt: f64, can_collapse: bool, gap: f64) -> f64 {
+    if can_collapse && gap >= 0.0 {
+        std.f64.max(root_mt, gap)
+    } else {
+        root_mt + root_e.padding.top + root_e.border.top + gap
+    }
+}
+
 // After a forced break the next box keeps its (collapsed) top margin, like Chrome.
 priv fn Paginator.keep_margin_after_forced_break(mut p: Paginator, top_margin: f64) -> () {
     if p.after_forced_break && p.page_is_empty {
@@ -7016,13 +7029,7 @@ priv fn paginate_into_builders_impl(
                 let gap = child.rect.y - prev_end_y
                 if !applied_root_mt && p.cur_page == 0u32 && p.page_is_empty {
                     applied_root_mt = true
-                    let first_top = if root_can_collapse_top && gap >= 0.0 {
-                        std.f64.max(root_mt, gap)
-                    } else {
-                        root_mt + gap
-                    }
-                    // A negative top margin at the start of the document pulls the content up
-                    // over the page's top edge, as in Chrome (which cuts it off there).
+                    let first_top = root_first_child_top(root_e, root_mt, root_can_collapse_top, gap)
                     if first_top < 0.0 || first_top <= p.remaining_h() {
                         p.cursor_y = p.cursor_y + first_top
                     }
@@ -7467,12 +7474,8 @@ pub fn StreamingPaginatorSession.begin(
             let gap = child.rect.y - prev_end_y
             if !applied_root_mt && p.cur_page == 0u32 && p.page_is_empty {
                 applied_root_mt = true
-                let first_top = if root_can_collapse_top && gap >= 0.0 {
-                    std.f64.max(root_mt, gap)
-                } else {
-                    std.f64.max(0.0, root_mt + gap)
-                }
-                if first_top > 0.0 && first_top <= p.remaining_h() {
+                let first_top = root_first_child_top(root_e, root_mt, root_can_collapse_top, gap)
+                if first_top < 0.0 || first_top <= p.remaining_h() {
                     p.cursor_y = p.cursor_y + first_top
                 }
             } else {

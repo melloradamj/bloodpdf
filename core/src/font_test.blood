@@ -2225,3 +2225,43 @@ test "multi-letter to-unicode strings and mark text adjacent under letter-spacin
     assert run.kerns[0] < 0.0  // after A: back by the letter-spacing
     assert run.kerns[1] == 0.0 // after the mark: nothing
 }
+
+test "font word-spacing is drawn as TJ adjustments after U+0020 and U+00A0 in embedded fonts" {
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf(FontInput { family: "WsSans", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // 12pt = 16px (no Blink size snapping); word-spacing 6pt = 500/1000 em
+    let plain = reg.shape_run(fid, "A A\u{00A0}A", 12.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    let run = reg.shape_run(fid, "A A\u{00A0}A", 12.0, Color.black(), 0.0, 0.0, 0.0, 6.0)
+    // Identity-H text ignores `Tw`, so the spacing lives in the kerns, not in run.word_spacing
+    assert run.word_spacing == 0.0
+    assert run.kerns.len() == 5u64
+    assert run.kerns[1] == 500.0 && run.kerns[3] == 500.0
+    assert run.kerns[0] == 0.0 && run.kerns[2] == 0.0
+    assert std.f64.abs(run.width - (plain.width + 12.0)) < 0.001
+}
+
+test "font text_run_outline places simple and composite glyph outlines like the PDF writer" {
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf(FontInput { family: "OutlineSans", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // 'A' (adv 680) then 'ğ' (composite of GID 1 + GID 20 offset by (10, 50))
+    let run = reg.shape_run(fid, "A\u{011F}", 12.0, Color.black(), 5.0, 100.0, 1.0, 0.0)
+    let go_opt = reg.text_run_outline(run)
+    assert go_opt is .Some(_)
+    if go_opt is .Some(go) {
+        assert go.xs.len() == 2u64 && go.shapes.len() == 2u64
+        assert std.f64.abs(go.scale - 0.012) < 0.000001
+        assert go.xs[0] == 5.0 && go.ys[0] == 100.0
+        // pen = x + 680/1000 * 12 + letter-spacing 1 (no kerning between 'A' and 'ğ')
+        assert std.f64.abs(go.xs[1] - 14.16) < 0.001
+        let simple_ops = go.shapes[go.shape_of[0].to_u64()].len()
+        assert simple_ops > 0u64
+        // the composite draws both components
+        assert go.shapes[go.shape_of[1].to_u64()].len() == simple_ops * 2u64
+    }
+    // Standard-14 runs have no outlines
+    assert reg.text_run_outline(reg.shape_run(0u32, "A", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)) is .None
+}

@@ -807,3 +807,107 @@ test "html5 whitespace and bidi named entities Tab NewLine lrm rlm" {
     let txt = dom_text_content(dom, dom.root)
     assert txt == "a\tb\nc\u{200E}d\u{200F}e"
 }
+
+// A document with a 1.5 MB data: URI attribute, a large comment and multi-byte text around them.
+priv fn html_test_big_token_doc() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><body><p id=\"a\">caf\u{00E9} \u{4E2D}</p><img alt=\"x\" src=\"data:image/png;base64,")
+    for i in 0u64..1500000u64 {
+        b.push_byte(65u8 + (i % 26u64).to_u8())
+    }
+    b.push_str("\"><!--")
+    for _ in 0u64..200000u64 {
+        b.push_str("c")
+    }
+    b.push_str("--><p>\u{20AC} end &amp; more</p></body></html>")
+    b.into_vec()
+}
+
+priv fn html_test_img_src_len(dom: DomTree) -> u64 {
+    for i in 0..dom.nodes.len() {
+        let (s, e) = dom.node_attr_range(i.to_u32(), "src")
+        if e > s {
+            return e - s
+        }
+    }
+    0
+}
+
+test "streaming parser keeps a huge attribute exact when fed in 64 KiB chunks or whole" {
+    let raw = html_test_big_token_doc()
+    // 1. Chunked: the parser holds back bytes while it waits for the end of the attribute
+    let p = StreamingHtmlParser.new()
+    let off: u64 = 0
+    while off < raw.len() {
+        let end = if off + 65536u64 < raw.len() { off + 65536u64 } else { raw.len() }
+        p.feed_bytes(raw.view_of()[off..end])
+        off = end
+        loop {
+            match p.step(false) {
+                HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+                _ => ()
+            }
+        }
+    }
+    loop {
+        match p.step(true) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            _ => ()
+        }
+    }
+    let d1 = p.finish_dom()
+    // 2. The whole document handed over without a copy
+    let p2 = StreamingHtmlParser.new()
+    p2.feed_owned_str(std.text.from_utf8_lossy(raw.view_of()))
+    loop {
+        match p2.step(false) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            _ => ()
+        }
+    }
+    let _ = p2.step(true)
+    let d2 = p2.finish_dom()
+    let d3 = parse_html(std.text.from_utf8_lossy(raw.view_of()))
+    let want = 22u64 + 1500000u64
+    assert html_test_img_src_len(d1) == want
+    assert html_test_img_src_len(d2) == want
+    assert html_test_img_src_len(d3) == want
+    assert d1.nodes.len() == d3.nodes.len() && d2.nodes.len() == d3.nodes.len()
+    assert d1.text_buf == d3.text_buf && d2.text_buf == d3.text_buf
+    assert d1.node_get_attr(2u32, "nope").is_none()
+}
+
+test "html parser moves long css data urls out of style text and style attributes" {
+    let big = std.bytes.Bytes.new()
+    big.push_str("data:image/png;base64,")
+    for i in 0u64..6000u64 {
+        big.push_byte(65u8 + (i % 26u64).to_u8())
+    }
+    let uri = big.into_str_lossy()
+    let small = "data:image/png;base64,AAAA"
+    let html = """
+    <html><head><style>.a { background: URL( '$uri' ) no-repeat } .b { background-image: url($small) }</style></head>
+    <body><div class="a" style="background-image: url(&quot;x&quot;)"></div>
+    <div style="height: 9px; background-image: url(&#34;$uri&#34;)"></div>
+    <div style="background-image: url($uri); color: red"></div></body></html>
+    """
+    let dom = parse_html(html)
+    // Both copies of the long URI share one entry; the short one stays in the CSS
+    assert dom.data_urls.len() == 1u64
+    assert dom.data_urls[0] == uri
+    assert dom.styles.len() == 1u64
+    assert std.text.contains(dom.styles[0], "URL( 'bloodpdf-data:0' ) no-repeat")
+    assert std.text.contains(dom.styles[0], small)
+    assert !std.text.contains(dom.styles[0], "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    let found_attr = false
+    for i in 0..dom.nodes.len() {
+        if dom.node_get_attr(i.to_u32(), "style") is .Some(st) {
+            if st == "background-image: url(bloodpdf-data:0); color: red" {
+                found_attr = true
+            }
+        }
+    }
+    assert found_attr
+    assert dom_data_url_index("bloodpdf-data:0") == .Some(0u64)
+    assert dom_data_url_index("bloodpdf-data:") == .None && dom_data_url_index("data:x") == .None
+}

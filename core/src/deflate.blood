@@ -447,6 +447,10 @@ pub struct DeflateScratch {
     len_pack: Vec<u32>
     fixed_dist: Vec<u8>
     pub work: Vec<u8>
+    // LZ77 tokens of the block being encoded (see `deflate_tokenize`).
+    toks: Vec<u32> = []
+    // Length symbol index (0..28) of each match length 0..258.
+    len_idx: Vec<u8> = []
 }
 
 pub fn DeflateScratch.new() -> DeflateScratch {
@@ -506,6 +510,11 @@ priv fn deflate_ensure_tables(mut scratch: DeflateScratch) -> () {
     scratch.fixed_lit = move fl
     scratch.len_pack = move lp
     scratch.fixed_dist = move fd
+    let li = Vec.filled<u8>(259u64, 0u8)
+    for length in 3u32..259u32 {
+        li[length.to_u64()] = deflate_len_index(length).to_u8()
+    }
+    scratch.len_idx = move li
 }
 
 @overflow(wrap)
@@ -544,7 +553,7 @@ priv fn deflate_stored_into(src: [u8], mut out: Vec<u8>) -> () {
     }
 }
 
-priv fn deflate_block_u16(
+priv fn deflate_block_fixed(
     chunk: [u8],
     is_final: bool,
     mut w: LsbBitWriter,
@@ -657,6 +666,507 @@ priv fn deflate_block_u16(
             scratch.head[i] = NO_POS_U16
         }
     }
+}
+
+// ============================================================================
+// Dynamic Huffman blocks: a block is LZ77-parsed into tokens, then written with Huffman codes
+// built for it (RFC 1951 BTYPE=10) when that is smaller than the fixed codes. PNG-predicted
+// image rows (small residuals) and text then compress far better than with fixed codes alone.
+// ============================================================================
+
+priv const TOK_MATCH: u32 = 0x80000000u32
+
+// One-probe hash LZ77 parse of `chunk` (the same matching as `deflate_block_fixed`) into
+// `scratch.toks`: a literal byte, or TOK_MATCH | length << 16 | (distance - 1).
+priv fn deflate_tokenize(chunk: [u8], mut scratch: DeflateScratch) -> () {
+    let n = chunk.len()
+    if scratch.head.len() != HASH_SIZE {
+        scratch.head = Vec.filled<u16>(HASH_SIZE, NO_POS_U16)
+    }
+    scratch.toks.truncate(0)
+    let pos: u64 = 0
+    while pos < n {
+        let mlen: u32 = 0u32
+        let mdist: u32 = 0u32
+        if pos + 4u64 <= n {
+            let b0 = chunk[pos]
+            let b1 = chunk[pos + 1u64]
+            let b2 = chunk[pos + 2u64]
+            let b3 = chunk[pos + 3u64]
+            let h = lz_hash4(b0, b1, b2, b3)
+            let cand = scratch.head[h]
+            scratch.head[h] = pos.to_u16()
+            if cand != NO_POS_U16 {
+                let cur = cand.to_u64()
+                if pos > cur && pos - cur < WINDOW_SIZE
+                    && chunk[cur] == b0
+                    && chunk[cur + 1u64] == b1
+                    && chunk[cur + 2u64] == b2
+                    && chunk[cur + 3u64] == b3
+                {
+                    let max_len = (if n - pos < 258u64 { n - pos } else { 258u64 }).to_u32()
+                    let l: u32 = 4u32
+                    while l < max_len && chunk[cur + l.to_u64()] == chunk[pos + l.to_u64()] {
+                        l += 1u32
+                    }
+                    mlen = l
+                    mdist = (pos - cur).to_u32()
+                }
+            }
+        }
+        if mlen >= 4u32 {
+            scratch.toks.push(TOK_MATCH | (mlen << 16u32) | (mdist - 1u32))
+            let adv = mlen.to_u64()
+            if adv <= 6u64 && pos + 5u64 <= n {
+                let p = pos + 1u64
+                let hk = lz_hash4(chunk[p], chunk[p + 1u64], chunk[p + 2u64], chunk[p + 3u64])
+                scratch.head[hk] = p.to_u16()
+            }
+            pos += adv
+        } else {
+            scratch.toks.push(chunk[pos].to_u32())
+            pos += 1u64
+        }
+    }
+    if n >= 4u64 && n < 2048u64 {
+        let lim = n - 3u64
+        for p in 0..lim {
+            let hk = lz_hash4(chunk[p], chunk[p + 1u64], chunk[p + 2u64], chunk[p + 3u64])
+            scratch.head[hk] = NO_POS_U16
+        }
+    } else if n >= 2048u64 {
+        for i in 0..HASH_SIZE {
+            scratch.head[i] = NO_POS_U16
+        }
+    }
+}
+
+// Length symbol index (0..28) of a match length 3..258.
+priv fn deflate_len_index(length: u32) -> u32 {
+    if length >= 258u32 {
+        return 28u32
+    }
+    let idx: u32 = 0
+    while idx < 27u32 && deflate_len_base(idx + 1u32) <= length {
+        idx += 1u32
+    }
+    idx
+}
+
+// Distance symbol index (0..29) and extra bits of `d` = distance - 1.
+priv fn deflate_dist_index(d: u32) -> (u32, u32) {
+    if d < 4u32 {
+        return (d, 0u32)
+    }
+    let b: u32 = 0u32
+    let t = d
+    if t >= 256u32 { t = t >> 8u32; b = b + 8u32 }
+    if t >= 16u32 { t = t >> 4u32; b = b + 4u32 }
+    if t >= 4u32 { t = t >> 2u32; b = b + 2u32 }
+    if t >= 2u32 { b = b + 1u32 }
+    let extra = b - 1u32
+    ((b << 1u32) | ((d >> extra) & 1u32), extra)
+}
+
+// Minimum-redundancy code lengths of at most `limit` bits for `freqs` (0 for unused symbols):
+// Moffat and Katajainen's in-place algorithm on the used symbols sorted by frequency, then the
+// length limit enforced as miniz does. Callers give at least two used symbols, so the code is
+// complete (zlib's inflate rejects incomplete codes).
+priv fn huff_code_lengths(freqs: [u32], limit: u32) -> Vec<u8> {
+    let n_all = freqs.len()
+    let lens = Vec.filled<u8>(n_all, 0u8)
+    let syms: Vec<u32> = []
+    for i in 0..n_all {
+        if freqs[i] > 0u32 {
+            syms.push(i.to_u32())
+        }
+    }
+    let n = syms.len()
+    if n == 0 {
+        return lens
+    }
+    if n == 1 {
+        lens[syms[0].to_u64()] = 1u8
+        return lens
+    }
+    // Insertion sort by (frequency, symbol): at most 288 symbols.
+    for i in 1..n {
+        let s_i = syms[i]
+        let f_i = freqs[s_i.to_u64()]
+        let j = i
+        while j > 0 && freqs[syms[j - 1].to_u64()] > f_i {
+            syms[j] = syms[j - 1]
+            j -= 1
+        }
+        syms[j] = s_i
+    }
+    let a = Vec.filled<u32>(n, 0u32)
+    for i in 0..n {
+        a[i] = freqs[syms[i].to_u64()]
+    }
+    // Moffat-Katajainen: a[] becomes the code length of each sorted symbol.
+    a[0] = a[0] + a[1]
+    let root: u64 = 0
+    let leaf: u64 = 2
+    let next: u64 = 1
+    while next < n - 1 {
+        if leaf >= n || a[root] < a[leaf] {
+            a[next] = a[root]
+            a[root] = next.to_u32()
+            root += 1
+        } else {
+            a[next] = a[leaf]
+            leaf += 1
+        }
+        if leaf >= n || (root < next && a[root] < a[leaf]) {
+            a[next] = a[next] + a[root]
+            a[root] = next.to_u32()
+            root += 1
+        } else {
+            a[next] = a[next] + a[leaf]
+            leaf += 1
+        }
+        next += 1
+    }
+    a[n - 2] = 0u32
+    if n >= 3 {
+        let k = n - 3
+        while true {
+            a[k] = a[a[k].to_u64()] + 1u32
+            if k == 0 {
+                break
+            }
+            k -= 1
+        }
+    }
+    let avbl: i64 = 1
+    let used: i64 = 0
+    let dpth: u32 = 0
+    let r: i64 = (n - 2).to_i64()
+    let nx: i64 = (n - 1).to_i64()
+    while avbl > 0 {
+        while r >= 0 && a[r.to_u64()] == dpth {
+            used += 1
+            r -= 1
+        }
+        while avbl > used {
+            a[nx.to_u64()] = dpth
+            nx -= 1
+            avbl -= 1
+        }
+        avbl = 2 * used
+        dpth += 1u32
+        used = 0
+    }
+    // Limit the lengths (miniz's tdefl_huffman_enforce_max_code_size).
+    let num_codes = Vec.filled<u32>(64, 0u32)
+    for i in 0..n {
+        let l = if a[i] > 63u32 { 63u32 } else { a[i] }
+        num_codes[l.to_u64()] += 1u32
+    }
+    for i in (limit + 1u32).to_u64()..64u64 {
+        num_codes[limit.to_u64()] += num_codes[i]
+        num_codes[i] = 0u32
+    }
+    let total: u64 = 0
+    for i in 1u64..(limit + 1u32).to_u64() {
+        total += num_codes[i].to_u64() << (limit.to_u64() - i)
+    }
+    let full: u64 = 1u64 << limit.to_u64()
+    while total != full {
+        num_codes[limit.to_u64()] -= 1u32
+        let i = (limit - 1u32).to_u64()
+        while i > 0 {
+            if num_codes[i] > 0u32 {
+                num_codes[i] -= 1u32
+                num_codes[i + 1] += 2u32
+                break
+            }
+            i -= 1
+        }
+        total -= 1
+    }
+    // The most frequent symbols get the shortest codes.
+    let j = n
+    for l in 1u64..(limit + 1u32).to_u64() {
+        let c = num_codes[l]
+        for _ in 0..c.to_u64() {
+            j -= 1
+            lens[syms[j].to_u64()] = l.to_u8()
+        }
+    }
+    lens
+}
+
+// Canonical codes for `lens`, bit-reversed for LSB-first output.
+priv fn huff_codes(lens: [u8]) -> Vec<u16> {
+    let bl_count = Vec.filled<u32>(16, 0u32)
+    for l in lens {
+        if l > 0u8 {
+            bl_count[l.to_u64()] += 1u32
+        }
+    }
+    let next_code = Vec.filled<u32>(16, 0u32)
+    let code: u32 = 0
+    for b in 1u64..16u64 {
+        code = (code + bl_count[b - 1]) << 1u32
+        next_code[b] = code
+    }
+    let codes = Vec.filled<u16>(lens.len(), 0u16)
+    for i in 0..lens.len() {
+        let l = lens[i].to_u32()
+        if l > 0u32 {
+            let c = next_code[l.to_u64()]
+            next_code[l.to_u64()] = c + 1u32
+            codes[i] = reverse_bits(c, l).to_u16()
+        }
+    }
+    codes
+}
+
+// Makes sure at least two symbols of `freqs[0..n]` are used (complete codes, see above).
+priv fn huff_min_two(mut freqs: Vec<u32>, n: u64) {
+    let used: u64 = 0
+    for i in 0..n {
+        if freqs[i] > 0u32 {
+            used += 1
+        }
+    }
+    let k: u64 = 0
+    while used < 2 && k < n {
+        if freqs[k] == 0u32 {
+            freqs[k] = 1u32
+            used += 1
+        }
+        k += 1
+    }
+}
+
+// The code-length sequence of a dynamic header, run-length coded: (symbol 0..18, extra value).
+priv fn huff_rle_lengths(seq: [u8], mut syms: Vec<u8>, mut extras: Vec<u8>) {
+    let total = seq.len()
+    let i: u64 = 0
+    while i < total {
+        let cur = seq[i]
+        let run: u64 = 1
+        while i + run < total && seq[i + run] == cur {
+            run += 1
+        }
+        if cur == 0u8 {
+            let left = run
+            while left >= 11 {
+                let r = if left > 138 { 138u64 } else { left }
+                syms.push(18u8)
+                extras.push((r - 11).to_u8())
+                left -= r
+            }
+            if left >= 3 {
+                syms.push(17u8)
+                extras.push((left - 3).to_u8())
+                left = 0
+            }
+            while left > 0 {
+                syms.push(0u8)
+                extras.push(0u8)
+                left -= 1
+            }
+        } else {
+            syms.push(cur)
+            extras.push(0u8)
+            let left = run - 1
+            while left >= 3 {
+                let r = if left > 6 { 6u64 } else { left }
+                syms.push(16u8)
+                extras.push((r - 3).to_u8())
+                left -= r
+            }
+            while left > 0 {
+                syms.push(cur)
+                extras.push(0u8)
+                left -= 1
+            }
+        }
+        i += run
+    }
+}
+
+// Encodes one block (`chunk`, final or not) with fixed or dynamic Huffman codes, whichever is
+// smaller. Callers fall back to a stored block when the result is larger than the input.
+priv fn deflate_block_u16(
+    chunk: [u8],
+    is_final: bool,
+    mut w: LsbBitWriter,
+    mut scratch: DeflateScratch,
+    mut out: Vec<u8>,
+) -> () {
+    if chunk.len() < 64u64 {
+        deflate_block_fixed(chunk, is_final, mut w, mut scratch, mut out)
+        return
+    }
+    deflate_ensure_tables(mut scratch)
+    deflate_tokenize(chunk, mut scratch)
+    let toks = std.mem.take(mut scratch.toks)
+    let lit_f = Vec.filled<u32>(286, 0u32)
+    let dist_f = Vec.filled<u32>(30, 0u32)
+    for t in toks {
+        if (t & TOK_MATCH) != 0u32 {
+            let length = (t >> 16u32) & 0x1FFu32
+            lit_f[257u64 + scratch.len_idx[length.to_u64()].to_u64()] += 1u32
+            let (di, _) = deflate_dist_index(t & 0xFFFFu32)
+            dist_f[di.to_u64()] += 1u32
+        } else {
+            lit_f[t.to_u64()] += 1u32
+        }
+    }
+    lit_f[256] = 1u32
+    huff_min_two(mut lit_f, 286u64)
+    huff_min_two(mut dist_f, 30u64)
+    let lit_l = huff_code_lengths(lit_f.view_of(), 15u32)
+    let dist_l = huff_code_lengths(dist_f.view_of(), 15u32)
+    let hlit: u64 = 286
+    while hlit > 257 && lit_l[hlit - 1] == 0u8 { hlit -= 1 }
+    let hdist: u64 = 30
+    while hdist > 1 && dist_l[hdist - 1] == 0u8 { hdist -= 1 }
+    let seq: Vec<u8> = Vec.with_capacity<u8>(hlit + hdist)
+    seq.push_bytes(lit_l.view_of()[0..hlit])
+    seq.push_bytes(dist_l.view_of()[0..hdist])
+    let rle_s: Vec<u8> = []
+    let rle_x: Vec<u8> = []
+    huff_rle_lengths(seq.view_of(), mut rle_s, mut rle_x)
+    let cl_f = Vec.filled<u32>(19, 0u32)
+    for sy in rle_s {
+        cl_f[sy.to_u64()] += 1u32
+    }
+    huff_min_two(mut cl_f, 19u64)
+    let cl_l = huff_code_lengths(cl_f.view_of(), 7u32)
+    let hclen: u64 = 19
+    while hclen > 4 && cl_l[deflate_cl_order((hclen - 1).to_u32())] == 0u8 { hclen -= 1 }
+
+    // Sizes in bits of both encodings (the 3 header bits are common).
+    let dyn_bits: u64 = 14u64 + 3u64 * hclen
+    for k in 0..rle_s.len() {
+        let sy = rle_s[k]
+        dyn_bits += cl_l[sy.to_u64()].to_u64()
+        dyn_bits += if sy == 16u8 { 2u64 } else if sy == 17u8 { 3u64 } else if sy == 18u8 { 7u64 } else { 0u64 }
+    }
+    let fix_bits: u64 = 0
+    for i in 0u64..286u64 {
+        let f = lit_f[i].to_u64()
+        if f == 0 {
+            continue
+        }
+        let fl = (scratch.fixed_lit[i] >> 12u16).to_u64()
+        let ex: u64 = if i > 256 { deflate_len_extra((i - 257).to_u32()).to_u64() } else { 0u64 }
+        dyn_bits += f * (lit_l[i].to_u64() + ex)
+        fix_bits += f * (fl + ex)
+    }
+    for i in 0u64..30u64 {
+        let f = dist_f[i].to_u64()
+        let ex = deflate_dist_extra(i.to_u32()).to_u64()
+        dyn_bits += f * (dist_l[i].to_u64() + ex)
+        fix_bits += f * (5u64 + ex)
+    }
+    if fix_bits <= dyn_bits {
+        scratch.toks = move toks
+        deflate_emit_tokens_fixed(is_final, mut w, mut scratch, mut out)
+        return
+    }
+
+    let lit_c = huff_codes(lit_l.view_of())
+    let dist_c = huff_codes(dist_l.view_of())
+    let cl_c = huff_codes(cl_l.view_of())
+    lsb_write_buf(mut w, mut out, (if is_final { 1u32 } else { 0u32 }) | (2u32 << 1u32), 3u32)
+    lsb_write_buf(mut w, mut out, (hlit - 257).to_u32(), 5u32)
+    lsb_write_buf(mut w, mut out, (hdist - 1).to_u32(), 5u32)
+    lsb_write_buf(mut w, mut out, (hclen - 4).to_u32(), 4u32)
+    for k in 0..hclen {
+        lsb_write_buf(mut w, mut out, cl_l[deflate_cl_order(k.to_u32())].to_u32(), 3u32)
+    }
+    for k in 0..rle_s.len() {
+        let sy = rle_s[k].to_u64()
+        lsb_write_buf(mut w, mut out, cl_c[sy].to_u32(), cl_l[sy].to_u32())
+        if sy == 16 {
+            lsb_write_buf(mut w, mut out, rle_x[k].to_u32(), 2u32)
+        } else if sy == 17 {
+            lsb_write_buf(mut w, mut out, rle_x[k].to_u32(), 3u32)
+        } else if sy == 18 {
+            lsb_write_buf(mut w, mut out, rle_x[k].to_u32(), 7u32)
+        }
+    }
+    // Token loop with the bit buffer in locals (at most 20 + 28 bits per match, flushed at 32).
+    let bbuf: u64 = w.bit_buf
+    let bits: u32 = w.bits
+    for t in toks {
+        if (t & TOK_MATCH) != 0u32 {
+            let length = (t >> 16u32) & 0x1FFu32
+            let li = scratch.len_idx[length.to_u64()].to_u32()
+            let sym = (257u32 + li).to_u64()
+            bbuf = bbuf | (lit_c[sym].to_u64() << bits.to_u64())
+            bits += lit_l[sym].to_u32()
+            let le = deflate_len_extra(li)
+            if le > 0u32 {
+                bbuf = bbuf | ((length - deflate_len_base(li)).to_u64() << bits.to_u64())
+                bits += le
+            }
+            if bits >= 32u32 {
+                out.push((bbuf & 0xFFu64).to_u8())
+                out.push(((bbuf >> 8u64) & 0xFFu64).to_u8())
+                out.push(((bbuf >> 16u64) & 0xFFu64).to_u8())
+                out.push(((bbuf >> 24u64) & 0xFFu64).to_u8())
+                bbuf = bbuf >> 32u64
+                bits -= 32u32
+            }
+            let d = t & 0xFFFFu32
+            let (di, de) = deflate_dist_index(d)
+            bbuf = bbuf | (dist_c[di.to_u64()].to_u64() << bits.to_u64())
+            bits += dist_l[di.to_u64()].to_u32()
+            if de > 0u32 {
+                bbuf = bbuf | ((d & ((1u32 << de) - 1u32)).to_u64() << bits.to_u64())
+                bits += de
+            }
+        } else {
+            bbuf = bbuf | (lit_c[t.to_u64()].to_u64() << bits.to_u64())
+            bits += lit_l[t.to_u64()].to_u32()
+        }
+        if bits >= 32u32 {
+            out.push((bbuf & 0xFFu64).to_u8())
+            out.push(((bbuf >> 8u64) & 0xFFu64).to_u8())
+            out.push(((bbuf >> 16u64) & 0xFFu64).to_u8())
+            out.push(((bbuf >> 24u64) & 0xFFu64).to_u8())
+            bbuf = bbuf >> 32u64
+            bits -= 32u32
+        }
+    }
+    w.bit_buf = bbuf
+    w.bits = bits
+    lsb_write_buf(mut w, mut out, lit_c[256].to_u32(), lit_l[256].to_u32())
+    lsb_flush_bytes(mut w, mut out)
+    scratch.toks = move toks
+}
+
+// The tokens of `scratch.toks` as a fixed-Huffman block (what `deflate_block_fixed` writes).
+priv fn deflate_emit_tokens_fixed(is_final: bool, mut w: LsbBitWriter, mut scratch: DeflateScratch, mut out: Vec<u8>) -> () {
+    lsb_write_buf(mut w, mut out, if is_final { 3u32 } else { 2u32 }, 3u32)
+    let toks = std.mem.take(mut scratch.toks)
+    for t in toks {
+        if (t & TOK_MATCH) != 0u32 {
+            let length = (t >> 16u32) & 0x1FFu32
+            let lp = scratch.len_pack[length.to_u64()]
+            lsb_write_buf(mut w, mut out, lp & 0xFFFFu32, lp >> 16u32)
+            let d = t & 0xFFFFu32
+            let (di, de) = deflate_dist_index(d)
+            lsb_write_buf(mut w, mut out, scratch.fixed_dist[di.to_u64()].to_u32(), 5u32)
+            if de > 0u32 {
+                lsb_write_buf(mut w, mut out, d & ((1u32 << de) - 1u32), de)
+            }
+        } else {
+            let e = scratch.fixed_lit[t.to_u64()].to_u32()
+            lsb_write_buf(mut w, mut out, e & 0xFFFu32, e >> 12u32)
+        }
+    }
+    lsb_write_buf(mut w, mut out, 0u32, 7u32)
+    lsb_flush_bytes(mut w, mut out)
+    scratch.toks = move toks
 }
 
 priv fn deflate_raw_into(src: [u8], mut scratch: DeflateScratch, mut out: Vec<u8>) -> () {
@@ -828,4 +1338,401 @@ pub fn zlib_compress_finish_append(mut stream: Vec<u8>, state: PartialZlibState,
 pub fn zlib_compress(src: [u8]) -> Vec<u8> {
     let scratch = DeflateScratch.new()
     zlib_compress_with_scratch(src, mut scratch)
+}
+
+// ============================================================================
+// Incremental zlib inflater: decodes on demand and keeps only the 32 KiB window plus the bytes
+// not yet read, so a PNG can be unfiltered one scanline at a time without inflating the whole
+// image into memory.
+// ============================================================================
+
+priv const INFLATE_WINDOW: u64 = 32768
+
+pub struct ZlibInflater {
+    priv r: LsbReader
+    priv data_end: u64
+    priv in_block: bool
+    priv last_block: bool
+    priv done: bool
+    priv btype: u32
+    priv stored_left: u64
+    priv lit_tbl: DeflateTable
+    priv dist_tbl: DeflateTable
+    // Output history (at least the last 32 KiB) followed by the bytes not yet consumed.
+    priv win: Vec<u8>
+    priv rd: u64
+    priv hashed: u64
+    priv s1: u32
+    priv s2: u32
+    priv total_out: u64
+}
+
+pub fn ZlibInflater.new(src: [u8], row_hint: u64) -> ZlibInflater fails { PdfError } {
+    if src.len() < 6 {
+        fail PdfError { message: "Truncated zlib stream" }
+    }
+    let cmf = src[0].to_u32()
+    let flg = src[1].to_u32()
+    if (cmf & 0x0F) != 8 {
+        fail PdfError { message: "Unsupported zlib compression method" }
+    }
+    if ((cmf << 8) | flg) % 31 != 0 {
+        fail PdfError { message: "Invalid zlib header checksum" }
+    }
+    let data_start: u64 = if (flg & 0x20) != 0 { 6 } else { 2 }
+    if src.len() < data_start + 4 {
+        fail PdfError { message: "Truncated zlib payload" }
+    }
+    let data_end = src.len() - 4
+    ZlibInflater {
+        r: LsbReader { pos: data_start, end: data_end, bit_buf: 0, bits: 0, eof_hit: false }
+        data_end
+        in_block: false
+        last_block: false
+        done: false
+        btype: 0
+        stored_left: 0
+        lit_tbl: DeflateTable { max_bits: 1, table: [] }
+        dist_tbl: DeflateTable { max_bits: 1, table: [] }
+        win: Vec.with_capacity<u8>(INFLATE_WINDOW * 3 + row_hint * 2 + 1024)
+        rd: 0
+        hashed: 0
+        s1: 1
+        s2: 0
+        total_out: 0
+    }
+}
+
+// The decoded bytes; `ZlibInflater.read` returns where the requested ones start.
+pub fn ZlibInflater.window(z: ZlibInflater) -> [u8] {
+    z.win.view_of()
+}
+
+// Makes `n` unread bytes available and returns their offset in `window()`; `consume` them after.
+pub fn ZlibInflater.read(mut z: ZlibInflater, src: [u8], n: u64) -> u64 fails { PdfError } {
+    z.compact()
+    if z.win.len() - z.rd < n {
+        z.fill(src, z.rd + n)?
+        if z.win.len() - z.rd < n {
+            fail PdfError { message: "zlib stream ended early" }
+        }
+    }
+    z.rd
+}
+
+pub fn ZlibInflater.consume(mut z: ZlibInflater, n: u64) {
+    z.rd = if z.rd + n < z.win.len() { z.rd + n } else { z.win.len() }
+}
+
+// Decodes the rest of the stream and checks the Adler-32 trailer, as `zlib_decompress` does.
+pub fn ZlibInflater.finish(mut z: ZlibInflater, src: [u8]) fails { PdfError } {
+    while !z.done {
+        z.rd = z.win.len()
+        z.compact()
+        let want = z.win.len() + 65536u64
+        z.fill(src, want)?
+    }
+    z.hash_upto(z.win.len())
+    let expected = (src[z.data_end].to_u32() << 24)
+        | (src[z.data_end + 1].to_u32() << 16)
+        | (src[z.data_end + 2].to_u32() << 8)
+        | src[z.data_end + 3].to_u32()
+    if ((z.s2 << 16) | z.s1) != expected {
+        fail PdfError { message: "zlib Adler-32 checksum mismatch" }
+    }
+}
+
+priv fn ZlibInflater.hash_upto(mut z: ZlibInflater, end: u64) {
+    if end > z.hashed {
+        let (a, b) = adler32_update(z.s1, z.s2, z.win.view_of()[z.hashed..end])
+        z.s1 = a
+        z.s2 = b
+        z.hashed = end
+    }
+}
+
+// Drops consumed output older than the 32 KiB window (in large steps, so the copy is amortized).
+priv fn ZlibInflater.compact(mut z: ZlibInflater) {
+    let len = z.win.len()
+    if len <= INFLATE_WINDOW {
+        return
+    }
+    let keep_from = if z.rd < len - INFLATE_WINDOW { z.rd } else { len - INFLATE_WINDOW }
+    let rest = len - keep_from
+    // Amortized: move the kept tail only once the dropped part is at least as long as it.
+    if keep_from < INFLATE_WINDOW * 2u64 || keep_from < rest {
+        return
+    }
+    z.hash_upto(keep_from)
+    z.win.copy_within(0, keep_from, rest)
+    z.win.truncate(rest)
+    z.rd -= keep_from
+    z.hashed -= keep_from
+}
+
+priv fn ZlibInflater.fill(mut z: ZlibInflater, src: [u8], target: u64) fails { PdfError } {
+    while z.win.len() < target && !z.done {
+        if !z.in_block {
+            if z.last_block {
+                z.done = true
+                break
+            }
+            z.start_block(src)?
+            continue
+        }
+        if z.btype == 0 {
+            let k = z.stored_left
+            if z.r.pos + k > z.r.end {
+                fail PdfError { message: "DEFLATE stored block exceeds input" }
+            }
+            if z.total_out + k > MAX_INFLATE_BYTES {
+                fail PdfError { message: "DEFLATE output exceeds maximum size" }
+            }
+            z.win.push_bytes(src[z.r.pos..z.r.pos + k])
+            z.r.pos += k
+            z.total_out += k
+            z.stored_left = 0
+            z.in_block = false
+            continue
+        }
+        while z.win.len() < target {
+            let sym = lsb_decode_sym(mut z.r, src, z.lit_tbl)?
+            if sym < 256 {
+                z.win.push(sym.to_u8())
+                z.total_out += 1
+            } else if sym == 256 {
+                z.in_block = false
+                break
+            } else {
+                let len_idx = sym - 257
+                if len_idx >= 29 {
+                    fail PdfError { message: "Invalid DEFLATE length symbol" }
+                }
+                let extra_l = lsb_read(mut z.r, src, deflate_len_extra(len_idx))?
+                let length = (deflate_len_base(len_idx) + extra_l).to_u64()
+                let dist_sym = lsb_decode_sym(mut z.r, src, z.dist_tbl)?
+                if dist_sym >= 30 {
+                    fail PdfError { message: "Invalid DEFLATE distance symbol" }
+                }
+                let extra_d = lsb_read(mut z.r, src, deflate_dist_extra(dist_sym))?
+                let dist = (deflate_dist_base(dist_sym) + extra_d).to_u64()
+                if dist == 0 || dist > z.win.len() {
+                    fail PdfError { message: "DEFLATE back-reference out of bounds" }
+                }
+                if z.total_out + length > MAX_INFLATE_BYTES {
+                    fail PdfError { message: "DEFLATE output exceeds maximum size" }
+                }
+                let cp = z.win.len() - dist
+                for _ in 0..length {
+                    let b = z.win[cp]
+                    z.win.push(b)
+                    cp += 1
+                }
+                z.total_out += length
+            }
+        }
+    }
+}
+
+priv fn ZlibInflater.start_block(mut z: ZlibInflater, src: [u8]) fails { PdfError } {
+    let bfinal = lsb_read(mut z.r, src, 1)?
+    let btype = lsb_read(mut z.r, src, 2)?
+    z.last_block = bfinal == 1
+    z.btype = btype
+    if btype == 0 {
+        let drop = z.r.bits & 7
+        if drop > 0 {
+            z.r.bit_buf = z.r.bit_buf >> drop
+            z.r.bits -= drop
+        }
+        while z.r.bits >= 8 {
+            z.r.pos -= 1
+            z.r.bits -= 8
+        }
+        z.r.bit_buf = 0
+        z.r.bits = 0
+        if z.r.pos + 4 > z.r.end {
+            fail PdfError { message: "Truncated DEFLATE stored block" }
+        }
+        let len: u64 = src[z.r.pos].to_u64() | (src[z.r.pos + 1].to_u64() << 8)
+        let nlen: u64 = src[z.r.pos + 2].to_u64() | (src[z.r.pos + 3].to_u64() << 8)
+        z.r.pos += 4
+        if ((len ^ nlen) & 0xFFFF) != 0xFFFF {
+            fail PdfError { message: "Corrupt DEFLATE stored block length" }
+        }
+        z.stored_left = len
+    } else if btype == 1 {
+        let fl = Vec.filled<u8>(288, 8)
+        for i in 144..256u64 { fl[i] = 9 }
+        for i in 256..280u64 { fl[i] = 7 }
+        z.lit_tbl = deflate_build_table(fl.view_of(), 288)
+        let fd = Vec.filled<u8>(32, 5)
+        z.dist_tbl = deflate_build_table(fd.view_of(), 32)
+    } else if btype == 2 {
+        let hlit = (lsb_read(mut z.r, src, 5)? + 257).to_u64()
+        let hdist = (lsb_read(mut z.r, src, 5)? + 1).to_u64()
+        let hclen = lsb_read(mut z.r, src, 4)? + 4
+        let cl_lens = Vec.filled<u8>(19, 0)
+        for i in 0..hclen {
+            cl_lens[deflate_cl_order(i)] = lsb_read(mut z.r, src, 3)?.to_u8()
+        }
+        let cl_tbl = deflate_build_table(cl_lens.view_of(), 19)
+        let total = hlit + hdist
+        let lens = Vec.filled<u8>(total, 0)
+        let idx: u64 = 0
+        while idx < total {
+            let sym = lsb_decode_sym(mut z.r, src, cl_tbl)?
+            if sym < 16 {
+                lens[idx] = sym.to_u8()
+                idx += 1
+            } else if sym == 16 {
+                if idx == 0 {
+                    fail PdfError { message: "Invalid DEFLATE code-length repeat" }
+                }
+                let rep = (lsb_read(mut z.r, src, 2)? + 3).to_u64()
+                let prev = lens[idx - 1]
+                let k: u64 = 0
+                while k < rep && idx < total {
+                    lens[idx] = prev
+                    idx += 1
+                    k += 1
+                }
+            } else if sym == 17 {
+                let rep = (lsb_read(mut z.r, src, 3)? + 3).to_u64()
+                idx = if idx + rep < total { idx + rep } else { total }
+            } else if sym == 18 {
+                let rep = (lsb_read(mut z.r, src, 7)? + 11).to_u64()
+                idx = if idx + rep < total { idx + rep } else { total }
+            } else {
+                fail PdfError { message: "Invalid DEFLATE code-length symbol" }
+            }
+        }
+        z.lit_tbl = deflate_build_table(lens.view_of(), hlit)
+        z.dist_tbl = deflate_build_table(lens.view_of()[hlit..total], hdist)
+    } else {
+        fail PdfError { message: "Invalid DEFLATE block type 3" }
+    }
+    z.in_block = true
+}
+
+// ============================================================================
+// Streaming zlib writer: compresses data as it is written, in 64 000-byte blocks (stored when a
+// block would grow), into parts of bounded size. Nothing is ever held uncompressed except the
+// current block, and no buffer is grown by doubling (which would cost up to twice the output).
+// ============================================================================
+
+priv const ZPARTS_PART_CAP: u64 = 1048576
+priv const ZPARTS_BLOCK_ROOM: u64 = 70000
+
+pub struct ZlibPartsWriter {
+    priv scratch: DeflateScratch
+    priv pending: Vec<u8>
+    priv cur: Vec<u8>
+    priv parts: Vec<Vec<u8>>
+    priv part_cap: u64
+    priv w: LsbBitWriter
+    priv s1: u32
+    priv s2: u32
+}
+
+// `size_hint`: the expected uncompressed size, so a small stream gets a small buffer.
+pub fn ZlibPartsWriter.new(size_hint: u64) -> ZlibPartsWriter {
+    let first = if size_hint + ZPARTS_BLOCK_ROOM < ZPARTS_PART_CAP { size_hint + ZPARTS_BLOCK_ROOM } else { ZPARTS_PART_CAP }
+    let cur: Vec<u8> = Vec.with_capacity<u8>(first)
+    cur.push(0x78u8)
+    cur.push(0x01u8)
+    let pend_cap = if size_hint < DEFLATE_CHUNK_MAX { size_hint + 16u64 } else { DEFLATE_CHUNK_MAX }
+    ZlibPartsWriter {
+        scratch: DeflateScratch.new()
+        pending: Vec.with_capacity<u8>(pend_cap)
+        cur
+        parts: []
+        part_cap: first
+        w: LsbBitWriter { bit_buf: 0u64, bits: 0u32 }
+        s1: 1u32
+        s2: 0u32
+    }
+}
+
+pub fn ZlibPartsWriter.write(mut z: ZlibPartsWriter, data: [u8]) {
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        let room = DEFLATE_CHUNK_MAX - z.pending.len()
+        let take = if n - i < room { n - i } else { room }
+        z.pending.push_bytes(data[i..i + take])
+        i += take
+        if z.pending.len() >= DEFLATE_CHUNK_MAX {
+            z.emit_block(false)
+        }
+    }
+}
+
+pub fn ZlibPartsWriter.write_byte(mut z: ZlibPartsWriter, b: u8) {
+    z.pending.push(b)
+    if z.pending.len() >= DEFLATE_CHUNK_MAX {
+        z.emit_block(false)
+    }
+}
+
+priv fn ZlibPartsWriter.emit_block(mut z: ZlibPartsWriter, is_final: bool) {
+    if z.cur.len() + ZPARTS_BLOCK_ROOM > z.part_cap {
+        let next = std.mem.replace(mut z.cur, Vec.with_capacity<u8>(ZPARTS_PART_CAP))
+        z.parts.push(move next)
+        z.part_cap = ZPARTS_PART_CAP
+    }
+    let n = z.pending.len()
+    let start_len = z.cur.len()
+    let w0 = z.w
+    if n >= 8u64 {
+        deflate_block_u16(z.pending.view_of(), is_final, mut z.w, mut z.scratch, mut z.cur)
+    }
+    if n < 8u64 || z.cur.len() - start_len > n + 5u64 {
+        // Stored block: BFINAL + BTYPE=00, pad to a byte, LEN, NLEN, the bytes.
+        z.cur.truncate(start_len)
+        z.w = w0
+        lsb_write_buf(mut z.w, mut z.cur, if is_final { 1u32 } else { 0u32 }, 3u32)
+        lsb_flush_buf(mut z.w, mut z.cur)
+        let len16 = n.to_u32()
+        let nlen16 = len16 ^ 0xFFFFu32
+        z.cur.push((len16 & 0xFF).to_u8())
+        z.cur.push(((len16 >> 8) & 0xFF).to_u8())
+        z.cur.push((nlen16 & 0xFF).to_u8())
+        z.cur.push(((nlen16 >> 8) & 0xFF).to_u8())
+        z.cur.push_bytes(z.pending.view_of())
+    }
+    let (a, b) = adler32_update(z.s1, z.s2, z.pending.view_of())
+    z.s1 = a
+    z.s2 = b
+    z.pending.truncate(0)
+}
+
+// Ends the stream. A stream of at most 1 MiB comes back as one buffer of its exact size, a larger
+// one as several buffers to be written one after the other.
+pub fn ZlibPartsWriter.finish(move z: ZlibPartsWriter) -> Vec<Vec<u8>> {
+    z.emit_block(true)
+    lsb_flush_buf(mut z.w, mut z.cur)
+    let checksum = (z.s2 << 16) | z.s1
+    z.cur.push(((checksum >> 24) & 0xFF).to_u8())
+    z.cur.push(((checksum >> 16) & 0xFF).to_u8())
+    z.cur.push(((checksum >> 8) & 0xFF).to_u8())
+    z.cur.push((checksum & 0xFF).to_u8())
+    z.pending = []
+    z.scratch = DeflateScratch.new()
+    let parts = std.mem.take(mut z.parts)
+    parts.push(std.mem.take(mut z.cur))
+    let total: u64 = 0
+    for p in parts {
+        total += p.len()
+    }
+    if total <= ZPARTS_PART_CAP {
+        let one: Vec<u8> = Vec.with_capacity<u8>(total)
+        for p in move parts {
+            one.push_bytes(p.view_of())
+        }
+        let out: Vec<Vec<u8>> = []
+        out.push(move one)
+        return out
+    }
+    parts
 }

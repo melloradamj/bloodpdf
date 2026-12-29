@@ -330,6 +330,25 @@ pub struct DomTree {
     pub tag_pool: Vec<str>
     pub styles: Vec<str>
     pub meta: DocumentMeta
+    // Long data: URIs taken out of CSS (<style> and style attributes), which reads
+    // `url(bloodpdf-data:N)` for `data_urls[N]` instead.
+    pub data_urls: Vec<str> = []
+}
+
+// N for a `bloodpdf-data:N` URL (see `DomTree.data_urls`).
+pub fn dom_data_url_index(url: str) -> Option<u64> {
+    if !url.starts_with("bloodpdf-data:") || url.len() <= 14u64 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 14u64..url.len() {
+        let c = url.byte(i)
+        if c < 48 || c > 57 || n > 100000000u64 {
+            return .None
+        }
+        n = n * 10u64 + (c - 48).to_u64()
+    }
+    .Some(n)
 }
 
 pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {
@@ -408,6 +427,32 @@ pub fn DomTree.attr_value(tree: DomTree, attr_idx: u64) -> str {
     } else {
         ""
     }
+}
+
+// Byte range of an attribute's value in `text_buf` ((0, 0) when absent or empty), to read it
+// without the copy `node_get_attr` makes: an <img src> can be a data: URI of many megabytes.
+pub fn DomTree.node_attr_range(tree: DomTree, node_id: u32, name: str) -> (u64, u64) {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() || tree.nodes[idx].kind != NodeKind.Element || tree.nodes[idx].data_len == 0 {
+        return (0u64, 0u64)
+    }
+    let start = tree.nodes[idx].data_start.to_u64()
+    let end = start + tree.nodes[idx].data_len.to_u64()
+    let i = start
+    while i < end && i < tree.attrs.len() {
+        let a = tree.attrs[i]
+        let nid = a.name_id.to_u64()
+        if nid < tree.tag_pool.len() && tree.tag_pool[nid] == name {
+            let vs = a.val_start.to_u64()
+            let ve = vs + a.val_len.to_u64()
+            if a.val_len == 0 || ve > tree.text_buf.len() {
+                return (0u64, 0u64)
+            }
+            return (vs, ve)
+        }
+        i += 1
+    }
+    (0u64, 0u64)
 }
 
 pub fn DomTree.node_get_attr(tree: DomTree, node_id: u32, name: str) -> Option<str> {
@@ -602,6 +647,7 @@ pub enum Position {
     Relative
     Absolute
     Fixed
+    Sticky
 }
 
 @derive(Copy, Eq, Show)
@@ -775,6 +821,8 @@ pub enum TextOverflow {
 pub enum FontVariant {
     Normal
     SmallCaps
+    // all-small-caps / all-petite-caps: capitals are drawn small too
+    AllSmallCaps
 }
 
 @derive(Copy, Eq, Show)
@@ -1059,10 +1107,21 @@ pub fn BorderSide.none() -> BorderSide {
     BorderSide { width: 0.0, style: BorderStyle.None, color: Color.transparent() }
 }
 
+pub const GRADIENT_STOP_FRACTION: u8 = 0u8 // `offset` is a fraction of the gradient line (0..1)
+pub const GRADIENT_STOP_LENGTH: u8 = 1u8 // `offset` is a length in pt along the gradient line
+pub const GRADIENT_STOP_AUTO: u8 = 2u8 // no position written: spread evenly (CSS Images 4)
+
+// One colour stop, or a colour hint. CSS stops keep their position as written (a fraction or a
+// length) and are resolved at paint time, when the gradient line length is known.
 @derive(Copy)
 pub struct GradientStop {
     pub offset: f64
     pub color: Color
+    pub unit: u8 = 0u8
+    // A colour hint (`red, 30%, blue`): only the position is used.
+    pub hint: bool = false
+    // pt added to a fraction position: `calc(100% - 20px)` = fraction 1, extra_pt -15.
+    pub extra_pt: f64 = 0.0
 }
 
 pub struct LinearGradient {
@@ -1071,6 +1130,12 @@ pub struct LinearGradient {
     pub repeating: bool = false
     pub corner_dir: u8 = 0u8
 }
+
+pub const RADIAL_SIZE_EXPLICIT: u8 = 0u8
+pub const RADIAL_SIZE_CLOSEST_SIDE: u8 = 1u8
+pub const RADIAL_SIZE_FARTHEST_SIDE: u8 = 2u8
+pub const RADIAL_SIZE_CLOSEST_CORNER: u8 = 3u8
+pub const RADIAL_SIZE_FARTHEST_CORNER: u8 = 4u8
 
 pub struct RadialGradient {
     pub cx: f64 = 0.5
@@ -1081,6 +1146,25 @@ pub struct RadialGradient {
     pub fy: f64 = 0.5
     pub r0: f64 = 0.0
     pub is_pct: bool = true
+    pub repeating: bool = false
+    pub stops: Vec<GradientStop>
+    // CSS ending shape: RADIAL_SIZE_* keyword resolved against the box at paint time (EXPLICIT
+    // uses rx/ry), circle or ellipse, and pt offsets added to the fractional centre and radii.
+    pub size_kw: u8 = 0u8
+    pub circle: bool = false
+    pub cx_off: f64 = 0.0
+    pub cy_off: f64 = 0.0
+    pub rx_off: f64 = 0.0
+    pub ry_off: f64 = 0.0
+}
+
+// CSS conic-gradient(): angles clockwise from the top; stop offsets are fractions of a turn.
+pub struct ConicGradient {
+    pub from_deg: f64 = 0.0
+    pub cx: f64 = 0.5
+    pub cy: f64 = 0.5
+    pub cx_off: f64 = 0.0
+    pub cy_off: f64 = 0.0
     pub repeating: bool = false
     pub stops: Vec<GradientStop>
 }
@@ -1172,7 +1256,28 @@ pub struct PageMarginBox {
     pub border_left: BorderSide = BorderSide.none()
     pub border_right: BorderSide = BorderSide.none()
     pub background_color: Color = Color.transparent()
+    // Full font-family list (font_family holds its first name). Empty: inherited.
+    pub font_families: Vec<str> = []
+    pub letter_spacing: f64 = 0.0
+    pub text_transform: TextTransform = TextTransform.None
+    pub direction: Direction = Direction.Ltr
+    pub white_space: WhiteSpace = WhiteSpace.Normal
+    // margin-* of the box itself: moves its edges inside the page-margin area (negative grows it).
+    pub margin: EdgeValues = EdgeValues.zero()
+    // MB_SET_* bits: inherited properties the box declares. The others come from the
+    // page context, which inherits from the root element (CSS Paged Media 3 §5.3, §3.3).
+    pub set_props: u16 = 0u16
 }
+
+pub const MB_SET_FONT_FAMILY: u16 = 1u16
+pub const MB_SET_FONT_SIZE: u16 = 2u16
+pub const MB_SET_FONT_WEIGHT: u16 = 4u16
+pub const MB_SET_FONT_STYLE: u16 = 8u16
+pub const MB_SET_COLOR: u16 = 16u16
+pub const MB_SET_LETTER_SPACING: u16 = 32u16
+pub const MB_SET_TEXT_TRANSFORM: u16 = 64u16
+pub const MB_SET_DIRECTION: u16 = 128u16
+pub const MB_SET_WHITE_SPACE: u16 = 256u16
 
 @derive(Copy, Eq, Show)
 pub enum PageSelector {
@@ -1258,6 +1363,8 @@ pub struct ComputedStyle {
     pub background_color: Color
     pub background_gradient: Option<LinearGradient>
     pub box_shadows: Vec<BoxShadow>
+    // text-shadow (inherited); offsets/blur in pt, `spread` and `inset` unused
+    pub text_shadows: Vec<BoxShadow> = []
     pub transforms: Vec<TransformOp>
 
     pub color: Color
@@ -1275,6 +1382,8 @@ pub struct ComputedStyle {
     pub line_height_is_normal: bool = true
     pub letter_spacing: f64
     pub word_spacing: f64
+    // `word-spacing: <percentage>` (Blink resolves it against this element's font-size); 0 = a length
+    pub word_spacing_pct: f64
     pub text_align: TextAlign
     // text-align: -webkit-center (<center>, align=center): also centres block-level children that
     // are narrower than their container (Blink ResolveInlineAutoMargins). Inherited with text-align;
@@ -1350,6 +1459,9 @@ pub struct ComputedStyle {
     pub column_count: u32
     pub column_width: Length
     pub column_rule: BorderSide
+    pub column_span_all: bool
+    pub column_fill_auto: bool
+    pub column_gap_normal: bool
     pub text_overflow: TextOverflow
     pub text_align_last: TextAlignLast
     pub text_decoration_color: Option<Color>
@@ -1365,6 +1477,7 @@ pub struct ComputedStyle {
     pub counter_reset: Vec<CounterOp>
     pub counter_increment: Vec<CounterOp>
     pub background_radial_gradient: Option<RadialGradient>
+    pub background_conic_gradient: Option<ConicGradient>
     pub background_image_url: str
     pub background_size: BackgroundSize
     pub background_position: BackgroundPosition
@@ -1390,9 +1503,10 @@ pub fn ComputedStyle.default() -> ComputedStyle {
 
         width: Length.auto()
         height: Length.auto()
-        min_width: Length.pt(0.0)
+        // `auto`: 0 except for flex items (CSS Flexbox §4.5).
+        min_width: Length.auto()
         max_width: Length.none()
-        min_height: Length.pt(0.0)
+        min_height: Length.auto()
         max_height: Length.none()
 
         margin_top: Length.pt(0.0)
@@ -1426,6 +1540,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         line_height_is_normal: true
         letter_spacing: 0.0
         word_spacing: 0.0
+        word_spacing_pct: 0.0
         text_align: TextAlign.Start
         text_transform: TextTransform.None
         text_indent: 0.0
@@ -1495,6 +1610,9 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         column_count: 0
         column_width: Length.auto()
         column_rule: BorderSide.none()
+        column_span_all: false
+        column_fill_auto: false
+        column_gap_normal: true
         text_overflow: TextOverflow.Clip
         text_align_last: TextAlignLast.Auto
         text_decoration_color: .None
@@ -1510,6 +1628,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         counter_reset: []
         counter_increment: []
         background_radial_gradient: .None
+        background_conic_gradient: .None
         background_image_url: ""
         background_size: BackgroundSize.auto()
         background_position: BackgroundPosition.zero()
@@ -1595,7 +1714,7 @@ priv fn corner_radii_eq(a: CornerRadii, b: CornerRadii) -> bool {
 priv fn stops_eq(a: [GradientStop], b: [GradientStop]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        if a[i].offset != b[i].offset || a[i].color != b[i].color {
+        if a[i].offset != b[i].offset || a[i].color != b[i].color || a[i].unit != b[i].unit || a[i].hint != b[i].hint || a[i].extra_pt != b[i].extra_pt {
             return false
         }
     }
@@ -1623,9 +1742,33 @@ priv fn opt_rad_grad_eq(a: Option<RadialGradient>, b: Option<RadialGradient>) ->
             .Some(gb) => ga.cx == gb.cx && ga.cy == gb.cy && ga.rx == gb.rx && ga.ry == gb.ry
                 && ga.fx == gb.fx && ga.fy == gb.fy && ga.r0 == gb.r0
                 && ga.is_pct == gb.is_pct && ga.repeating == gb.repeating
+                && ga.size_kw == gb.size_kw && ga.circle == gb.circle
+                && ga.cx_off == gb.cx_off && ga.cy_off == gb.cy_off
+                && ga.rx_off == gb.rx_off && ga.ry_off == gb.ry_off
                 && stops_eq(ga.stops.view_of(), gb.stops.view_of())
         }
     }
+}
+
+priv fn opt_conic_grad_eq(a: Option<ConicGradient>, b: Option<ConicGradient>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(ga) => match b {
+            .None => false
+            .Some(gb) => ga.from_deg == gb.from_deg && ga.cx == gb.cx && ga.cy == gb.cy
+                && ga.cx_off == gb.cx_off && ga.cy_off == gb.cy_off && ga.repeating == gb.repeating
+                && stops_eq(ga.stops.view_of(), gb.stops.view_of())
+        }
+    }
+}
+
+// erf for the text-shadow blur model (Abramowitz-Stegun 7.1.26, |error| < 1.5e-7)
+pub fn shadow_erf(x: f64) -> f64 {
+    let sign: f64 = if x < 0.0 { -1.0 } else { 1.0 }
+    let ax = std.f64.abs(x)
+    let t = 1.0 / (1.0 + 0.3275911 * ax)
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * std.f64.exp(-ax * ax)
+    sign * y
 }
 
 priv fn shadows_eq(a: [BoxShadow], b: [BoxShadow]) -> bool {
@@ -1837,6 +1980,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     if a.line_height != b.line_height || a.line_height_is_mult != b.line_height_is_mult
         || a.line_height_is_normal != b.line_height_is_normal
         || a.letter_spacing != b.letter_spacing || a.word_spacing != b.word_spacing
+        || a.word_spacing_pct != b.word_spacing_pct
         || a.text_transform != b.text_transform || a.text_indent != b.text_indent
         || a.text_indent_pct != b.text_indent_pct || a.white_space != b.white_space
         || a.tab_size != b.tab_size
@@ -1874,6 +2018,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.justify_self != b.justify_self || a.grid_auto_flow != b.grid_auto_flow
         || a.caption_side != b.caption_side || a.column_count != b.column_count
         || !len_eq(a.column_width, b.column_width) || !border_side_eq(a.column_rule, b.column_rule)
+        || a.column_span_all != b.column_span_all || a.column_fill_auto != b.column_fill_auto
+        || a.column_gap_normal != b.column_gap_normal
         || a.text_overflow != b.text_overflow || a.text_align_last != b.text_align_last
         || a.text_decoration_color != b.text_decoration_color
         || a.text_decoration_style != b.text_decoration_style
@@ -1898,7 +2044,9 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     str_vec_eq(a.font_family.view_of(), b.font_family.view_of())
         && opt_lin_grad_eq(a.background_gradient, b.background_gradient)
         && opt_rad_grad_eq(a.background_radial_gradient, b.background_radial_gradient)
+        && opt_conic_grad_eq(a.background_conic_gradient, b.background_conic_gradient)
         && shadows_eq(a.box_shadows.view_of(), b.box_shadows.view_of())
+        && shadows_eq(a.text_shadows.view_of(), b.text_shadows.view_of())
         && transforms_eq(a.transforms.view_of(), b.transforms.view_of())
         && grid_tracks_eq(a.grid_template_columns.view_of(), b.grid_template_columns.view_of())
         && grid_tracks_eq(a.grid_template_rows.view_of(), b.grid_template_rows.view_of())
@@ -1954,6 +2102,7 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     h = fnv_mix_u64(h, if s.has_content { 1 } else { 0 })
     h = fnv_mix_u64(h, s.content.len())
     h = fnv_mix_u64(h, s.box_shadows.len())
+    h = fnv_mix_u64(h, s.text_shadows.len())
     h = fnv_mix_u64(h, s.transforms.len())
     h = fnv_mix_u64(h, s.grid_template_columns.len())
     h = fnv_mix_str(h, s.page_name)
@@ -2216,6 +2365,8 @@ pub struct TextRun {
     pub actual_text: bool = false
     pub y_offsets: Vec<f32> = []
     pub pos_marks: bool = false
+    // text-shadow of the run's text, in paint order of the list (first = top-most)
+    pub shadows: Vec<BoxShadow> = []
 }
 
 // ============================================================================
@@ -2251,6 +2402,11 @@ pub struct DecodedImage {
     pub png_predictor: u8 = 0u8
     pub png_colors: u8 = 0u8
     pub palette: Vec<u8> = []
+    // A large Flate stream comes in parts: `data` is the first, these follow it in order.
+    pub data_parts: Vec<Vec<u8>> = []
+    pub alpha_parts: Vec<Vec<u8>> = []
+    // 15 when the Flate `alpha` (SMask) stream holds PNG-predicted rows, like `png_predictor`.
+    pub alpha_predictor: u8 = 0u8
 }
 
 pub struct NamedImageEntry {
@@ -2376,6 +2532,7 @@ pub enum DrawCommand {
     StrokeRect { rect: Rect, radii: CornerRadii, color: Color, width: f64, style: BorderStyle }
     FillLinearGradient { rect: Rect, radii: CornerRadii, gradient: LinearGradient }
     FillRadialGradient { rect: Rect, radii: CornerRadii, gradient: RadialGradient }
+    FillConicGradient { rect: Rect, radii: CornerRadii, gradient: ConicGradient }
     DrawLine { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: BorderStyle }
     DrawTextDecoration { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: TextDecorationStyle }
     DrawPath { path: VectorPath }
@@ -2388,6 +2545,7 @@ pub const COMPACT_RUN_FLAG_SNAP_Y: u16 = 1u16
 pub const COMPACT_RUN_FLAG_ACTUAL_TEXT: u16 = 2u16
 pub const COMPACT_RUN_FLAG_HAS_Y_OFF: u16 = 4u16
 pub const COMPACT_RUN_FLAG_POS_MARKS: u16 = 8u16
+pub const COMPACT_RUN_FLAG_SHADOW: u16 = 16u16
 pub const TEXT_KERN_NONE: u32 = 0xFFFF_FFFFu32
 
 const TEXT_RUN_CHUNK_SHIFT: u64 = 9u64
@@ -2503,6 +2661,8 @@ pub struct RunStyle {
     pub font_id: u16
     pub spacing_idx: u16
     pub flags: u16
+    // 1-based index into TextRunPool.shadow_sets (0 = no text-shadow)
+    pub shadow_idx: u16 = 0u16
 }
 
 // 32-byte zero-padding compact text run (down from 40 B -> 32 B!)
@@ -2533,6 +2693,7 @@ pub struct TextRunPool {
     pub run_styles: Vec<RunStyle>
     pub last_rs_idx: u16 = 0u16
     pub retain_all_text: bool
+    pub shadow_sets: Vec<Vec<BoxShadow>> = []
 }
 
 pub fn TextRunPool.new() -> TextRunPool {
@@ -2562,12 +2723,24 @@ pub fn TextRunPool.intern_run_style(
     spacing_idx: u16,
     flags: u16,
 ) -> u16 {
+    pool.intern_run_style_sh(font_size, color, font_id, spacing_idx, flags, 0u16)
+}
+
+pub fn TextRunPool.intern_run_style_sh(
+    mut pool: TextRunPool,
+    font_size: f32,
+    color: Color,
+    font_id: u16,
+    spacing_idx: u16,
+    flags: u16,
+    shadow_idx: u16,
+) -> u16 {
     let n = pool.run_styles.len()
     let mru = pool.last_rs_idx.to_u64()
     if mru < n {
         let s = pool.run_styles[mru]
         if s.font_id == font_id && s.font_size == font_size && s.color == color
-            && s.spacing_idx == spacing_idx && s.flags == flags
+            && s.spacing_idx == spacing_idx && s.flags == flags && s.shadow_idx == shadow_idx
         {
             return pool.last_rs_idx
         }
@@ -2579,6 +2752,7 @@ pub fn TextRunPool.intern_run_style(
             && s.color == color
             && s.spacing_idx == spacing_idx
             && s.flags == flags
+            && s.shadow_idx == shadow_idx
         {
             pool.last_rs_idx = i.to_u16()
             return pool.last_rs_idx
@@ -2587,7 +2761,7 @@ pub fn TextRunPool.intern_run_style(
     if n >= 65535 {
         return 0u16
     }
-    pool.run_styles.push(RunStyle { font_size, color, font_id, spacing_idx, flags })
+    pool.run_styles.push(RunStyle { font_size, color, font_id, spacing_idx, flags, shadow_idx })
     pool.last_rs_idx = n.to_u16()
     pool.last_rs_idx
 }
@@ -2828,6 +3002,51 @@ pub fn TextRunPool.record_text_span(mut pool: TextRunPool, run_idx: u32, text: s
     pool.text_spans.push((run_idx, start, tlen.to_u16()))
 }
 
+// Marks the newest run as drawing other glyphs than `text` says (synthesized small caps):
+// the PDF writer wraps it in a /Span with /ActualText `text`, so copy-and-paste gives `text`.
+pub fn TextRunPool.mark_actual_text(mut pool: TextRunPool, run_idx: u32, text: str) {
+    if run_idx.to_u64() >= pool.run_count || text.is_empty() {
+        return
+    }
+    let ns = pool.text_spans.len()
+    if ns > 0 && pool.text_spans[ns - 1].0 == run_idx {
+        let start = pool.text_spans[ns - 1].1.to_u64()
+        pool.text_bytes.truncate(start)
+        pool.text_spans.truncate(ns - 1)
+    }
+    pool.record_text_span(run_idx, text)
+    let ri = run_idx.to_u64()
+    let r = pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK]
+    let rs = pool.get_run_style(r.run_style_idx)
+    let nidx = pool.intern_run_style_sh(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, rs.flags | COMPACT_RUN_FLAG_ACTUAL_TEXT, rs.shadow_idx)
+    pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK].run_style_idx = nidx
+}
+
+// Gives a run its text-shadow list; the painter draws the shadows behind the run's glyphs.
+pub fn TextRunPool.set_run_shadows(mut pool: TextRunPool, run_idx: u32, shadows: [BoxShadow]) {
+    if run_idx.to_u64() >= pool.run_count || shadows.is_empty() {
+        return
+    }
+    let set_idx: u64 = for i in 0..pool.shadow_sets.len() {
+        if shadows_eq(pool.shadow_sets[i].view_of(), shadows) {
+            break i + 1
+        }
+    } else {
+        let v: Vec<BoxShadow> = []
+        for sh in shadows { v.push(sh) }
+        pool.shadow_sets.push(move v)
+        pool.shadow_sets.len()
+    }
+    if set_idx > 65535 {
+        return
+    }
+    let ri = run_idx.to_u64()
+    let r = pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK]
+    let rs = pool.get_run_style(r.run_style_idx)
+    let nidx = pool.intern_run_style_sh(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, rs.flags | COMPACT_RUN_FLAG_SHADOW, set_idx.to_u16())
+    pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK].run_style_idx = nidx
+}
+
 pub fn TextRunPool.record_mark_y_offsets(mut pool: TextRunPool, run_idx: u32, y_offs: [f32]) {
     let ylen = if y_offs.len() > 65535 { 65535u64 } else { y_offs.len() }
     if ylen == 0 {
@@ -2925,6 +3144,9 @@ pub fn TextRunPool.push_text_run(mut pool: TextRunPool, run: TextRun) -> u32 {
     if !run.y_offsets.is_empty() {
         pool.record_mark_y_offsets(idx, run.y_offsets.view_of())
     }
+    if !run.shadows.is_empty() {
+        pool.set_run_shadows(idx, run.shadows.view_of())
+    }
     idx
 }
 
@@ -2978,6 +3200,11 @@ pub fn TextRunPool.materialize(pool: TextRunPool, run_idx: u64) -> TextRun {
         actual_text: (rs.flags & COMPACT_RUN_FLAG_ACTUAL_TEXT) != 0u16
         y_offsets
         pos_marks: (rs.flags & COMPACT_RUN_FLAG_POS_MARKS) != 0u16
+        shadows: if rs.shadow_idx != 0u16 && rs.shadow_idx.to_u64() <= pool.shadow_sets.len() {
+            pool.shadow_sets[rs.shadow_idx.to_u64() - 1].clone()
+        } else {
+            []
+        }
     }
 }
 
@@ -2992,7 +3219,29 @@ pub struct LayoutExtra {
     pub heading_level: u8
     pub heading_text: str
     pub z_index: i32
-    pub column_rule_xs: Vec<f64>
+    // Column rules to paint, one per gap between two columns that hold content:
+    // x is the rule's centre line, y and h its extent (one column row each).
+    pub column_rules: Vec<Rect>
+    // Multi-column containers keep their content as one unfragmented column
+    // (relative to the container's origin at layout time) so pagination can
+    // refragment it when the container does not fit on the page.
+    pub mc_flow: Vec<LayoutBox>
+    pub mc_info: Option<MulticolInfo>
+}
+
+// Column geometry of a multi-column container, for refragmenting across pages.
+pub struct MulticolInfo {
+    pub cols: u64
+    pub col_w: f64
+    pub gap: f64
+    pub content_x: f64
+    pub content_y: f64
+    pub fill_auto: bool
+    // Content height when the container has a definite height, else -1.
+    pub fixed_h: f64
+    pub orphans: u64
+    pub widows: u64
+    pub rtl: bool
 }
 
 pub fn LayoutExtra.empty() -> LayoutExtra {
@@ -3007,7 +3256,9 @@ pub fn LayoutExtra.empty() -> LayoutExtra {
         heading_level: 0u8
         heading_text: ""
         z_index: 0i32
-        column_rule_xs: []
+        column_rules: []
+        mc_flow: []
+        mc_info: .None
     }
 }
 
@@ -3095,6 +3346,11 @@ pub struct RenderOptions {
     pub title: str
     pub author: str
     pub compress: bool
+    // Scale of the page content (1.0: none). Layout uses a content area
+    // 1/content_scale times the page's and pages draw it scaled down by
+    // content_scale. The engine lowers it when the content is wider than the
+    // page, the way Chrome shrinks such a document to fit when printing.
+    pub content_scale: f64
     pub table_col_hints: Vec<TableColHint> = []
 }
 
@@ -3112,6 +3368,7 @@ pub fn RenderOptions.default() -> RenderOptions {
         title: ""
         author: ""
         compress: true
+        content_scale: 1.0
     }
 }
 

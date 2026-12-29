@@ -12,12 +12,15 @@ namespace bloodpdf
 //         -> Font Subsetting -> Deterministic PDF 1.7 Bytes
 // ============================================================================
 
+// Chrome prints with the page area (page box minus margins) as the viewport:
+// vw/vh/vmin/vmax and width/height media queries use it, and position: fixed
+// boxes are placed in it.
 priv fn parse_and_resolve_sheets(
     mut dom: DomTree,
     mut options: RenderOptions,
 ) -> (Stylesheet, f64, f64, f64, f64) {
-    let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
-    let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
+    let no_rules = Stylesheet { rules: [], page_rules: [], font_faces: [] }
+    let (init_vw, init_vh) = resolve_page_content_area(no_rules, options, 0u32, "", false)
     let sheet = {
         let sheets: Vec<Stylesheet> = []
         let next_order: u32 = 1000u32
@@ -36,10 +39,14 @@ priv fn parse_and_resolve_sheets(
         merge_stylesheets(sheets)
     }
 
-    let page0 = resolve_page_geometry(sheet, options, 0u32)
-    let viewport_w = page0.width
-    let viewport_h = page0.height
-    if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
+    // @page rules can change the page area: parse again with it, if any sheet
+    // has something that depends on the viewport.
+    let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
+    let viewport_w = content_w
+    let viewport_h = content_h
+    if (std.f64.abs(viewport_w - init_vw) > 0.01 || std.f64.abs(viewport_h - init_vh) > 0.01)
+        && sheets_depend_on_viewport(dom.styles.view_of(), options.extra_css)
+    {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
         for i in 0..dom.styles.len() {
@@ -57,8 +64,21 @@ priv fn parse_and_resolve_sheets(
     }
     dom.styles = []
     options.extra_css = ""
-    let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
+    for face in mut sheet.font_faces {
+        if dom_data_url_index(face.src_data_uri) is .Some(n) {
+            face.src_data_uri = if n < dom.data_urls.len() { dom.data_urls[n].clone() } else { "" }
+        }
+    }
     (move sheet, viewport_w, viewport_h, content_w, content_h)
+}
+
+priv fn sheets_depend_on_viewport(styles: [str], extra_css: str) -> bool {
+    for i in 0..styles.len() {
+        if css_text_depends_on_viewport(styles[i]) {
+            return true
+        }
+    }
+    css_text_depends_on_viewport(extra_css)
 }
 
 priv fn register_doc_fonts(
@@ -121,10 +141,11 @@ priv fn render_dom_impl(
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
 
     let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
+    sheet_inherit_margin_boxes_from_root(mut sheet, dom, styled.pool, styled.node_style.view_of())
     sheet.rules = []
     let meta = build_doc_meta(dom, options)
 
-    let layout_out = layout_document_with_pages_and_cache(
+    let layout_out = layout_document_fit_pages_and_cache(
         move dom,
         move styled,
         mut fonts,
@@ -134,7 +155,7 @@ priv fn render_dom_impl(
         viewport_w,
         viewport_h,
         sheet,
-        options,
+        mut options,
     )
     for w in move layout_out.warnings {
         warnings.push(move w)
@@ -264,11 +285,10 @@ priv fn sr_process_batch(
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(mut dom, mut r.options)
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
         r.meta = build_doc_meta(dom, r.options)
-        r.content_w = content_w
-        r.content_h = content_h
 
         let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
         css.style_initial(dom)
+        sheet_inherit_margin_boxes_from_root(mut sheet, dom, css.pool, css.node_style.view_of())
         sheet.rules = []
 
         let styled = StyledTree {
@@ -277,7 +297,7 @@ priv fn sr_process_batch(
             before_styles: std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             after_styles: std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
         }
-        let layout_out = layout_document_with_pages_streaming_and_cache(
+        let layout_out = layout_document_fit_pages_streaming_and_cache(
             move dom,
             move styled,
             mut fonts,
@@ -287,8 +307,12 @@ priv fn sr_process_batch(
             viewport_w,
             viewport_h,
             sheet,
-            r.options,
+            mut r.options,
         )
+        // The page area the rows are laid out on (larger if the document was shrunk).
+        let (scaled_w, scaled_h) = resolve_page_content_area(sheet, r.options, 0u32, "", false)
+        r.content_w = scaled_w
+        r.content_h = scaled_h
         for w in move layout_out.warnings {
             r.warnings.push(move w)
         }
@@ -402,6 +426,25 @@ pub fn StreamingRenderer.push_html_chunk_with_registries(
         return
     }
     r.parser.feed_bytes(chunk)
+    sr_drain_parser(mut r, mut fonts, mut ext_images)
+}
+
+// Feeds a whole in-memory document without copying it into the parser's buffer (a large data:
+// URI is then never re-copied while the parser waits for the end of its attribute).
+pub fn StreamingRenderer.push_html_owned_with_registries(
+    mut r: StreamingRenderer,
+    move html: str,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+) -> () {
+    if html.is_empty() || r.finish_stage != 0u8 {
+        return
+    }
+    r.parser.feed_owned_str(move html)
+    sr_drain_parser(mut r, mut fonts, mut ext_images)
+}
+
+priv fn sr_drain_parser(mut r: StreamingRenderer, mut fonts: FontRegistry, mut ext_images: ImageCache) -> () {
     while true {
         match r.parser.step(false) {
             HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
@@ -551,7 +594,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
         fonts = FontRegistry.new()
     }
     if std.mem.take(mut r.sess) is .Some(sess) {
-        sess.finish_trailer(r.meta, font_resources.view_of(), r.images.view_of())
+        sess.finish_trailer(r.meta, font_resources.view_of(), mut r.images)
         r.sess = .Some(move sess)
     }
     r.images = []
@@ -632,7 +675,8 @@ pub fn StreamingRenderer.warnings(r: StreamingRenderer) -> [str] {
     r.warnings.view_of()
 }
 
-priv fn feed_html_chunks(mut r: StreamingRenderer, html: str, mut fonts: FontRegistry, mut ext_images: ImageCache, mut out: std.bytes.Bytes, keep: bool) -> () {
+// Measuring pass input: the document in 64 KiB chunks (the caller keeps `html` for the real pass).
+priv fn feed_html_chunks(mut r: StreamingRenderer, html: str, mut fonts: FontRegistry, mut ext_images: ImageCache) -> () {
     let n = html.len()
     let pos: u64 = 0
     while pos < n {
@@ -643,9 +687,8 @@ priv fn feed_html_chunks(mut r: StreamingRenderer, html: str, mut fonts: FontReg
         let sub: view str = html[pos..end]
         let chunk = std.bytes.of_str(sub)
         r.push_html_chunk_with_registries(chunk.view_of(), mut fonts, mut ext_images)
-        if r.output_len() > 0u64 {
-            let c = r.take_output_chunk()
-            if keep { out.push_bytes(c.view_of()) }
+        if r.active {
+            r.clear_output()
         }
         pos = end
     }
@@ -669,43 +712,36 @@ priv fn render_html_impl(
     let r = streaming_renderer_new_impl(move options, register_option_fonts)
     if pass2_options.is_some() {
         r.set_measure_only()
-    }
-    let out = std.bytes.Bytes.new()
-    feed_html_chunks(mut r, html, mut fonts, mut ext_images, mut out, !r.measure_only)
-    while r.finish_step_with_registries(mut fonts, mut ext_images) {
-        if r.output_len() > 0u64 {
-            let c = r.take_output_chunk()
-            if !r.measure_only { out.push_bytes(c.view_of()) }
-        }
-    }
-    if r.measure_only && r.active {
-        let hints = r.take_table_col_hints()
-        if std.mem.take(mut pass2_options) is .Some(o2) {
-            o2.table_col_hints = move hints
-            r = streaming_renderer_new_impl(move o2, register_option_fonts)
-        }
-        if register_option_fonts {
-            fonts = FontRegistry.new()
-        } else {
-            fonts.reset_render_state()
-        }
-        feed_html_chunks(mut r, html, mut fonts, mut ext_images, mut out, true)
+        feed_html_chunks(mut r, html, mut fonts, mut ext_images)
         while r.finish_step_with_registries(mut fonts, mut ext_images) {
-            if r.output_len() > 0u64 {
-                let c = r.take_output_chunk()
-                out.push_bytes(c.view_of())
+            if r.active {
+                r.clear_output()
             }
         }
+        if r.active {
+            let hints = r.take_table_col_hints()
+            if std.mem.take(mut pass2_options) is .Some(o2) {
+                o2.table_col_hints = move hints
+                r = streaming_renderer_new_impl(move o2, register_option_fonts)
+            }
+            if register_option_fonts {
+                fonts = FontRegistry.new()
+            } else {
+                fonts.reset_render_state()
+            }
+            r.push_html_owned_with_registries(move html, mut fonts, mut ext_images)
+            while r.finish_step_with_registries(mut fonts, mut ext_images) {}
+        }
+    } else {
+        r.push_html_owned_with_registries(move html, mut fonts, mut ext_images)
+        // The whole PDF accumulates in the writer's own buffer and is moved out once at the end
+        // (taking chunks into a second growing buffer would hold the output twice).
+        while r.finish_step_with_registries(mut fonts, mut ext_images) {}
     }
-    html = ""
-    let pdf_bytes = if !r.active && out.is_empty() {
+    let pdf_bytes = if !r.active {
         std.mem.take(mut r.fallback_bytes)
     } else {
-        if r.output_len() > 0u64 {
-            let c = r.take_output_chunk()
-            out.push_bytes(c.view_of())
-        }
-        std.bytes.Bytes.into_vec(move out)
+        r.take_output_chunk()
     }
     let page_count = r.page_count()
     let warnings = std.mem.take(mut r.warnings)

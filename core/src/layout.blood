@@ -1611,9 +1611,15 @@ priv fn measure_node_intrinsic(
 // Replaced Elements: <img> and Inline <svg>
 // ============================================================================
 
-priv fn resolve_auto_h_margins(ml_auto: bool, mr_auto: bool, avail_w: f64, box_w: f64, mut margin: EdgeValues) -> () {
+// CSS 2.1 §10.3.3 / §10.3.4: for an in-flow block-level box, `margin-left + width + margin-right`
+// must equal the containing block width. When nothing is auto (over-constrained), the margin on the
+// containing block's inline-end side gives way: margin-right in LTR, margin-left in RTL (`cb_rtl`),
+// so a fixed-width block in an RTL container sits against its right edge.
+priv fn resolve_auto_h_margins(ml_auto: bool, mr_auto: bool, avail_w: f64, box_w: f64, cb_rtl: bool, mut margin: EdgeValues) -> () {
     let leftover = std.f64.max(0.0, avail_w - box_w)
-    if ml_auto && mr_auto {
+    if cb_rtl && !ml_auto && !mr_auto {
+        margin.left = avail_w - box_w - margin.right
+    } else if ml_auto && mr_auto {
         margin.left = leftover * 0.5
         margin.right = leftover * 0.5
     } else if ml_auto {
@@ -1623,16 +1629,34 @@ priv fn resolve_auto_h_margins(ml_auto: bool, mr_auto: bool, avail_w: f64, box_w
     }
 }
 
+// Whether an in-flow block-level box's containing block (its parent) is `direction: rtl`.
+// Floats and absolutely positioned boxes are placed by their own rules, so they answer false.
+priv fn block_cb_is_rtl(state: LayoutState, node_id: u32, s: ComputedStyle) -> bool {
+    if s.float != FloatKind.None || s.position == Position.Absolute || s.position == Position.Fixed {
+        return false
+    }
+    if state.dom.node_parent(node_id) is .Some(pid) {
+        let ps = state.styled.pool.styles[state.styled.node_style_id(pid).to_u64()]
+        // Flex and grid items are placed by their container's alignment, not by this rule
+        let pd = ps.display
+        let parent_places = pd == Display.Flex || pd == Display.InlineFlex || pd == Display.Grid || pd == Display.InlineGrid
+        ps.direction == Direction.Rtl && !parent_places
+    } else {
+        false
+    }
+}
+
 // CSS 2.1 §10.3.8: Block-level replaced elements resolve horizontal margin: auto.
 priv fn resolve_replaced_auto_margins(
     s: ComputedStyle,
     avail_w: f64,
     box_w: f64,
     forced_outer_w: Option<f64>,
+    cb_rtl: bool,
     mut margin: EdgeValues,
 ) -> () {
     if forced_outer_w is .None && !is_inline_level_display(s.display) {
-        resolve_auto_h_margins(s.margin_left.is_auto(), s.margin_right.is_auto(), avail_w, box_w, mut margin)
+        resolve_auto_h_margins(s.margin_left.is_auto(), s.margin_right.is_auto(), avail_w, box_w, cb_rtl, mut margin)
     }
 }
 
@@ -1714,7 +1738,7 @@ priv fn layout_svg_element(
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
     let box_h = ch + pad.top + pad.bottom + border.top + border.bottom
-    resolve_replaced_auto_margins(s, avail_w, box_w, forced_outer_w, mut margin)
+    resolve_replaced_auto_margins(s, avail_w, box_w, forced_outer_w, block_cb_is_rtl(state, node_id, s), mut margin)
 
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(BoxKind.Svg, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, eid, 0u32, 0u16, [])
@@ -1870,7 +1894,7 @@ priv fn layout_img_element(
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
     let box_h = ch + pad.top + pad.bottom + border.top + border.bottom
-    resolve_replaced_auto_margins(s, avail_w, box_w, forced_outer_w, mut margin)
+    resolve_replaced_auto_margins(s, avail_w, box_w, forced_outer_w, block_cb_is_rtl(state, node_id, s), mut margin)
 
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(kind, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, eid, 0u32, 0u16, [])
@@ -4568,6 +4592,28 @@ priv fn layout_atomic_inline(
 // Block Formatting Context & Positioning (Relative / Absolute / Fixed)
 // ============================================================================
 
+// Horizontal position of an absolutely positioned box of border-box width `box_w` (CSS 2.1 §10.3.7)
+priv fn abs_box_target_x(
+    cb_rect: Rect,
+    left_len: Length,
+    right_len: Length,
+    has_width: bool,
+    margin: EdgeValues,
+    box_w: f64,
+    rtl: bool,
+) -> f64 {
+    let from_right = cb_rect.x + cb_rect.w - right_len.resolve(cb_rect.w) - margin.right - box_w
+    if !left_len.is_auto() {
+        if rtl && has_width && !right_len.is_auto() { from_right } else { cb_rect.x + left_len.resolve(cb_rect.w) + margin.left }
+    } else if !right_len.is_auto() {
+        from_right
+    } else if rtl {
+        cb_rect.x + cb_rect.w - margin.right - box_w
+    } else {
+        cb_rect.x + margin.left
+    }
+}
+
 priv fn position_absolute_box(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -4587,6 +4633,8 @@ priv fn position_absolute_box(
     let right_len = s.right
     let top_len = s.top
     let bottom_len = s.bottom
+    let has_width = !s.width.is_auto()
+    let own_rtl = s.direction == Direction.Rtl
 
     let forced_outer_w: Option<f64> = if s.width.resolve_opt(cb_rect.w) is .Some(w) {
         let cw = clamp_content_width(s, to_content_w(s, w, pad, border), cb_rect.w, pad, border)
@@ -4602,13 +4650,15 @@ priv fn position_absolute_box(
     }
 
     let b = layout_element(mut state, mut fonts, node_id, cb_rect.w, cb_rect.h, inherited_href, forced_outer_w)
-    let target_x = if !left_len.is_auto() {
-        cb_rect.x + left_len.resolve(cb_rect.w) + margin.left
-    } else if !right_len.is_auto() {
-        cb_rect.x + cb_rect.w - right_len.resolve(cb_rect.w) - margin.right - b.rect.w
+    // The static position is on the inline-start side of the parent's direction (no static position is
+    // tracked: the box goes to the containing block's start edge); an RTL parent also lets `left` give way
+    // when `left`, `width` and `right` are all set (CSS 2.1 §10.3.7)
+    let parent_rtl = if state.dom.node_parent(node_id) is .Some(pid) {
+        state.styled.pool.styles[state.styled.node_style_id(pid).to_u64()].direction == Direction.Rtl
     } else {
-        cb_rect.x + margin.left
+        own_rtl
     }
+    let target_x = abs_box_target_x(cb_rect, left_len, right_len, has_width, margin, b.rect.w, parent_rtl)
     let target_y = if !top_len.is_auto() {
         cb_rect.y + top_len.resolve(cb_rect.h) + margin.top
     } else if !bottom_len.is_auto() {
@@ -4692,13 +4742,7 @@ priv fn position_absolute_pseudo_box(
         cb_rect.w
     }
     let b = build_text_pseudo_box(mut state, mut fonts, ps_id, txt, avail_w, cb_rect.h, href)
-    let target_x = if !left_len.is_auto() {
-        cb_rect.x + left_len.resolve(cb_rect.w) + margin.left
-    } else if !right_len.is_auto() {
-        cb_rect.x + cb_rect.w - right_len.resolve(cb_rect.w) - margin.right - b.rect.w
-    } else {
-        cb_rect.x + margin.left
-    }
+    let target_x = abs_box_target_x(cb_rect, left_len, right_len, !s.width.is_auto(), margin, b.rect.w, s.direction == Direction.Rtl)
     let target_y = if !top_len.is_auto() {
         cb_rect.y + top_len.resolve(cb_rect.h) + margin.top
     } else if !bottom_len.is_auto() {
@@ -5412,7 +5456,7 @@ priv fn compute_block_setup(
     }
 
     let v_chrome = pad.top + pad.bottom + border.top + border.bottom
-    let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, true, mut margin)
+    let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, true, block_cb_is_rtl(state, node_id, s), mut margin)
 
     let child_avail_h = if s.height.resolve_opt(avail_h) is .Some(hh) {
         to_content_h(s, hh, pad, border)
@@ -6974,6 +7018,7 @@ priv fn resolve_container_cw_and_margins(
     avail_h: f64,
     forced_outer_w: Option<f64>,
     allow_ar: bool,
+    cb_rtl: bool,
     mut margin: EdgeValues,
 ) -> (f64, f64) {
     let h_chrome = pad.left + pad.right + border.left + border.right
@@ -6993,7 +7038,7 @@ priv fn resolve_container_cw_and_margins(
     }
     let box_w = cw + h_chrome
     if forced_outer_w is .None {
-        resolve_auto_h_margins(ml_auto, mr_auto, avail_w, box_w, mut margin)
+        resolve_auto_h_margins(ml_auto, mr_auto, avail_w, box_w, cb_rtl, mut margin)
     }
     (cw, box_w)
 }
@@ -7175,7 +7220,7 @@ priv fn layout_flex_box_impl(
     let margin = resolve_margin(s, avail_w)
     let v_chrome = pad.top + pad.bottom + border.top + border.bottom
     let href = effective_href(state.dom, node_id, inherited_href)
-    let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, false, mut margin)
+    let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, false, block_cb_is_rtl(state, node_id, s), mut margin)
 
     // An aspect-ratio with an auto height gives the container a definite height.
     let definite_ch: Option<f64> = if s.height.resolve_opt(avail_h) is .Some(hh) {
@@ -7729,10 +7774,19 @@ priv fn layout_flex_box_impl(
                 target_y = content_y + cross_cursor + cross_off
                 main_cursor = main_cursor + m_start + b.rect.w + m_end + main_gap + extra_gap
             } else {
-                let cross_off = flex_cross_offset(
-                    its.margin_left.is_auto(), its.margin_right.is_auto(), eff_align, line_cross, b.rect.w, bm.left, bm.right,
-                )
-                target_x = content_x + cross_cursor + cross_off
+                // A column's cross axis is the inline axis: its start is the right edge in RTL, so lines
+                // stack from the right and flex-start / margins are measured from the right
+                target_x = if is_rtl {
+                    let cross_off = flex_cross_offset(
+                        its.margin_right.is_auto(), its.margin_left.is_auto(), eff_align, line_cross, b.rect.w, bm.right, bm.left,
+                    )
+                    content_x + cw - cross_cursor - cross_off - b.rect.w
+                } else {
+                    let cross_off = flex_cross_offset(
+                        its.margin_left.is_auto(), its.margin_right.is_auto(), eff_align, line_cross, b.rect.w, bm.left, bm.right,
+                    )
+                    content_x + cross_cursor + cross_off
+                }
                 target_y = content_y + main_cursor + m_start
                 main_cursor = main_cursor + m_start + b.rect.h + m_end + main_gap + extra_gap
             }
@@ -7865,7 +7919,7 @@ priv fn layout_grid_box_impl(
     let margin = resolve_margin(s, avail_w)
     let v_chrome = pad.top + pad.bottom + border.top + border.bottom
     let href = effective_href(state.dom, node_id, inherited_href)
-    let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, false, mut margin)
+    let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, false, block_cb_is_rtl(state, node_id, s), mut margin)
 
     // An aspect-ratio with an auto height gives the container a definite height.
     let definite_ch: Option<f64> = if s.height.resolve_opt(avail_h) is .Some(hh) {
@@ -8196,11 +8250,9 @@ priv fn layout_grid_box_impl(
 
     let col_x: Vec<f64> = Vec.with_capacity<f64>(num_cols)
     if s_is_rtl {
-        let total_gw = if num_cols > 1u64 { s_col_gap * (num_cols - 1u64).to_f64() } else { 0.0 }
-        for c in 0..num_cols {
-            total_gw = total_gw + col_w[c]
-        }
-        let cx = border.left + pad.left + total_gw
+        // CSS Grid §7.1 / Writing Modes: in RTL column 1 starts at the content box's right edge, so
+        // tracks narrower than the container leave the free space on the left
+        let cx = border.left + pad.left + cw
         for c in 0..num_cols {
             cx = cx - col_w[c]
             col_x.push(cx)
@@ -8352,12 +8404,18 @@ priv fn layout_grid_box_impl(
             _ => bm.top
         }
         let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
+        // justify-self start / end are inline-start / inline-end: in RTL measure from the area's right edge
+        let (j_ms, j_me) = if s_is_rtl { (bm.right, bm.left) } else { (bm.left, bm.right) }
         let x_off = match eff_j {
-            JustifyItems.End => std.f64.max(bm.left, span_w - b.rect.w - bm.right)
-            JustifyItems.Center => std.f64.max(bm.left, (span_w - b.rect.w) * 0.5)
-            _ => bm.left
+            JustifyItems.End => std.f64.max(j_ms, span_w - b.rect.w - j_me)
+            JustifyItems.Center => std.f64.max(j_ms, (span_w - b.rect.w) * 0.5)
+            _ => j_ms
         }
-        let tx = (if s_is_rtl { col_x[p.col + p.col_span - 1u64] } else { col_x[p.col] }) + x_off
+        let tx = if s_is_rtl {
+            col_x[p.col + p.col_span - 1u64] + span_w - b.rect.w - x_off
+        } else {
+            col_x[p.col] + x_off
+        }
         let ty = row_y[p.row] + y_off
         shift_box_tree(mut state, mut b, tx - b.rect.x, ty - b.rect.y)
         apply_relative_offset(mut state, mut b, cw, child_avail_h)
@@ -8998,7 +9056,7 @@ priv fn layout_table_box_impl(
     let box_w = final_cw + eff_h_chrome
 
     if forced_outer_w is .None {
-        resolve_auto_h_margins(ml_auto, mr_auto, avail_w, box_w, mut margin)
+        resolve_auto_h_margins(ml_auto, mr_auto, avail_w, box_w, block_cb_is_rtl(state, node_id, s), mut margin)
     }
 
     let tbl_is_rtl = state.styled.pool.styles[sid.to_u64()].direction == Direction.Rtl

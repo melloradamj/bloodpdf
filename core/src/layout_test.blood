@@ -2243,10 +2243,13 @@ test "layout rtl physical text-align left right vs logical start end and multi-r
     let r_right = lt_runs(lt_must_id(lo, "r-right").children[0], lo)
     let r_end = lt_runs(lt_must_id(lo, "r-end").children[0], lo)
     assert !r_def.is_empty() && !r_left.is_empty() && !r_right.is_empty() && !r_end.is_empty()
-    assert r_def[0].x > 200.0
-    assert lt_approx(r_left[0].x, 0.0, 0.5)
-    assert r_right[0].x > 200.0
-    assert lt_approx(r_end[0].x, 0.0, 0.5)
+    // The 300pt divs sit at the right of the 400pt RTL body (x = 100, CSS 2.1 §10.3.3)
+    let bx = lt_must_id(lo, "r-left").rect.x
+    assert lt_approx(bx, 100.0, 0.5)
+    assert r_def[0].x > bx + 200.0
+    assert lt_approx(r_left[0].x, bx, 0.5)
+    assert r_right[0].x > bx + 200.0
+    assert lt_approx(r_end[0].x, bx, 0.5)
 
     // Multi-run RTL line preserves UAX #9 visual ordering across spans/fonts
     let r_bidi = lt_must_id(lo, "r-bidi")
@@ -2774,4 +2777,83 @@ test "layout list marker sits on the first line baseline when the line is taller
     // The marker run (the item's own last run) shares the baseline of the line's text runs
     let mk = own[own.len() - 1u64]
     assert lt_approx(mk.y, line[0].y, 0.05)
+}
+
+test "layout rtl containing block puts fixed-width blocks tables and abs boxes on the right" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      #rc { width: 300pt; position: relative; height: 200pt; }
+      #lc { width: 300pt; }
+    </style></head><body>
+      <div id="rc" dir="rtl">
+        <div id="fw" style="width:100pt">A</div>
+        <div id="mr" style="width:100pt;margin-right:20pt">B</div>
+        <div id="ml" style="width:100pt;margin-left:auto;margin-right:auto">C</div>
+        <div id="lt" dir="ltr" style="width:100pt">D</div>
+        <table id="tb" style="width:120pt"><tr><td>E</td></tr></table>
+        <div id="ab" style="position:absolute;width:50pt;height:10pt"></div>
+        <div id="ab2" style="position:absolute;width:50pt;height:10pt;left:10pt;right:10pt"></div>
+      </div>
+      <div id="lc"><div id="rl" dir="rtl" style="width:100pt">F</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Over-constrained margins: in an RTL containing block margin-left gives way (CSS 2.1 §10.3.3)
+    let fw = lt_must_id(lo, "fw")
+    assert lt_approx(fw.rect.x, 200.0, 0.2)
+    let mr = lt_must_id(lo, "mr")
+    assert lt_approx(mr.rect.x, 180.0, 0.2)
+    // auto margins still center
+    let ml = lt_must_id(lo, "ml")
+    assert lt_approx(ml.rect.x, 100.0, 0.2)
+    // it is the containing block's direction that counts, not the box's own
+    let lt = lt_must_id(lo, "lt")
+    assert lt_approx(lt.rect.x, 200.0, 0.2)
+    let rl = lt_must_id(lo, "rl")
+    assert lt_approx(rl.rect.x, 0.0, 0.2)
+    let tb = lt_must_id(lo, "tb")
+    assert lt_approx(tb.rect.x + tb.rect.w, 300.0, 0.3)
+    // An absolute box with left/right auto goes to the inline-start (right) edge in RTL, and with
+    // left, width and right all set, `left` gives way
+    let ab = lt_must_id(lo, "ab")
+    assert lt_approx(ab.rect.x, 250.0, 0.2)
+    let ab2 = lt_must_id(lo, "ab2")
+    assert lt_approx(ab2.rect.x, 240.0, 0.2)
+}
+
+test "layout rtl flex column cross axis and grid track origin start from the right" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      .c { width: 300pt; direction: rtl; }
+      .i { width: 50pt; height: 10pt; }
+    </style></head><body>
+      <div class="c" style="display:flex;flex-direction:column;align-items:flex-start">
+        <div id="fs" class="i"></div>
+        <div id="fe" class="i" style="align-self:flex-end"></div>
+        <div id="fml" class="i" style="align-self:flex-start;margin-left:auto;margin-right:10pt"></div>
+      </div>
+      <div class="c" style="display:grid;grid-template-columns:100pt 100pt">
+        <div id="g1" style="height:10pt"></div>
+        <div id="g2" style="height:10pt"></div>
+      </div>
+      <div class="c" style="display:grid;grid-template-columns:100pt 100pt;justify-items:start">
+        <div id="j1" class="i"></div>
+        <div id="j2" class="i" style="justify-self:end"></div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Column flex: flex-start is the right edge in RTL, flex-end the left
+    assert lt_approx(lt_must_id(lo, "fs").rect.x, 250.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "fe").rect.x, 0.0, 0.2)
+    // margin-left:auto pushes it to the right; its margin-right keeps 10pt from the edge
+    assert lt_approx(lt_must_id(lo, "fml").rect.x, 240.0, 0.2)
+    // Grid: column 1 starts at the right edge, the free 100pt stay on the left
+    assert lt_approx(lt_must_id(lo, "g1").rect.x, 200.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g2").rect.x, 100.0, 0.2)
+    // justify-self start = right side of the area, end = left side
+    assert lt_approx(lt_must_id(lo, "j1").rect.x, 250.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "j2").rect.x, 100.0, 0.2)
 }

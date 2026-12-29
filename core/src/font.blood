@@ -2549,6 +2549,13 @@ priv fn font_push_hex4(mut out: std.bytes.Bytes, v: u16) {
 }
 
 pub fn build_to_unicode_cmap(entries: [GlyphUnicodeEntry]) -> str {
+    let no_strs: Vec<str> = []
+    build_to_unicode_cmap_strs(entries, no_strs.view_of())
+}
+
+// `strs` holds the multi-letter strings that MULTI_STR_FLAG code points index (one glyph that
+// stands for several letters, e.g. a Devanagari conjunct or a reordered syllable).
+pub fn build_to_unicode_cmap_strs(entries: [GlyphUnicodeEntry], strs: [str]) -> str {
     // Sort by GID ascending for determinism
     let sorted: Vec<GlyphUnicodeEntry> = Vec.with_capacity<GlyphUnicodeEntry>(entries.len())
     for i in 0..entries.len() {
@@ -2580,6 +2587,25 @@ pub fn build_to_unicode_cmap(entries: [GlyphUnicodeEntry]) -> str {
             out.push_byte(60u8) // '<'
             font_push_hex4(mut out, e.gid)
             out.push_str("> <")
+            if font_is_multi_str_cp(e.codepoint) {
+                let si = (e.codepoint & 0x3FFF_FFFFu32).to_u64()
+                if si < strs.len() {
+                    for ch in strs[si].chars() {
+                        let cp: u32 = ch
+                        if cp > 0xFFFFu32 {
+                            let adj = cp - 0x10000u32
+                            font_push_hex4(mut out, (0xD800u32 + (adj >> 10)).to_u16())
+                            font_push_hex4(mut out, (0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+                        } else {
+                            font_push_hex4(mut out, cp.to_u16())
+                        }
+                    }
+                } else {
+                    font_push_hex4(mut out, 0xFFFDu16)
+                }
+                out.push_str(">\n")
+                continue
+            }
             let (h1, h2): (u16, u16) = if e.codepoint == 0xFB01 { (0x0066u16, 0x0069u16) }
                 else if e.codepoint == 0xFB02 { (0x0066u16, 0x006Cu16) }
                 else if e.codepoint == 0xFB00 { (0x0066u16, 0x0066u16) }
@@ -2641,6 +2667,8 @@ priv struct RegisteredTtf {
     word_cache_w1000: Vec<f32>
     word_cache_keys: Vec<u8>
     word_cache_glyphs: Vec<ShapedGlyphItem>
+    multi_strs: Vec<str>
+    multi_idx: Map<str, u32>
     used: bool
 }
 
@@ -2820,6 +2848,8 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
         word_cache_w1000: []
         word_cache_keys: []
         word_cache_glyphs: []
+        multi_strs: []
+        multi_idx: Map.new<str, u32>()
         used: false
     })
     id
@@ -2858,6 +2888,8 @@ pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
             reg.ttfs[i].alias_gids = []
             reg.ttfs[i].to_unicode = []
             reg.ttfs[i].mapped_gids = [false]
+            reg.ttfs[i].multi_strs = []
+            reg.ttfs[i].multi_idx = Map.new<str, u32>()
             for ai in 0u64..128u64 {
                 reg.ttfs[i].ascii_subset_gid[ai] = 0u16
             }
@@ -3432,6 +3464,11 @@ pub struct ShapedGlyphItem {
     pub feat_mask: u8
     pub x_off_1000: f32
     pub y_off_1000: f32
+    // Logical text a Devanagari glyph stands for: bit k = cps[src_base + k] (see font_deva_attribute_text)
+    pub src_mask: u32 = 0u32
+    pub src_base: u32 = 0u32
+    // A glyph of a Devanagari letter group that gives no text (drawn silently, advance absorbed)
+    pub group_cont: bool = false
 }
 
 // ============================================================================
@@ -3804,6 +3841,8 @@ priv fn ot_gsub_apply_lookup_at(
                     feat_mask: orig.feat_mask
                     x_off_1000: 0.0f32
                     y_off_1000: 0.0f32
+                    src_mask: if g == 0 { orig.src_mask } else { 0u32 }
+                    src_base: orig.src_base
                 })
             }
             for k in (pos + 1)..items.len() { next_it.push(items[k]) }
@@ -3833,6 +3872,10 @@ priv fn ot_gsub_apply_lookup_at(
                 } else { true }
                 if ok {
                     items[pos].orig_gid = lig_gid
+                    // The ligature stands for all its components' letters (cluster text, HarfBuzz-style)
+                    for mc in 0..match_idxs.len() {
+                        items[pos].src_mask = items[pos].src_mask | items[match_idxs[mc]].src_mask
+                    }
                     if gdef_off != 0 {
                         items[pos].is_mark = ot_ttf_gdef_class(ttf, b, gdef_off, gdef_end, lig_gid) == 3u16
                     }
@@ -4105,6 +4148,7 @@ priv fn font_shape_devanagari_cluster(
     mut out: Vec<ShapedGlyphItem>,
 ) {
     let cl: Vec<ShapedGlyphItem> = Vec.with_capacity<ShapedGlyphItem>(c_end - c_start)
+    let track_src = c_end - c_start <= 32
     for k in c_start..c_end {
         let cp = cps[k]
         let is_z = cp == 0x200Cu32 || cp == 0x200Du32
@@ -4118,6 +4162,8 @@ priv fn font_shape_devanagari_cluster(
             feat_mask: 0u8
             x_off_1000: 0.0f32
             y_off_1000: 0.0f32
+            src_mask: if track_src { 1u32 << (k - c_start).to_u32() } else { 0u32 }
+            src_base: c_start.to_u32()
         })
     }
     if cl.is_empty() { return }
@@ -4215,8 +4261,149 @@ priv fn font_shape_devanagari_cluster(
         ], 0u8, mut cl)
     }
     ot_sync_marks(ttf, b, gdef_off, gdef_end, mut cl)
+    // (A missing glyph keeps per-letter code points so the "no glyph" warning names its letter.)
+    let has_missing = for i in 0..cl.len() {
+        if cl[i].orig_gid == 0u16 { break true }
+    } else { false }
+    if track_src && !has_missing {
+        font_deva_attribute_text(cps, c_start, c_end, mut cl)
+    }
     for i in 0..cl.len() {
         out.push(cl[i])
+    }
+}
+
+// Marker to_uni_cp: "this glyph stands for the letters in src_mask" (resolved to an interned
+// multi-letter /ToUnicode string by font_resolve_multi_cps before glyphs are assigned).
+priv const MULTI_SRC_CP: u32 = 0xBFFF_FFFFu32
+// Interned multi-letter /ToUnicode strings: MULTI_STR_FLAG | index into RegisteredTtf.multi_strs.
+priv const MULTI_STR_FLAG: u32 = 0xC000_0000u32
+
+priv fn font_is_multi_str_cp(cp: u32) -> bool {
+    (cp & 0xC000_0000u32) == MULTI_STR_FLAG && cp != COMPOSITE_ONLY_CP
+}
+
+// Decide which letters of one shaped Devanagari syllable each glyph gives back to text extraction,
+// so the PDF text layer (ToUnicode, read in glyph order) equals the source text, like Chrome.
+// GSUB merges letters into one glyph (half forms स्, conjuncts क्ष, reph र्) and the reordering puts
+// glyphs out of logical order (i-matra ि before its consonant, reph after it). Glyphs are grouped
+// in visual order until the group covers the next letters of the syllable with no gap; the first
+// glyph of a group stands for all of the group's letters, the other glyphs give none (to_uni_cp 0:
+// drawn as silent glyphs, their advance added to the first glyph's width, so the text box still
+// covers the whole group). In-order glyphs stay one group each, so most glyphs keep one letter.
+priv fn font_deva_attribute_text(cps: [u32], c_start: u64, c_end: u64, mut cl: Vec<ShapedGlyphItem>) {
+    // ZWJ/ZWNJ have no glyph (stripped after GSUB) but stay in the text, like Chrome: they go with
+    // the group before them (or the first group).
+    let expected: u32 = 0u32
+    let ign: u32 = 0u32
+    for k in c_start..c_end {
+        let bit = 1u32 << (k - c_start).to_u32()
+        if is_format_ignorable_cp(cps[k]) { ign = ign | bit } else { expected = expected | bit }
+    }
+    let covered: u32 = 0u32
+    let acc: u32 = 0u32
+    let first: u64 = 0
+    let has_first = false
+    let last_first: u64 = 0
+    let last_mask: u32 = 0u32
+    let n = cl.len()
+    for i in 0..n {
+        let m = cl[i].src_mask & expected
+        cl[i].src_mask = 0u32
+        if !has_first {
+            if m == 0u32 {
+                cl[i].to_uni_cp = 0u32
+                cl[i].group_cont = true
+                continue
+            }
+            first = i
+            has_first = true
+            acc = m
+        } else {
+            acc = acc | m
+            cl[i].to_uni_cp = 0u32
+            cl[i].group_cont = true
+        }
+        // Close the group when covered | acc has no gap below its highest letter
+        let all = covered | acc
+        let hi = 31u32 - std.u32.leading_zeros(all)
+        let below: u32 = if hi >= 31u32 { 0xFFFF_FFFFu32 } else { (1u32 << (hi + 1u32)) - 1u32 }
+        let last = i + 1 == n
+        if (expected & below) == (all & expected) || last {
+            let uncovered = covered ^ 0xFFFF_FFFFu32
+            if last {
+                acc = acc | ((expected | ign) & uncovered)
+            } else {
+                acc = acc | (ign & below & uncovered)
+                let t = hi + 1u32
+                while t < 32u32 && (ign & (1u32 << t)) != 0u32 {
+                    acc = acc | (1u32 << t)
+                    t += 1u32
+                }
+            }
+            font_deva_set_group_text(cps, c_start, mut cl, first, acc)
+            covered = covered | acc
+            last_first = first
+            last_mask = acc
+            acc = 0u32
+            has_first = false
+        }
+    }
+    // Letters no glyph stands for (a glyph deleted by GSUB) still go to the text, with the last group
+    let rest = (expected | ign) & (covered ^ 0xFFFF_FFFFu32)
+    if rest != 0u32 && last_mask != 0u32 {
+        font_deva_set_group_text(cps, c_start, mut cl, last_first, last_mask | rest)
+    } else if rest != 0u32 && n > 0 {
+        font_deva_set_group_text(cps, c_start, mut cl, 0u64, rest)
+    }
+}
+
+priv fn font_deva_set_group_text(cps: [u32], c_start: u64, mut cl: Vec<ShapedGlyphItem>, gi: u64, mask: u32) {
+    cl[gi].group_cont = false
+    if std.u32.popcount(mask) == 1u32 {
+        let k = std.u32.trailing_zeros(mask).to_u64()
+        cl[gi].to_uni_cp = cps[c_start + k]
+    } else {
+        cl[gi].to_uni_cp = MULTI_SRC_CP
+        cl[gi].src_mask = mask
+        cl[gi].src_base = c_start.to_u32()
+    }
+}
+
+// Resolve MULTI_SRC_CP glyphs of a shaped run to interned multi-letter /ToUnicode strings.
+priv fn font_resolve_multi_cps(mut entry: RegisteredTtf, text: str, mut items: Vec<ShapedGlyphItem>) {
+    let any = for i in 0..items.len() {
+        if items[i].to_uni_cp == MULTI_SRC_CP { break true }
+    } else { false }
+    if !any { return }
+    // Same code point sequence as font_shape_complex_ttf_ex (soft hyphens dropped)
+    let cps: Vec<u32> = Vec.with_capacity<u32>(text.len())
+    let tp: u64 = 0
+    while tp < text.len() {
+        let (cp, nxt) = font_next_utf8_cp(text, tp)
+        tp = nxt
+        if cp != 0x00ADu32 { cps.push(cp) }
+    }
+    for i in 0..items.len() {
+        if items[i].to_uni_cp != MULTI_SRC_CP { continue }
+        let letters: Vec<u32> = []
+        let base = items[i].src_base.to_u64()
+        let m = items[i].src_mask
+        for k in 0u64..32u64 {
+            if (m & (1u32 << k.to_u32())) != 0u32 && base + k < cps.len() {
+                letters.push(cps[base + k])
+            }
+        }
+        let key = encode_utf8_codepoints(letters)
+        let idx: u32 = if entry.multi_idx.lookup(key) is .Some(v) {
+            v
+        } else {
+            let ni = entry.multi_strs.len().to_u32()
+            entry.multi_strs.push(key.clone())
+            entry.multi_idx.insert(key, ni)
+            ni
+        }
+        items[i].to_uni_cp = MULTI_STR_FLAG | idx
     }
 }
 
@@ -4934,12 +5121,11 @@ priv fn font_push_cached_word(mut entry: RegisteredTtf, text: str, ws: u64, we: 
 }
 
 priv fn font_shape_complex_cached(mut entry: RegisteredTtf, text: str, allow_liga: bool) -> Vec<ShapedGlyphItem> {
-    if !allow_liga || entry.ttf.has_space_in_gsub || text.is_empty() {
-        return font_shape_complex_ttf_ex(entry.ttf, text, allow_liga, true)
-    }
     let (ok_rtl, has_sp) = font_is_pure_rtl_cacheable(text)
-    if !ok_rtl {
-        return font_shape_complex_ttf_ex(entry.ttf, text, allow_liga, true)
+    if !allow_liga || entry.ttf.has_space_in_gsub || text.is_empty() || !ok_rtl {
+        let items = font_shape_complex_ttf_ex(entry.ttf, text, allow_liga, true)
+        font_resolve_multi_cps(mut entry, text, mut items)
+        return items
     }
     let n = text.len()
     let out: Vec<ShapedGlyphItem> = Vec.with_capacity<ShapedGlyphItem>(n)
@@ -5257,6 +5443,7 @@ priv fn font_emit_p1_base(
     pb_adv_1000: i32,
     pb_extra_1000: f64,
     pb_marks: [u32],
+    pb_exact: bool,
     kern_after: f64,
     ls_1000: f64,
     ws_1000: f64,
@@ -5269,7 +5456,13 @@ priv fn font_emit_p1_base(
         eff_w_i32.to_u16()
     }
     let base_sub = font_assign_subset_orig_gid_w(mut entry, pb_orig, pb_cp, adv_ov)
-    let trail_k = kern_after + (if pb_is_space { ws_1000 } else { 0.0 })
+    // /W holds whole 1000ths. When the base absorbed the advances of a Devanagari letter group's
+    // silent glyphs, put the rounding left over into the TJ adjustment, so the glyphs after it
+    // stay exactly where they were drawn one by one (fractional letter-spacing, upem != 1000).
+    let emitted_w = if adv_ov != 0xFFFFu16 { adv_ov.to_f64() } else { pb_adv_1000.to_f64() }
+    let exact_w = if pb_exact { pb_adv_1000.to_f64() + pb_extra_1000 } else { emitted_w }
+    let residual = exact_w - emitted_w
+    let trail_k = kern_after + residual + (if pb_is_space { ws_1000 } else { 0.0 })
     if pb_is_rtl {
         for mi in 0..pb_marks.len() {
             let ig = font_assign_subset_orig_gid_w(mut entry, 0xFFFFu16, pb_marks[mi], 0xFFFFu16)
@@ -5280,12 +5473,16 @@ priv fn font_emit_p1_base(
         pool.push_gid(base_sub)
         p1_kerns.push(trail_k.to_f32())
     } else {
+        // With letter-spacing (Tc), pull the pen back before each zero-width mark glyph, not after
+        // it: the mark's text then sits right at the end of its base (pdftotext keeps "के" one
+        // word instead of reading "क ेट"). The glyphs after the marks land where they did.
+        let nm = pb_marks.len()
         pool.push_gid(base_sub)
-        p1_kerns.push(0.0f32)
-        for mi in 0..pb_marks.len() {
+        p1_kerns.push(if nm > 0 { (-ls_1000).to_f32() } else { 0.0f32 })
+        for mi in 0..nm {
             let ig = font_assign_subset_orig_gid_w(mut entry, 0xFFFFu16, pb_marks[mi], 0xFFFFu16)
             pool.push_gid(ig)
-            p1_kerns.push((-ls_1000).to_f32())
+            p1_kerns.push(if mi + 1 < nm { (-ls_1000).to_f32() } else { 0.0f32 })
             if ls_1000 != 0.0 { any_p1_k = true }
         }
         if trail_k != 0.0 {
@@ -5294,7 +5491,7 @@ priv fn font_emit_p1_base(
         }
     }
     if trail_k != 0.0 { any_p1_k = true }
-    if adv_ov != 0xFFFFu16 { adv_ov.to_f64() } else { pb_adv_1000.to_f64() }
+    exact_w
 }
 
 // Deduplicated wrapper delegating to single-source-of-truth shape_run_into (saves Wasm codegen!)
@@ -5399,6 +5596,7 @@ pub fn FontRegistry.shape_run_into(
             let pb_is_rtl = false
             let pb_adv_1000: i32 = 0i32
             let pb_extra_1000: f64 = 0.0
+            let pb_exact = false
             let pb_marks: Vec<u32> = []
             let next_rtl_marks: Vec<u32> = []
 
@@ -5466,6 +5664,7 @@ pub fn FontRegistry.shape_run_into(
                     let conn_adv = pk + base_adv + ls_1000
                     if has_pb {
                         pb_extra_1000 += conn_adv
+                        if items[i].group_cont { pb_exact = true }
                     } else if base_adv > 0.0 {
                         // Leading silent connector at run start: emit silent 0xFFFF spacer so Pass 1 pen aligns
                         let sp_w = std.f64.round(base_adv).to_u16()
@@ -5492,7 +5691,7 @@ pub fn FontRegistry.shape_run_into(
                     let emitted_adv = font_emit_p1_base(
                         mut reg.ttfs[idx], mut pool, mut p1_kerns,
                         pb_orig, pb_cp, pb_is_space, pb_is_rtl, pb_adv_1000, pb_extra_1000,
-                        pb_marks.view_of(), kern_after, ls_1000, ws_1000, mut any_p1_k,
+                        pb_marks.view_of(), pb_exact, kern_after, ls_1000, ws_1000, mut any_p1_k,
                     )
                     // Keep Pass 2 mark pen locked to Pass 1 integer /W advance (0 cumulative drift!)
                     if absorb_k {
@@ -5518,6 +5717,7 @@ pub fn FontRegistry.shape_run_into(
                 pb_is_rtl = is_rtl_cl && !(items[i].is_space && m_end == ni)
                 pb_adv_1000 = base_adv.to_i32()
                 pb_extra_1000 = 0.0
+                pb_exact = false
 
                 if is_rtl_cl {
                     for nm in 0..next_rtl_marks.len() { pb_marks.push(next_rtl_marks[nm]) }
@@ -5548,7 +5748,7 @@ pub fn FontRegistry.shape_run_into(
                 let _ = font_emit_p1_base(
                     mut reg.ttfs[idx], mut pool, mut p1_kerns,
                     pb_orig, pb_cp, pb_is_space, pb_is_rtl, pb_adv_1000, pb_extra_1000,
-                    pb_marks.view_of(), 0.0, ls_1000, ws_1000, mut any_p1_k,
+                    pb_marks.view_of(), pb_exact, 0.0, ls_1000, ws_1000, mut any_p1_k,
                 )
             }
             for nm in 0..next_rtl_marks.len() {
@@ -5778,7 +5978,7 @@ pub fn FontRegistry.finalize_resources(reg: FontRegistry) -> Vec<PdfFontResource
         }
         let tag = font_subset_tag(entry.id, entry.new_to_orig.len())
         let subset_ps = "${tag}+${base_ps}"
-        let cmap_str = build_to_unicode_cmap(entry.to_unicode.view_of())
+        let cmap_str = build_to_unicode_cmap_strs(entry.to_unicode.view_of(), entry.multi_strs.view_of())
 
         out.push(PdfFontResource {
             id: entry.id

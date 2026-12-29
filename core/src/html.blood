@@ -310,6 +310,12 @@ priv struct HtmlBuilder {
     strip_next_newline: bool
     styles: Vec<str>
     meta: DocumentMeta
+    data_urls: Vec<str> = []
+    data_url_hashes: Vec<u64> = []
+    // The input is the whole rest of the document (see `reserve_text`), and text_buf's capacity
+    // when reserve_text last sized it.
+    owned_input: bool = false
+    text_cap: u64 = 0
     // Cached well-known tag/attr IDs for O(1) hot table parsing (0 Map lookups!)
     id_tbody: u16
     id_td: u16
@@ -317,6 +323,7 @@ priv struct HtmlBuilder {
     id_tr: u16
     id_class: u16
     id_rowspan: u32
+    id_style: u32 = 0u32
 }
 
 priv fn html_intern_str(mut pool: Vec<str>, mut flags: Vec<u8>, mut map: Map<str, u32>, s: str) -> u16 {
@@ -376,6 +383,7 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
     let id_tr = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "tr")
     let id_class = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "class")
     let id_rowspan = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "rowspan").to_u32()
+    let id_style = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "style").to_u32()
 
     let nodes: Vec<DomNode> = Vec.with_capacity<DomNode>(est_nodes)
     let last_child: Vec<u32> = Vec.with_capacity<u32>(est_nodes)
@@ -412,6 +420,7 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
         id_tr
         id_class
         id_rowspan
+        id_style
     }
 }
 
@@ -486,26 +495,149 @@ priv fn HtmlBuilder.append_node(
     id
 }
 
+priv const HTML_CSS_DATA_URL_MIN: u64 = 4096
+
+priv fn html_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+@overflow(wrap)
+priv fn html_fnv1a_range(s: str, a: u64, e: u64) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in a..e {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+// `text` (CSS) with every `url(data:...)` of at least 4 KiB replaced by `url(bloodpdf-data:N)`,
+// the URI kept once in `data_urls[N]` (the same URI twice shares one entry). Otherwise the CSS
+// parser, the cascade and the layout each copy a multi-megabyte data: URI, several times over.
+// `.None` when nothing is replaced.
+priv fn HtmlBuilder.extract_css_data_urls(mut b: HtmlBuilder, text: str, start: u64, end: u64) -> Option<str> {
+    if end - start < HTML_CSS_DATA_URL_MIN {
+        return .None
+    }
+    // Pass 1: find the URIs (start, end, entry) without building anything.
+    let found_s: Vec<u64> = []
+    let found_e: Vec<u64> = []
+    let found_idx: Vec<u64> = []
+    let i = start
+    while i + 4 <= end {
+        if html_lower_byte(text.byte(i)) != 'u' || html_lower_byte(text.byte(i + 1)) != 'r'
+            || html_lower_byte(text.byte(i + 2)) != 'l' || text.byte(i + 3) != '('
+        {
+            i += 1
+            continue
+        }
+        let p = i + 4
+        while p < end && html_is_space(text.byte(p)) { p += 1 }
+        let q: u8 = if p < end && (text.byte(p) == '"' || text.byte(p) == '\'') { text.byte(p) } else { 0u8 }
+        let us = if q != 0u8 { p + 1 } else { p }
+        if us + 5 > end || html_lower_byte(text.byte(us)) != 'd' || html_lower_byte(text.byte(us + 1)) != 'a'
+            || html_lower_byte(text.byte(us + 2)) != 't' || html_lower_byte(text.byte(us + 3)) != 'a'
+            || text.byte(us + 4) != ':'
+        {
+            i = p
+            continue
+        }
+        let ue = us
+        while ue < end {
+            let c = text.byte(ue)
+            if (q != 0u8 && c == q) || (q == 0u8 && (c == ')' || html_is_space(c))) {
+                break
+            }
+            ue += 1
+        }
+        if ue - us >= HTML_CSS_DATA_URL_MIN {
+            let h = html_fnv1a_range(text, us, ue)
+            let uv: view str = text[us..ue]
+            let idx = b.data_urls.len()
+            for k in 0..b.data_urls.len() {
+                if b.data_url_hashes[k] == h && b.data_urls[k].len() == ue - us && b.data_urls[k] == uv {
+                    idx = k
+                    break
+                }
+            }
+            if idx == b.data_urls.len() {
+                b.data_urls.push(html_exact_copy(uv))
+                b.data_url_hashes.push(h)
+            }
+            found_s.push(us)
+            found_e.push(ue)
+            found_idx.push(idx)
+        }
+        i = ue
+    }
+    if found_s.is_empty() {
+        return .None
+    }
+    // Pass 2: the text with the URIs replaced, in a buffer of exactly its size.
+    let size = end - start
+    for k in 0..found_s.len() {
+        size = size - (found_e[k] - found_s[k]) + 14u64 + 20u64
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let last = start
+    for k in 0..found_s.len() {
+        let before: view str = text[last..found_s[k]]
+        out.push_str(before)
+        out.push_str("bloodpdf-data:")
+        out.push_u64(found_idx[k])
+        last = found_e[k]
+    }
+    let tail: view str = text[last..end]
+    out.push_str(tail)
+    .Some(out.into_str_lossy())
+}
+
+// An owned copy of `v` at its exact size (`.to_owned()` of a large view rounds the buffer up to
+// the next power of two: a 9 MB data: URI would take 16 MB).
+priv fn html_exact_copy(v: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    b.push_str(v)
+    b.into_str_lossy()
+}
+
+// True when `s[a..e]` is all ASCII whitespace (without the copy `str.trim()` makes).
+priv fn html_range_is_blank(s: str, a: u64, e: u64) -> bool {
+    for i in a..e {
+        if !html_is_space(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
 // Before appending a large value (e.g. a data: URI of megabytes) to `text_buf`, move it to a
-// buffer of exactly the size needed plus some room. `Bytes` grows to the next power of two, so
-// appending 1.1 MiB would take 2 MiB, and the first small push after a value that filled the
-// buffer would double it again, the old block staying allocated in Wasm linear memory.
-priv fn HtmlBuilder.reserve_text(mut b: HtmlBuilder, add: u64) {
-    if add < 131072u64 {
+// buffer of exactly the size it can need. `Bytes` grows to the next power of two, so appending
+// 1.1 MiB would take 2 MiB, and the first small push after a value that filled the buffer would
+// double it again, the old block staying allocated in Wasm linear memory. `rest` is the input
+// from the value on: when the parser has the whole document (`owned_input`), text can never
+// outgrow what is parsed so far plus that, so when little follows the value the buffer is sized
+// to exactly that (it then also fits in the space the host's copy of the document left free).
+priv fn HtmlBuilder.reserve_text(mut b: HtmlBuilder, add: u64, rest: u64) {
+    if add < 131072u64 || b.text_buf.len() + add <= b.text_cap {
         return
     }
     let total = b.text_buf.len() + add
     let slack = if total / 8u64 > 65536u64 { total / 8u64 } else { 65536u64 }
-    let grown = std.bytes.Bytes.with_capacity(total + slack)
+    let cap = if b.owned_input && rest >= add && rest - add < slack {
+        b.text_buf.len() + rest
+    } else {
+        total + slack
+    }
+    let grown = std.bytes.Bytes.with_capacity(cap)
     grown.push_bytes(b.text_buf.view_of())
     b.text_buf = move grown
+    b.text_cap = cap
 }
 
 priv fn HtmlBuilder.push_text_bytes_range(mut b: HtmlBuilder, input: str, start: u64, end: u64, decode_entities: bool) {
     if end <= start {
         return
     }
-    b.reserve_text(end - start)
+    b.reserve_text(end - start, input.len() - start)
     let parent_id = b.current_parent()
     let prev_last = b.last_child[parent_id.to_u64()]
     if prev_last != DOM_NONE && b.nodes[prev_last.to_u64()].kind == NodeKind.Text {
@@ -563,7 +695,7 @@ priv fn HtmlBuilder.push_text_str(mut b: HtmlBuilder, text: str) {
 priv fn HtmlBuilder.push_comment_range(mut b: HtmlBuilder, input: str, start: u64, end: u64) {
     let t_start = b.text_buf.len()
     if end > start {
-        b.reserve_text(end - start)
+        b.reserve_text(end - start, input.len() - start)
         let v: view str = input[start..end]
         b.text_buf.push_str(v)
     }
@@ -929,14 +1061,23 @@ priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u6
                         }
                         pos += 1
                     }
-                    b.reserve_text(pos - vs)
-                    if !has_amp {
+                    let css_sub: Option<str> = if !has_amp && name_id == b.id_style {
+                        b.extract_css_data_urls(input, vs, pos)
+                    } else {
+                        .None
+                    }
+                    if css_sub is .Some(sub) {
+                        b.text_buf.push_str(sub)
+                        val_len = sub.len().to_u32()
+                    } else if !has_amp {
+                        b.reserve_text(pos - vs, n - vs)
                         if pos > vs {
                             let av: view str = input[vs..pos]
                             b.text_buf.push_str(av)
                             val_len = (pos - vs).to_u32()
                         }
                     } else {
+                        b.reserve_text(pos - vs, n - vs)
                         let before = b.text_buf.len()
                         decode_html_entities_into(input, vs, pos, true, mut b.text_buf)
                         val_len = (b.text_buf.len() - before).to_u32()
@@ -1198,6 +1339,7 @@ pub fn StreamingHtmlParser.feed_bytes(mut p: StreamingHtmlParser, chunk: [u8]) {
     if chunk.is_empty() {
         return
     }
+    p.builder.owned_input = false
     let rem = if p.cursor < p.buf_str.len() { p.buf_str.len() - p.cursor } else { 0u64 }
     // The parser stopped at an incomplete token of `rem` bytes: hold new bytes back until there
     // are as many as it has, then join (geometric growth instead of a full copy per chunk).
@@ -1246,6 +1388,7 @@ pub fn StreamingHtmlParser.feed_owned_str(mut p: StreamingHtmlParser, move s: st
     if rem == 0 && p.tail_bytes.is_empty() && p.held.is_empty() {
         p.buf_str = move s
         p.cursor = 0u64
+        p.builder.owned_input = true
         return
     }
     let sv: view str = s[0..s.len()]
@@ -1647,13 +1790,24 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                         }
                     }
                     let is_rcdata = html_is_rcdata_element(tag_lower)
-                    if raw_end > raw_start && pushed_to_open {
+                    let css_sub: Option<str> = if tag_lower == "style" && raw_end > raw_start {
+                        p.builder.extract_css_data_urls(input, raw_start, raw_end)
+                    } else {
+                        .None
+                    }
+                    if css_sub is .Some(sub) {
+                        if pushed_to_open {
+                            p.builder.push_text_bytes_range(sub, 0, sub.len(), false)
+                        }
+                        p.builder.styles.push(sub.clone())
+                    } else if raw_end > raw_start && pushed_to_open {
                         p.builder.push_text_bytes_range(input, raw_start, raw_end, is_rcdata)
                     }
-                    if tag_lower == "style" && raw_end > raw_start {
-                        let raw_v: view str = input[raw_start..raw_end]
-                        if !raw_v.trim().is_empty() {
-                            p.builder.styles.push(raw_v.to_owned())
+                    if css_sub.is_some() {
+                    } else if tag_lower == "style" && raw_end > raw_start {
+                        if !html_range_is_blank(input, raw_start, raw_end) {
+                            let raw_v: view str = input[raw_start..raw_end]
+                            p.builder.styles.push(html_exact_copy(raw_v))
                         }
                     } else if tag_lower == "title" && p.builder.meta.title.is_empty() && raw_end > raw_start {
                         let raw_v: view str = input[raw_start..raw_end]
@@ -1666,12 +1820,19 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                 } else if in_svg && tag_lower == "style" {
                     let (raw_end, next_pos) = html_find_closing_raw_tag(input, pos, "style")
                     if raw_end > pos {
-                        if pushed_to_open {
-                            p.builder.push_text_bytes_range(input, pos, raw_end, false)
-                        }
-                        let raw_v: view str = input[pos..raw_end]
-                        if !raw_v.trim().is_empty() {
-                            p.builder.styles.push(raw_v.to_owned())
+                        if p.builder.extract_css_data_urls(input, pos, raw_end) is .Some(sub) {
+                            if pushed_to_open {
+                                p.builder.push_text_bytes_range(sub, 0, sub.len(), false)
+                            }
+                            p.builder.styles.push(move sub)
+                        } else {
+                            if pushed_to_open {
+                                p.builder.push_text_bytes_range(input, pos, raw_end, false)
+                            }
+                            if !html_range_is_blank(input, pos, raw_end) {
+                                let raw_v: view str = input[pos..raw_end]
+                                p.builder.styles.push(html_exact_copy(raw_v))
+                            }
                         }
                     }
                     if pushed_to_open { p.builder.pop_top() } else { p.builder.pop_capped_top() }
@@ -1697,6 +1858,7 @@ pub fn StreamingHtmlParser.take_dom_for_batch(mut p: StreamingHtmlParser) -> Dom
     let styles = std.mem.take(mut p.builder.styles)
     let meta = p.builder.meta.clone()
     let tb_bytes = std.mem.replace(mut p.builder.text_buf, std.bytes.Bytes.new())
+    p.builder.text_cap = 0
     DomTree {
         nodes: move nodes
         root: 0u32
@@ -1705,6 +1867,7 @@ pub fn StreamingHtmlParser.take_dom_for_batch(mut p: StreamingHtmlParser) -> Dom
         tag_pool: move tag_pool
         styles: move styles
         meta: move meta
+        data_urls: std.mem.take(mut p.builder.data_urls)
     }
 }
 
@@ -1717,6 +1880,7 @@ pub fn StreamingHtmlParser.return_dom_and_rewind(
     p.builder.attrs = move dom.attrs
     p.builder.tag_pool = move dom.tag_pool
     p.builder.meta = move dom.meta
+    p.builder.data_urls = move dom.data_urls
     if mark.nodes_len <= p.builder.nodes.len() {
         p.builder.nodes.truncate(mark.nodes_len)
         p.builder.last_child.truncate(mark.nodes_len)
@@ -1731,6 +1895,7 @@ pub fn StreamingHtmlParser.return_dom_and_rewind(
         tb.push_str(prefix)
     }
     p.builder.text_buf = move tb
+    p.builder.text_cap = 0
     let cid = mark.container_id.to_u64()
     if cid < p.builder.nodes.len() {
         p.builder.nodes[cid].first_child = DOM_NONE
@@ -1781,6 +1946,7 @@ pub fn parse_html(input: str) -> DomTree {
         tag_pool: move p.builder.tag_pool
         styles: move p.builder.styles
         meta: move p.builder.meta
+        data_urls: move p.builder.data_urls
     }
 }
 

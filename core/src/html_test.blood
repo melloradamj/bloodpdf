@@ -876,3 +876,38 @@ test "streaming parser keeps a huge attribute exact when fed in 64 KiB chunks or
     assert d1.text_buf == d3.text_buf && d2.text_buf == d3.text_buf
     assert d1.node_get_attr(2u32, "nope").is_none()
 }
+
+test "html parser moves long css data urls out of style text and style attributes" {
+    let big = std.bytes.Bytes.new()
+    big.push_str("data:image/png;base64,")
+    for i in 0u64..6000u64 {
+        big.push_byte(65u8 + (i % 26u64).to_u8())
+    }
+    let uri = big.into_str_lossy()
+    let small = "data:image/png;base64,AAAA"
+    let html = """
+    <html><head><style>.a { background: URL( '$uri' ) no-repeat } .b { background-image: url($small) }</style></head>
+    <body><div class="a" style="background-image: url(&quot;x&quot;)"></div>
+    <div style="height: 9px; background-image: url(&#34;$uri&#34;)"></div>
+    <div style="background-image: url($uri); color: red"></div></body></html>
+    """
+    let dom = parse_html(html)
+    // Both copies of the long URI share one entry; the short one stays in the CSS
+    assert dom.data_urls.len() == 1u64
+    assert dom.data_urls[0] == uri
+    assert dom.styles.len() == 1u64
+    assert std.text.contains(dom.styles[0], "URL( 'bloodpdf-data:0' ) no-repeat")
+    assert std.text.contains(dom.styles[0], small)
+    assert !std.text.contains(dom.styles[0], "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    let found_attr = false
+    for i in 0..dom.nodes.len() {
+        if dom.node_get_attr(i.to_u32(), "style") is .Some(st) {
+            if st == "background-image: url(bloodpdf-data:0); color: red" {
+                found_attr = true
+            }
+        }
+    }
+    assert found_attr
+    assert dom_data_url_index("bloodpdf-data:0") == .Some(0u64)
+    assert dom_data_url_index("bloodpdf-data:") == .None && dom_data_url_index("data:x") == .None
+}

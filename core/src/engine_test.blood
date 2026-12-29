@@ -1078,3 +1078,45 @@ test "engine draws one xobject for a long data uri used twice" {
     assert res.page_count == 1u32
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Subtype /Image") == 1u32
 }
+
+test "engine draws css backgrounds and font faces from long data uris kept out of the css" {
+    // 80x60 gray noise PNG: a data URI of several KiB
+    let rows: Vec<u8> = []
+    let s: u32 = 7u32
+    for _ in 0u64..60u64 {
+        rows.push(0u8)
+        for _ in 0u64..80u64 {
+            rows.push(img_test_lcg(mut s))
+        }
+    }
+    let uri = engine_test_png_uri_of(80u32, 60u32, 8u8, 0u8, rows.view_of())
+    assert uri.len() > 4096u64
+    // A TrueType font with zero padding after its tables: a data URI over 4 KiB
+    let ttf = font_test_build_synthetic_ttf()
+    for _ in 0u64..4000u64 {
+        ttf.push(0u8)
+    }
+    let ttf_b64 = engine_test_base64_encode(ttf.view_of())
+    let html = """
+    <!doctype html><html><head><style>
+      @font-face { font-family: "BigFont"; src: url("data:font/ttf;base64,$ttf_b64") format("truetype"); }
+      .bg { width: 90pt; height: 60pt; background: url("$uri") no-repeat; background-size: 30pt 20pt }
+      p { font-family: "BigFont" }
+    </style></head><body>
+      <div class="bg"></div>
+      <div style="width: 90pt; height: 60pt; background-image: url('$uri')"></div>
+      <img src="$uri" style="width: 30pt">
+      <p>AV</p>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    let pdf = res.pdf_bytes.view_of()
+    // One image for the three uses (the <img> and both backgrounds; the repeating one draws 4 tiles)
+    assert engine_test_count_ascii(pdf, "/Subtype /Image") == 1u32
+    assert engine_test_count_ascii(pdf, "/Im1 Do") == 6u32
+    // The font face was registered and embedded
+    assert engine_test_bytes_contains_ascii(pdf, "/FontFile2")
+}

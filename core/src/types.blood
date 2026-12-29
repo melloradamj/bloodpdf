@@ -330,6 +330,25 @@ pub struct DomTree {
     pub tag_pool: Vec<str>
     pub styles: Vec<str>
     pub meta: DocumentMeta
+    // Long data: URIs taken out of CSS (<style> and style attributes), which reads
+    // `url(bloodpdf-data:N)` for `data_urls[N]` instead.
+    pub data_urls: Vec<str> = []
+}
+
+// N for a `bloodpdf-data:N` URL (see `DomTree.data_urls`).
+pub fn dom_data_url_index(url: str) -> Option<u64> {
+    if !url.starts_with("bloodpdf-data:") || url.len() <= 14u64 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 14u64..url.len() {
+        let c = url.byte(i)
+        if c < 48 || c > 57 || n > 100000000u64 {
+            return .None
+        }
+        n = n * 10u64 + (c - 48).to_u64()
+    }
+    .Some(n)
 }
 
 pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {

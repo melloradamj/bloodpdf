@@ -2207,7 +2207,8 @@ priv fn css_extract_url_data_uri(src_val: str) -> str {
             j += 1
         }
         let inner = css_strip_quotes(css_slice(src_val, u_start, j).trim())
-        if std.text.ascii_lower_str(inner).starts_with("data:") {
+        // `bloodpdf-data:N`: a long data: URI the HTML parser moved to `DomTree.data_urls`
+        if std.text.ascii_lower_str(inner).starts_with("data:") || inner.starts_with("bloodpdf-data:") {
             return inner
         }
         pos = j + 1

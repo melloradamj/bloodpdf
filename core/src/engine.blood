@@ -57,6 +57,11 @@ priv fn parse_and_resolve_sheets(
     }
     dom.styles = []
     options.extra_css = ""
+    for face in mut sheet.font_faces {
+        if dom_data_url_index(face.src_data_uri) is .Some(n) {
+            face.src_data_uri = if n < dom.data_urls.len() { dom.data_urls[n].clone() } else { "" }
+        }
+    }
     let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
     (move sheet, viewport_w, viewport_h, content_w, content_h)
 }

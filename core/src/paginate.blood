@@ -21,11 +21,13 @@ namespace bloodpdf
 pub struct PaginationOutput {
     pub pages: Vec<PageDisplayList>
     pub outlines: Vec<OutlineEntry>
+    pub warnings: Vec<str>
 }
 
 pub struct CompressedPaginationOutput {
     pub pages: Vec<CompressedPage>
     pub outlines: Vec<OutlineEntry>
+    pub warnings: Vec<str>
 }
 
 @derive(Copy)
@@ -135,6 +137,8 @@ priv struct Paginator {
     // page end: it goes on at the top of the next page, at its offset below the break, while the
     // flow goes on after the box itself (Chrome fragments overflow; what follows overlaps it).
     overflow_pending: Vec<OverflowPiece>
+    // Things the paginator found that Chrome would do differently (the render should fall back)
+    warnings: Vec<str>
     // Space the box being placed must leave after its last fragment: the block-end border and
     // padding of the ancestors it is the last child of (Blink keeps block-end decorations with
     // the last piece of content instead of leaving them alone on the next page).
@@ -547,6 +551,7 @@ priv fn Paginator.new(
         abs_next_token: 0u32
         abs_pending: []
         overflow_pending: []
+        warnings: []
         end_reserve: 0.0
         after_forced_break: false
         depth: 0u32
@@ -2287,6 +2292,15 @@ priv fn Paginator.place_multicol_slot(mut p: Paginator, mut slot: Option<LayoutB
         let kids = move piece.boxes
         for k in mut kids {
             shift_box_tree_pools(mut k, 0.0, oy + top_part, mut p.run_pool, mut p.extras)
+        }
+        // Chrome lays the columns out page by page and measures the document after: a piece
+        // wider than its column that lands in a column ending at the page edge makes the document
+        // wider than the page, and Chrome shrinks the page (which this layout did not see).
+        for k in kids.view_of() {
+            let (_, _, kx1, _) = box_scrollable_overflow(k, p.style_pool, p.run_pool, 0u32)
+            if kx1 + x_offset > p.pages[p.cur_page.to_u64()].content_w + 0.75 && p.warnings.is_empty() {
+                p.warnings.push("content wider than page: multi-column content passes the page edge (Chrome would shrink the page)")
+            }
         }
         let rect = Rect { x: ox, y: oy, w: bw, h }
         let cr = Rect {
@@ -7104,6 +7118,7 @@ pub fn paginate_document(
 
 priv struct BuiltPagination {
     pages: Vec<PageBuilder>
+    warnings: Vec<str>
     page_links: Vec<Vec<LinkAnnotation>>
     outlines: Vec<OutlineEntry>
     canvas_bg: Color
@@ -7248,6 +7263,7 @@ priv fn paginate_into_builders_impl(
 
     BuiltPagination {
         pages: move p.pages
+        warnings: move p.warnings
         page_links: move page_links
         outlines: move p.outlines
         canvas_bg: p.canvas_bg
@@ -7424,6 +7440,7 @@ pub fn paginate_document_with_images(
     PaginationOutput {
         pages: move out_pages
         outlines: move built.outlines
+        warnings: move built.warnings
     }
 }
 
@@ -7527,6 +7544,7 @@ pub fn paginate_document_compressed(
     CompressedPaginationOutput {
         pages: move out_pages
         outlines: move built.outlines
+        warnings: move built.warnings
     }
 }
 

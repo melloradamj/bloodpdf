@@ -2424,3 +2424,29 @@ test "a streamed table's tfoot with an svg repeats on every page" {
     assert pages == res.page_count
     assert missing.is_empty()
 }
+
+test "a streamed row taller than the space left is split across pages like on the whole-document path" {
+    // The whole-document path splits a row between its cells' lines; the streamed path moved
+    // it whole to the next page, where the part below the page was lost.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sb = std.bytes.Bytes.new()
+    for i in 0..60u64 {
+        sb.push_str("<div>L")
+        sb.push_u64(i)
+        sb.push_str("Y</div>")
+    }
+    let cell = sb.into_str_lossy()
+    for n in [127u64, 300u64] {
+        let html = engine_test_body_table_tail(n, "", "").replace("<tr><td>R100X", "<tr><td>$cell R100X")
+        let res = render_html_to_pdf(html, opts)
+        let pdf = res.pdf_bytes.view_of()
+        for m in ["L0Y", "L59Y", "R101X"] {
+            let xy = engine_test_text_xy(pdf, m)
+            assert xy is .Some(_)
+            if xy is .Some(p) {
+                assert p.1 > 20.0
+            }
+        }
+    }
+}

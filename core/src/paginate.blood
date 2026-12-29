@@ -8048,10 +8048,15 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
                 || row_brk_before == BreakValue.Right
             let fits_here = (row.rect.h + sess.spacing_v + sess.reserve_tfoot_h) <= sess.p.remaining_h() + 0.5
             let can_break_here = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
+            // A row that does not fit is split across pages where its cells can break, as on
+            // the whole-document path (place_table) and in Chrome; else it moves to the next page.
+            let row_avoid = sess.p.style_pool.styles[row_sid].break_inside == BreakValue.Avoid
+            let row_frag = !row_avoid && row_is_fragmentable(row)
+            let can_start_frag = row_frag && row_can_fragment_in(sess.p, row, sess.p.remaining_h() - sess.reserve_tfoot_h)
 
-            if (need_break_before || !fits_here) && can_break_here {
+            if (need_break_before || (!fits_here && !can_start_frag)) && can_break_here {
                 row.children = []
-                let did_rewind = sess_advance_table_page(
+                let _ = sess_advance_table_page(
                     mut sess,
                     if need_break_before { row_brk_before } else { BreakValue.Auto },
                     sess.repeat_tfoot && (sess.rows_on_page > 0u64 || sess.thead_h > 0.0),
@@ -8060,11 +8065,30 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
                     images.view_of(),
                 )
                 sess.table_started_on_empty_page = true
-                if did_rewind {
-                    let .Some(fresh_row) = sess.p.layout_lazy_row(sess.sec_idx, cur_ri, mut fonts, mut images) else { continue }
-                    row = move fresh_row
-                    place_table_apply_tbody_bg(mut sess.p, mut row, sess.tbody_bg, mut sess.last_bg_in, mut sess.last_bg_out)
+                // Its cells were dropped (their text runs may be rewound): lay it out again.
+                let .Some(fresh_row) = sess.p.layout_lazy_row(sess.sec_idx, cur_ri, mut fonts, mut images) else { continue }
+                row = move fresh_row
+                place_table_apply_tbody_bg(mut sess.p, mut row, sess.tbody_bg, mut sess.last_bg_in, mut sess.last_bg_out)
+            }
+
+            if row_frag && (row.rect.h + sess.spacing_v + sess.reserve_tfoot_h) > sess.p.remaining_h() + 0.5 {
+                if sess.row_dx != 0.0 {
+                    shift_box_tree_pools(mut row, sess.row_dx, 0.0, mut sess.p.run_pool, mut sess.p.extras)
                 }
+                place_fragmented_table_row(
+                    mut sess.p, move row, sess.table, sess.headers.view_of(), sess.footers.view_of(),
+                    sess.table_x_offset, sess.spacing_v, sess.thead_h, sess.repeat_tfoot, sess.reserve_tfoot_h,
+                    sess.draw_table_chrome, sess.table_bdr_collapse, sess.table_top_border,
+                    mut sess.slice_start_page, mut sess.slice_start_y, mut sess.slice_box_start_idx,
+                    mut sess.is_first_table_page, mut sess.rows_on_page, mut sess.table_started_on_empty_page,
+                    sess.fixed_boxes.view_of(), fonts, images.view_of(),
+                )
+                if row_brk_after == BreakValue.Always || row_brk_after == BreakValue.Left || row_brk_after == BreakValue.Right {
+                    let _ = sess_advance_table_page(
+                        mut sess, row_brk_after, sess.repeat_tfoot && sess.rows_on_page > 0u64, true, fonts, images.view_of(),
+                    )
+                }
+                continue
             }
 
             place_table_restore_cont_border(

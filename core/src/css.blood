@@ -44,6 +44,11 @@ pub struct ResolvedPageStyle {
     pub border_right: BorderSide = BorderSide.none()
     pub border_bottom: BorderSide = BorderSide.none()
     pub border_left: BorderSide = BorderSide.none()
+    // Page height and margins before Blink's quantization (negative: not known, use the
+    // values above). Top and bottom margin boxes are placed from them (paint_margin_boxes).
+    pub raw_margin_top: f64 = -1.0
+    pub raw_margin_bottom: f64 = -1.0
+    pub raw_height: f64 = -1.0
 }
 
 // ============================================================================
@@ -1916,18 +1921,29 @@ priv fn css_parse_border_shorthand(raw: str, current_color: Color, em_pt: f64, r
 }
 
 priv fn css_parse_margin_box(kind: MarginBoxKind, body: str) -> PageMarginBox {
+    css_parse_margin_box_fs(kind, body, 12.0)
+}
+
+// A margin box's own declarations. Inherited properties it leaves out (font, color,
+// letter-spacing, text-transform, direction, white-space) are marked unset in
+// `set_props` and filled from the root element's style when the page is painted:
+// margin boxes inherit from the page context, which inherits from the root element
+// (CSS Paged Media 3). `root_fs` (pt) is the inherited font size for em units.
+priv fn css_parse_margin_box_fs(kind: MarginBoxKind, body: str, root_fs: f64) -> PageMarginBox {
     let decls = parse_inline_declarations(body)
     let default_align = match kind {
         MarginBoxKind.TopLeft | MarginBoxKind.BottomLeft | MarginBoxKind.LeftTop | MarginBoxKind.LeftMiddle | MarginBoxKind.LeftBottom => TextAlign.Left
         MarginBoxKind.TopCenter | MarginBoxKind.BottomCenter | MarginBoxKind.TopLeftCorner | MarginBoxKind.TopRightCorner | MarginBoxKind.BottomLeftCorner | MarginBoxKind.BottomRightCorner => TextAlign.Center
         MarginBoxKind.TopRight | MarginBoxKind.BottomRight | MarginBoxKind.RightTop | MarginBoxKind.RightMiddle | MarginBoxKind.RightBottom => TextAlign.Right
     }
+    let inh_fs = if root_fs > 0.0 { root_fs } else { 12.0 }
     let content: Vec<ContentToken> = []
-    let font_family: str = "sans-serif"
-    let font_size: f64 = 9.0
+    let font_family: str = ""
+    let font_families: Vec<str> = []
+    let font_size: f64 = 0.0
     let font_weight: u16 = 400
     let font_style = FontStyle.Normal
-    let color = Color.rgb(100, 100, 100)
+    let color = Color.black()
     let text_align = default_align
     let vertical_align = VerticalAlign.Middle
     let border_top = BorderSide.none()
@@ -1936,30 +1952,50 @@ priv fn css_parse_margin_box(kind: MarginBoxKind, body: str) -> PageMarginBox {
     let border_right = BorderSide.none()
     let background_color = Color.transparent()
     let padding = EdgeValues.zero()
+    let margin = EdgeValues.zero()
+    let letter_spacing: f64 = 0.0
+    let text_transform = TextTransform.None
+    let direction = Direction.Ltr
+    let white_space = WhiteSpace.Normal
+    let set: u16 = 0u16
 
     for d in decls {
-        let mctx = CssEvalCtx { em_pt: font_size, rem_pt: 12.0, parent_font_size: font_size, vw_pt: PAGE_A4_WIDTH, vh_pt: PAGE_A4_HEIGHT }
+        let cur_fs = if font_size > 0.0 { font_size } else { inh_fs }
+        let mctx = CssEvalCtx { em_pt: cur_fs, rem_pt: inh_fs, parent_font_size: inh_fs, vw_pt: PAGE_A4_WIDTH, vh_pt: PAGE_A4_HEIGHT }
         if d.property.starts_with("border") {
             let _ = css_apply_border_prop(mut border_top, mut border_right, mut border_bottom, mut border_left, d.property, d.value, color, mctx)
             continue
         }
-        match packed_str_idx(";content;font-family;font-size;font-weight;font-style;color;background;background-color;text-align;vertical-align;padding;padding-top;padding-bottom;padding-left;padding-right;", d.property) {
+        let v_lower = std.text.ascii_lower_str(d.value.trim())
+        match packed_str_idx(";content;font-family;font-size;font-weight;font-style;color;background;background-color;text-align;vertical-align;padding;padding-top;padding-bottom;padding-left;padding-right;letter-spacing;text-transform;direction;white-space;margin;margin-top;margin-bottom;margin-left;margin-right;", d.property) {
             0 => { let (toks, has_c) = css_parse_content_tokens(d.value); content = if has_c { toks } else { [] } }
-            1 => { let fams = css_split_top_level(d.value, ','); if !fams.is_empty() { font_family = css_strip_quotes(fams[0]) } }
-            2 => { if css_pt(d.value, mctx) is .Some(v) { font_size = v } }
-            3 => font_weight = css_parse_font_weight(d.value, font_weight)
-            4 => { if css_parse_font_style(d.value) is .Some(fs) { font_style = fs } }
-            5 => { if parse_color(d.value) is .Some(c) { color = c } }
+            1 => {
+                let fams = css_split_top_level(d.value, ',')
+                let list: Vec<str> = []
+                for f in fams {
+                    let name = css_strip_quotes(f.trim())
+                    if !name.is_empty() { list.push(name) }
+                }
+                if !list.is_empty() {
+                    font_family = list[0].clone()
+                    font_families = list
+                    set = set | MB_SET_FONT_FAMILY
+                }
+            }
+            2 => { if css_pt(d.value, mctx) is .Some(v) { if v > 0.0 { font_size = v; set = set | MB_SET_FONT_SIZE } } }
+            3 => { font_weight = css_parse_font_weight(d.value, font_weight); set = set | MB_SET_FONT_WEIGHT }
+            4 => { if css_parse_font_style(d.value) is .Some(fs) { font_style = fs; set = set | MB_SET_FONT_STYLE } }
+            5 => { if parse_color(d.value) is .Some(c) { color = c; set = set | MB_SET_COLOR } }
             6 | 7 => { if parse_color(d.value) is .Some(c) { background_color = c } }
             8 => {
-                text_align = match packed_str_idx(";left;start;center;right;end;justify;", std.text.ascii_lower_str(d.value.trim())) {
+                text_align = match packed_str_idx(";left;start;center;right;end;justify;", v_lower) {
                     0 => TextAlign.Left, 1 => TextAlign.Start, 2 => TextAlign.Center
                     3 => TextAlign.Right, 4 => TextAlign.End, 5 => TextAlign.Justify
                     _ => text_align
                 }
             }
             9 => {
-                vertical_align = match packed_str_idx(";top;middle;bottom;", std.text.ascii_lower_str(d.value.trim())) {
+                vertical_align = match packed_str_idx(";top;middle;bottom;", v_lower) {
                     0 => VerticalAlign.Top, 1 => VerticalAlign.Middle, 2 => VerticalAlign.Bottom
                     _ => vertical_align
                 }
@@ -1975,6 +2011,45 @@ priv fn css_parse_margin_box(kind: MarginBoxKind, body: str) -> PageMarginBox {
             12 => { if css_pt(d.value, mctx) is .Some(v) { padding.bottom = v } }
             13 => { if css_pt(d.value, mctx) is .Some(v) { padding.left = v } }
             14 => { if css_pt(d.value, mctx) is .Some(v) { padding.right = v } }
+            15 => {
+                if v_lower == "normal" { letter_spacing = 0.0; set = set | MB_SET_LETTER_SPACING }
+                else if css_pt(d.value, mctx) is .Some(v) { letter_spacing = v; set = set | MB_SET_LETTER_SPACING }
+            }
+            16 => {
+                let ti = packed_str_idx(";none;uppercase;lowercase;capitalize;", v_lower)
+                if ti >= 0 {
+                    text_transform = match ti {
+                        1 => TextTransform.Uppercase, 2 => TextTransform.Lowercase
+                        3 => TextTransform.Capitalize, _ => TextTransform.None
+                    }
+                    set = set | MB_SET_TEXT_TRANSFORM
+                }
+            }
+            17 => {
+                if v_lower == "rtl" { direction = Direction.Rtl; set = set | MB_SET_DIRECTION }
+                else if v_lower == "ltr" { direction = Direction.Ltr; set = set | MB_SET_DIRECTION }
+            }
+            18 => {
+                let wi = packed_str_idx(";normal;nowrap;pre;pre-wrap;pre-line;break-spaces;", v_lower)
+                if wi >= 0 {
+                    white_space = match wi {
+                        1 => WhiteSpace.Nowrap, 2 => WhiteSpace.Pre, 3 => WhiteSpace.PreWrap
+                        4 => WhiteSpace.PreLine, 5 => WhiteSpace.BreakSpaces, _ => WhiteSpace.Normal
+                    }
+                    set = set | MB_SET_WHITE_SPACE
+                }
+            }
+            19 => {
+                let vals = css_parse_pt_list(d.value, mctx)
+                if !vals.is_empty() {
+                    let (i0, i1, i2, i3) = css_4side_idxs(vals.len())
+                    margin = EdgeValues { top: vals[i0], right: vals[i1], bottom: vals[i2], left: vals[i3] }
+                }
+            }
+            20 => { if css_pt(d.value, mctx) is .Some(v) { margin.top = v } }
+            21 => { if css_pt(d.value, mctx) is .Some(v) { margin.bottom = v } }
+            22 => { if css_pt(d.value, mctx) is .Some(v) { margin.left = v } }
+            23 => { if css_pt(d.value, mctx) is .Some(v) { margin.right = v } }
             _ => {}
         }
     }
@@ -1996,6 +2071,13 @@ priv fn css_parse_margin_box(kind: MarginBoxKind, body: str) -> PageMarginBox {
         border_left
         border_right
         background_color
+        font_families
+        letter_spacing
+        text_transform
+        direction
+        white_space
+        margin
+        set_props: set
     }
 }
 
@@ -2045,7 +2127,7 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
                 let close = css_find_matching_brace(body, i)
                 let box_body = css_slice(body, i + 1, close)
                 if css_parse_margin_box_kind(at_name) is .Some(kind) {
-                    margin_boxes.push(css_parse_margin_box(kind, box_body))
+                    margin_boxes.push(css_parse_margin_box_fs(kind, box_body, root_fs))
                 }
                 i = if close < n { close + 1 } else { n }
             } else if i < n {

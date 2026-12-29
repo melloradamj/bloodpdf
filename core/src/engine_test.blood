@@ -1007,3 +1007,16 @@ test "engine gh6 soft hyphen pdf output unbroken vs narrow broken" {
 
 
 
+
+test "engine margin box text with arabic uses the family's fallback font without missing glyph warnings" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert pt_mb_fonts(mut fonts)
+    let html = "<html><head><style>@page { margin: 15mm; @bottom-right { content: \"AV بلا\"; font-family: MbSans; font-size: 9px; } @top-left { content: \"بلا AV\"; } }</style></head><body style=\"font-family: MbSans\"><p>AV</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf_with_registries(html, opts, mut fonts, mut imgs)
+    assert res.page_count == 1u32
+    // Before: one font for the whole box -> "no glyph for U+0628 / U+0644 / U+0627"
+    assert res.warnings.is_empty()
+}

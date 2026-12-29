@@ -1093,26 +1093,52 @@ priv fn deflate_block_u16(
             lsb_write_buf(mut w, mut out, rle_x[k].to_u32(), 7u32)
         }
     }
+    // Token loop with the bit buffer in locals (at most 20 + 28 bits per match, flushed at 32).
+    let bbuf: u64 = w.bit_buf
+    let bits: u32 = w.bits
     for t in toks {
         if (t & TOK_MATCH) != 0u32 {
             let length = (t >> 16u32) & 0x1FFu32
             let li = scratch.len_idx[length.to_u64()].to_u32()
             let sym = (257u32 + li).to_u64()
-            lsb_write_buf(mut w, mut out, lit_c[sym].to_u32(), lit_l[sym].to_u32())
+            bbuf = bbuf | (lit_c[sym].to_u64() << bits.to_u64())
+            bits += lit_l[sym].to_u32()
             let le = deflate_len_extra(li)
             if le > 0u32 {
-                lsb_write_buf(mut w, mut out, length - deflate_len_base(li), le)
+                bbuf = bbuf | ((length - deflate_len_base(li)).to_u64() << bits.to_u64())
+                bits += le
+            }
+            if bits >= 32u32 {
+                out.push((bbuf & 0xFFu64).to_u8())
+                out.push(((bbuf >> 8u64) & 0xFFu64).to_u8())
+                out.push(((bbuf >> 16u64) & 0xFFu64).to_u8())
+                out.push(((bbuf >> 24u64) & 0xFFu64).to_u8())
+                bbuf = bbuf >> 32u64
+                bits -= 32u32
             }
             let d = t & 0xFFFFu32
             let (di, de) = deflate_dist_index(d)
-            lsb_write_buf(mut w, mut out, dist_c[di.to_u64()].to_u32(), dist_l[di.to_u64()].to_u32())
+            bbuf = bbuf | (dist_c[di.to_u64()].to_u64() << bits.to_u64())
+            bits += dist_l[di.to_u64()].to_u32()
             if de > 0u32 {
-                lsb_write_buf(mut w, mut out, d & ((1u32 << de) - 1u32), de)
+                bbuf = bbuf | ((d & ((1u32 << de) - 1u32)).to_u64() << bits.to_u64())
+                bits += de
             }
         } else {
-            lsb_write_buf(mut w, mut out, lit_c[t.to_u64()].to_u32(), lit_l[t.to_u64()].to_u32())
+            bbuf = bbuf | (lit_c[t.to_u64()].to_u64() << bits.to_u64())
+            bits += lit_l[t.to_u64()].to_u32()
+        }
+        if bits >= 32u32 {
+            out.push((bbuf & 0xFFu64).to_u8())
+            out.push(((bbuf >> 8u64) & 0xFFu64).to_u8())
+            out.push(((bbuf >> 16u64) & 0xFFu64).to_u8())
+            out.push(((bbuf >> 24u64) & 0xFFu64).to_u8())
+            bbuf = bbuf >> 32u64
+            bits -= 32u32
         }
     }
+    w.bit_buf = bbuf
+    w.bits = bits
     lsb_write_buf(mut w, mut out, lit_c[256].to_u32(), lit_l[256].to_u32())
     lsb_flush_bytes(mut w, mut out)
     scratch.toks = move toks

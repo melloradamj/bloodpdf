@@ -1182,6 +1182,20 @@ test "engine shrinks at most to two thirds and cuts content still wider" {
     assert res.warnings[0] == "content wider than page: shrunk to 67%, cut at the right edge"
 }
 
+test "engine shrinks a page whose full-width table is wider than the page at min-content" {
+    // A width:100% table whose long unbreakable word and right-aligned amounts make its
+    // columns' min-content widths add up to more than the 681px page area: like Chrome the
+    // columns keep those widths and the page is drawn shrunk, instead of squeezing the
+    // columns so that the word runs into the next column.
+    let amount = "<td style=\"text-align:right;white-space:nowrap\">£296,294,400.00</td>"
+    let html = "<html><body><table style=\"width:100%\"><tr><td>https://example.com/a/very/long/path/that/does/not/wrap/easily</td>$amount$amount$amount</tr></table></body></html>"
+    let opts = RenderOptions.default()
+    let res = render_html_to_pdf(html, opts)
+    assert res.warnings.len() == 1u64
+    // Squeezed columns overlapped the word and the amounts, and only that overlap was shrunk (98%).
+    assert res.warnings[0] == "content wider than page: shrunk to 82%"
+}
+
 test "engine shrink to fit makes pages taller in layout units, so fewer pages" {
     let b = std.bytes.Bytes.new()
     b.push_str("<html><head><style>p{margin:0;line-height:20px}</style></head><body>")

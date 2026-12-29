@@ -3296,6 +3296,46 @@ test "table columns are sized from all rows not the first 128" {
     assert lt_approx(lt_must_id(lo_late, "c2").rect.x, x_early, 0.01)
 }
 
+test "table min-content width breaks after hyphens like the line breaker" {
+    // "ABCD-EFGH-12" may break after either hyphen, so its min-content width is the widest
+    // piece, "ABCD-": an auto table in a narrow box gives the cell that width, not the word's.
+    let html = """
+    <html><head><style>body{margin:0;font:10pt Helvetica}td{padding:0}</style></head><body>
+    <div style="width:20pt"><table style="border-spacing:0"><tr><td id="a">ABCD-EFGH-12</td></tr></table></div>
+    <table style="width:400pt;border-spacing:0"><tr><td>Earl Grey loose leaf tea with the amount approved and invoiced in the monthly summary, a certificate awarded for the report, a discount on the summary and the revenue for the date</td><td id="b">ABCD-EFGH-12</td></tr></table>
+    <div id="r1" style="float:left;clear:left">ABCD-</div>
+    <div id="r2" style="float:left;clear:left">ABCD-EFGH-12</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let w1 = lt_must_id(lo, "r1").rect.w
+    let w2 = lt_must_id(lo, "r2").rect.w
+    assert w2 > w1 + 20.0
+    assert lt_approx(lt_must_id(lo, "a").rect.w, w1, 0.5)
+    // In a full-width table whose long-text column is far wider than the table at max-content,
+    // each auto column grows from its min-content width towards its max-content width by the
+    // same fraction (Chrome's auto table layout), so this column stays below its max.
+    let b = lt_must_id(lo, "b").rect.w
+    assert b > w1 + 1.0
+    assert b < w2 - 5.0
+}
+
+test "auto table with a specified width is never narrower than its min-content columns" {
+    // Chrome keeps every column at least at its min-content width: the table overflows its
+    // 100pt box rather than squeezing the long word's column below the word.
+    let html = """
+    <html><head><style>body{margin:0;font:10pt Helvetica}td{padding:0}</style></head><body>
+    <div style="width:100pt"><table id="t" style="width:100%;border-spacing:0"><tr><td id="a">Supercalifragilisticexpialidocious</td><td id="b">x</td></tr></table></div>
+    <div id="r" style="float:left">Supercalifragilisticexpialidocious</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let r = lt_must_id(lo, "r").rect.w
+    assert r > 120.0
+    assert lt_approx(lt_must_id(lo, "a").rect.w, r, 0.5)
+    assert lt_must_id(lo, "t").rect.w >= r + lt_must_id(lo, "b").rect.w - 0.5
+}
+
 test "layout capitalize keeps the word open across inline elements" {
     let html = """
     <html><body><p id="p" style="text-transform: capitalize"><span>foo</span><b>bar</b> <i>x.</i><span>y</span></p></body></html>

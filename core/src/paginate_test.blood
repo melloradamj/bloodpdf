@@ -2052,3 +2052,25 @@ test "paginate overflowing box whose first line does not fit moves to the next p
     assert pt_approx(pt_fills_top(fills.view_of()), 20.0, 0.5)
     assert pt_page_contains_text(out.pages[1], "ITEMLINE")
 }
+
+// With collapsed borders, the repeated footer row's bottom border sticks out below the row by half
+// its width: the rows that fit on a page leave room for it, so it stays inside the page area.
+test "paginate repeated table footer keeps its collapsed bottom border on the page" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 16.4pt; } table { border-collapse: collapse; width: 100%; } td { border: 6pt solid #00ff00; padding: 0; }</style></head><body><table><tbody>")
+    for i in 1..40 {
+        b.push_str("<tr><td>row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody><tfoot><tr><td>FOOTROW</td></tr></tfoot></table></body></html>")
+    let html = b.to_str()?
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() >= 2u64
+    for pi in 0..out.pages.len() {
+        assert pt_page_contains_text(out.pages[pi], "FOOTROW")
+        let fills = pt_page_fills(out.pages[pi], 0u8, 255u8, 0u8)
+        assert !fills.is_empty()
+        assert pt_fills_bottom(fills.view_of()) <= 180.0 + 0.5
+    }
+}

@@ -4761,7 +4761,10 @@ priv fn Paginator.place_table(
         && tfoot_h > 0.0
         && tfoot_h < p.page_content_h() * 0.24
         && (repeat_thead_h + tfoot_h) < p.page_content_h() * 0.65
-    let reserve_tfoot_h = if repeat_tfoot { tfoot_h } else { 0.0 }
+    // A repeated footer row ends each page's part of the table; with collapsed borders the
+    // outer half of its bottom border (the table's border-box edge) is below the row: room too.
+    let collapsed_bot = if table_bdr_collapse == BorderCollapse.Collapse { table_e.border.bottom } else { 0.0 }
+    let reserve_tfoot_h = if repeat_tfoot { tfoot_h + collapsed_bot } else { 0.0 }
     let avail_fresh_h = std.f64.max(1.0, p.page_content_h() - repeat_thead_h - reserve_tfoot_h)
 
     // Fast-check whether any row needs keep-together chains or rowspan height expansion (skips 34 KB Vecs on plain tables!)
@@ -7755,7 +7758,10 @@ pub fn StreamingPaginatorSession.begin(
         && tfoot_h > 0.0
         && tfoot_h < p.page_content_h() * 0.24
         && (repeat_thead_h + tfoot_h) < p.page_content_h() * 0.65
-    let reserve_tfoot_h = if repeat_tfoot { tfoot_h } else { 0.0 }
+    // A repeated footer row ends each page's part of the table; with collapsed borders the
+    // outer half of its bottom border (the table's border-box edge) is below the row: room too.
+    let collapsed_bot = if table_bdr_collapse == BorderCollapse.Collapse { table_e.border.bottom } else { 0.0 }
+    let reserve_tfoot_h = if repeat_tfoot { tfoot_h + collapsed_bot } else { 0.0 }
     let table_run_mark = p.run_pool.mark()
     let table_extras_mark = p.extras.len()
 

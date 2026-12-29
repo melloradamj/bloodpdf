@@ -1046,6 +1046,45 @@ test "font registry family fallback lists weights italic oblique and std14" {
     assert !reg.is_truetype(0)
 }
 
+test "font registry generic family prefers a font registered under that name" {
+    // A host can register its own face for a generic family. bloodpdf used to
+    // ignore the name and pick any registered font of that kind, so the result
+    // depended on which other fonts were registered.
+    let reg = FontRegistry.new()
+    let plex = try {
+        reg.register_ttf(FontInput {
+            family: "IBM Plex Sans", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("IBM Plex Sans", "IBMPlexSans-Regular", 1000, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let ptserif = try {
+        reg.register_ttf(FontInput {
+            family: "PT Serif", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("PT Serif", "PTSerif-Regular", 1000, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let sans = try {
+        reg.register_ttf(FontInput {
+            family: "sans-serif", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("Arimo", "Arimo-Regular", 1000, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let serif = try {
+        reg.register_ttf(FontInput {
+            family: "serif", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("Tinos", "Tinos-Regular", 1000, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    assert reg.resolve(["sans-serif"], 400, FontStyle.Normal) == sans
+    assert reg.resolve(["Unknown", "sans-serif"], 700, FontStyle.Normal) == sans
+    assert reg.resolve(["serif"], 400, FontStyle.Normal) == serif
+    assert reg.resolve_for_codepoint(["sans-serif"], 400, FontStyle.Normal, 65u32) == sans
+    // Named families still win, and a generic with no font of its own name keeps the kind search.
+    assert reg.resolve(["IBM Plex Sans", "sans-serif"], 400, FontStyle.Normal) == plex
+    assert reg.resolve(["PT Serif", "serif"], 400, FontStyle.Normal) == ptserif
+    assert reg.resolve(["system-ui"], 400, FontStyle.Normal) != serif
+}
+
 test "font registry register_font_faces data uri and error warnings" {
     let raw = font_test_build_synthetic_ttf()
     let reg = FontRegistry.new()

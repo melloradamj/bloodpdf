@@ -3025,6 +3025,12 @@ pub fn FontRegistry.resolve(reg: FontRegistry, families: Vec<str>, weight: u16, 
         }
         let gk = font_generic_kind_slice(raw, fs, fe)
         if gk != 0u8 {
+            // A font registered under the generic name itself (for example
+            // family "sans-serif") is the host's choice for it: use it before
+            // picking any registered font of that kind.
+            if font_find_best_ttf_slice(tv, raw, fs, fe, 0u8, weight, style, 0u32) is .Some(id) {
+                return id
+            }
             if font_find_best_ttf_slice(tv, "", 0, 0, gk, weight, style, 0u32) is .Some(id) {
                 return id
             }
@@ -3148,6 +3154,9 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
         }
         let gk = font_generic_kind_slice(raw, fs, fe)
         if gk != 0u8 {
+            if font_find_best_ttf_slice(tv, raw, fs, fe, 0u8, weight, style, cp) is .Some(id) {
+                return id
+            }
             if font_find_best_ttf_slice(tv, "", 0, 0, gk, weight, style, cp) is .Some(id) {
                 return id
             }

@@ -1942,7 +1942,7 @@ test "ascii cache parity for gid advance kern and subset reset" {
     for b1 in 32u64..127u64 {
         let g1 = ttf.ascii_gid[b1]
         assert g1 == ttf_cmap_lookup(ttf, b1.to_u32())
-        assert ttf.ascii_adv[b1] == ttf_glyph_advance_1000(ttf, g1)
+        assert ttf.ascii_adv[b1] == ttf_glyph_advance_raw(ttf, g1)
     }
     // Verify lazy ascii_kern + ascii_subset_gid cache consistently and reset cleanly
     let reg = FontRegistry.new()
@@ -2341,16 +2341,17 @@ test "font set_tabular_nums swaps ASCII digits to the font's tnum glyphs and bac
     let fid = try {
         reg.register_ttf_owned(FontInput { family: "TnumSynth", weight: 400, style: FontStyle.Normal, data: font_test_build_tnum_ttf() })?
     } catch { PdfError { .. } => { assert false; return } }
-    let eff = font_blink_effective_size(10.0)
+    // advances scale with the size FreeType gets (font_adv_pt_per_unit), per font unit
+    let k = font_adv_pt_per_unit(10.0, 1000u16)
     let prop = reg.measure_text(fid, "12", 10.0, 0.0)
-    assert std.f64.abs(prop - 0.9 * eff) < 0.001
+    assert std.f64.abs(prop - 900.0 * k) < 0.001
     let plain = reg.shape_run(fid, "1", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
     assert reg.set_tabular_nums(fid, true)
     // already on: no change
     assert !reg.set_tabular_nums(fid, true)
-    assert std.f64.abs(reg.measure_text(fid, "12", 10.0, 0.0) - 1.2 * eff) < 0.001
+    assert std.f64.abs(reg.measure_text(fid, "12", 10.0, 0.0) - 1200.0 * k) < 0.001
     let tab = reg.shape_run(fid, "1", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
-    assert std.f64.abs(tab.width - 0.6 * eff) < 0.001
+    assert std.f64.abs(tab.width - 600.0 * k) < 0.001
     // a different glyph in the subset, still "1" in the text layer
     assert tab.gids.len() == 1u64 && plain.gids.len() == 1u64 && tab.gids[0] != plain.gids[0]
     assert tab.text == "1"
@@ -2365,3 +2366,30 @@ test "font set_tabular_nums swaps ASCII digits to the font's tnum glyphs and bac
     assert !reg.set_tabular_nums(syn, true)
     assert !reg.set_tabular_nums(0u32, true)
 }
+
+test "font measures unrounded advances at FreeType's 26.6 size like Chrome" {
+    let reg = FontRegistry.new()
+    // upem 2048: 'A' advances 1228 units (599.6/1000 em, 600 when rounded to 1/1000 em)
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "Upem2048", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // 12pt = 16px: FreeType's x_scale is exactly 16/2048 px per unit
+    assert font_adv_pt_per_unit(12.0, 2048u16) == 0.005859375
+    let w12 = reg.measure_text(fid, "AAAAAAAAAA", 12.0, 0.0)
+    assert std.f64.abs(w12 - 12280.0 * 0.005859375) < 1.0e-9 // 71.953125pt, not 72pt
+    // 10pt = 13.33px: Skia hands FreeType 853/64 px (13.328125px), x_scale = 27296
+    let k10 = 27296.0 * 0.75 / 4194304.0
+    assert std.f64.abs(font_adv_pt_per_unit(10.0, 2048u16) - k10) < 1.0e-15
+    let w10 = reg.measure_text(fid, "AAAAAAAAAA", 10.0, 0.0)
+    assert std.f64.abs(w10 - 12280.0 * k10) < 1.0e-9
+    assert std.f64.abs(reg.measure_codepoint(fid, 65u32, 10.0) - 1228.0 * k10) < 1.0e-12
+    // the run's width is the measured one
+    let run = reg.shape_run(fid, "AAAAAAAAAA", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert std.f64.abs(run.width - w10) < 1.0e-6
+    // the PDF /W array keeps 1/1000 em
+    assert ttf_glyph_advance_1000(reg.ttfs[(fid - 14u32).to_u64()].ttf, 1u16) == 600u16
+}
+

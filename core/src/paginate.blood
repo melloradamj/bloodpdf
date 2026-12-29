@@ -7019,9 +7019,11 @@ priv fn paginate_into_builders_impl(
                     let first_top = if root_can_collapse_top && gap >= 0.0 {
                         std.f64.max(root_mt, gap)
                     } else {
-                        std.f64.max(0.0, root_mt + gap)
+                        root_mt + gap
                     }
-                    if first_top > 0.0 && first_top <= p.remaining_h() {
+                    // A negative top margin at the start of the document pulls the content up
+                    // over the page's top edge, as in Chrome (which cuts it off there).
+                    if first_top < 0.0 || first_top <= p.remaining_h() {
                         p.cursor_y = p.cursor_y + first_top
                     }
                 } else {

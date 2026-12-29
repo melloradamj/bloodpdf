@@ -1973,3 +1973,24 @@ test "paginate cull_run_to_clip trims glyphs outside the clip like Chrome's PDF 
         assert false
     }
 }
+
+// A list item whose lines are split across pages (or moved whole by orphans) keeps its marker,
+// on the page of its first line.
+test "paginate list item split across pages keeps its marker with its first line" {
+    let words = "alpha beta gamma delta epsilon zeta theta kappa lambda sigma omega "
+    let body = "$words$words$words"
+    let css = "@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; } ol { margin: 0; }"
+    // Two lines fit below the spacer: the item breaks inside, the marker stays on page 1.
+    let split = "<html><head><style>$css</style></head><body><div style=\"height: 120pt\"></div><ol><li>$body</li></ol></body></html>"
+    let out = pt_run_paginate(split, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "alpha")
+    assert pt_page_contains_text(out.pages[0], "1.")
+    assert !pt_page_contains_text(out.pages[1], "1.")
+    // One line fits: orphans move the whole item, and its marker with it.
+    let moved = "<html><head><style>$css</style></head><body><div style=\"height: 130pt\"></div><ol><li>$body</li></ol></body></html>"
+    let out2 = pt_run_paginate(moved, RenderOptions.default())
+    assert out2.pages.len() == 2u64
+    assert !pt_page_contains_text(out2.pages[0], "alpha")
+    assert pt_page_contains_text(out2.pages[1], "1.")
+}

@@ -2880,6 +2880,11 @@ priv fn Paginator.place_text_block(
         let page_idx = p.cur_page
         let dx = p.page_origin_x() + x_offset
         let slice_y = p.page_origin_y() + p.cursor_y
+        // The block's own runs (a list item's marker) go with its first line, on the page
+        // where that line lands.
+        if is_first_slice && box.run_len > 0u16 {
+            emit_block_own_text_runs(mut p, box, x_offset, p.cursor_y)
+        }
 
         let slice_children: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(fit)
         let line_y = slice_y + slice_top_inset

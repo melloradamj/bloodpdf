@@ -1607,11 +1607,68 @@ test "gh12 break-inside avoid pushes tall row to fresh page before splitting and
     assert pt_page_contains_text(po2.pages[1], "RAWLINE-70")
 }
 
+test "paginate multi-column container fills the page then continues balanced on the next" {
+    let rows = "r01<br>r02<br>r03<br>r04<br>r05<br>r06<br>r07<br>r08<br>r09<br>r10<br>r11<br>r12<br>r13<br>r14<br>r15<br>r16<br>r17<br>r18<br>r19<br>r20<br>r21<br>r22<br>r23<br>r24<br>r25<br>r26"
+    let html = """
+    <html><head><style>
+      @page { size: 300pt 200pt; margin: 0; }
+      body { margin: 0; font-size: 8pt; line-height: 10pt; }
+      #top { height: 100pt; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; }
+      p { margin: 0; }
+    </style></head><body><div id="top"></div><div id="mc"><p>$rows</p></div></body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    // Page 1: 100pt left, 10 lines per column (r01-r10 | r11-r20)
+    let r10 = pt_page_find_text_run(out.pages[0], "r10")
+    let r11 = pt_page_find_text_run(out.pages[0], "r11")
+    let r20 = pt_page_find_text_run(out.pages[0], "r20")
+    assert r10.is_some() && r11.is_some() && r20.is_some()
+    if r11 is .Some(a) {
+        assert pt_approx(a.x, 110.0, 1.0)
+        assert a.y < 115.0
+    }
+    // Page 2: the last 6 lines balanced 3|3
+    let r21 = pt_page_find_text_run(out.pages[1], "r21")
+    let r24 = pt_page_find_text_run(out.pages[1], "r24")
+    assert r21.is_some() && r24.is_some()
+    if r21 is .Some(a) {
+        if r24 is .Some(b) {
+            assert pt_approx(a.x, 0.0, 1.0)
+            assert pt_approx(b.x, 110.0, 1.0)
+            assert pt_approx(a.y, b.y, 0.5)
+        }
+    }
+}
 
-
-
-
-
+test "paginate multi-column container moves to the next page rather than break inside an avoid box" {
+    let html = """
+    <html><head><style>
+      @page { size: 300pt 200pt; margin: 0; }
+      body { margin: 0; font-size: 8pt; line-height: 10pt; }
+      #top { height: 20pt; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; }
+      p { margin: 0; }
+      #av { break-inside: avoid; }
+    </style></head><body><div id="top">TOP</div><div id="mc">
+      <p>p01<br>p02<br>p03<br>p04<br>p05<br>p06<br>p07<br>p08<br>p09<br>p10<br>p11<br>p12<br>p13<br>p14<br>p15<br>p16<br>p17</p>
+      <div id="av">a01<br>a02<br>a03<br>a04<br>a05<br>a06<br>a07<br>a08<br>a09<br>a10<br>a11<br>a12<br>a13<br>a14<br>a15<br>a16<br>a17<br>a18<br>a19<br>a20</div>
+    </div></body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    // Page 1 keeps only TOP: its 180pt would end the second column inside the avoid box
+    assert pt_page_contains_text(out.pages[0], "TOP")
+    assert !pt_page_contains_text(out.pages[0], "p01")
+    let p01 = pt_page_find_text_run(out.pages[1], "p01")
+    let a01 = pt_page_find_text_run(out.pages[1], "a01")
+    let a20 = pt_page_find_text_run(out.pages[1], "a20")
+    assert p01.is_some() && a01.is_some() && a20.is_some()
+    if a01 is .Some(a) {
+        assert pt_approx(a.x, 110.0, 1.0)
+    }
+}
 
 
 test "paginate a content-less or set-height block taller than the page space continues on the next page" {

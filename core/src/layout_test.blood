@@ -131,11 +131,13 @@ priv fn lt_has_bg_img(b: LayoutBox, lo: LayoutOutput) -> bool {
 }
 
 priv fn lt_col_rules(b: LayoutBox, lo: LayoutOutput) -> Vec<f64> {
+    let xs: Vec<f64> = []
     if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < lo.extras.len() {
-        lo.extras[b.extra_id.to_u64()].column_rule_xs.clone()
-    } else {
-        []
+        for r in lo.extras[b.extra_id.to_u64()].column_rules {
+            xs.push(r.x)
+        }
     }
+    xs
 }
 
 priv fn lt_count_kind(b: LayoutBox, target: BoxKind) -> u32 {
@@ -1799,6 +1801,175 @@ test "layout multi-column balances blocks that cannot split" {
     assert lt_approx(lt_must_id(lo, "b3").rect.x, x1 + 110.0, 0.1)
     assert lt_approx(lt_must_id(lo, "b4").rect.x, x1 + 110.0, 0.1)
     assert lt_approx(lt_must_id(lo, "mc").rect.h, 70.0, 0.1)
+}
+
+priv fn lt_collect_lines(b: LayoutBox, mut out: Vec<Rect>) -> () {
+    if b.kind == BoxKind.TextLine {
+        out.push(b.rect)
+        return
+    }
+    for i in 0..b.children.len() {
+        lt_collect_lines(b.children[i], mut out)
+    }
+}
+
+priv fn lt_count_lines_at_x(lines: [Rect], x: f64) -> u32 {
+    let n: u32 = 0u32
+    for r in lines {
+        if lt_approx(r.x, x, 0.5) {
+            n = n + 1u32
+        }
+    }
+    n
+}
+
+test "layout multi-column splits a paragraph line by line into balanced columns" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; }
+      p { margin: 0; }
+    </style></head><body>
+      <div id="mc"><p>a1<br>a2<br>a3<br>a4<br>a5<br>a6<br>a7<br>a8<br>a9<br>a10</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    let lines: Vec<LayoutBox> = []
+    let rects: Vec<Rect> = []
+    lt_collect_lines(mc, mut rects)
+    // 10 lines of 10pt: 5 per column, the paragraph continues at the top of column 2
+    assert rects.len() == 10u64
+    assert lt_count_lines_at_x(rects.view_of(), mc.rect.x) == 5u32
+    assert lt_count_lines_at_x(rects.view_of(), mc.rect.x + 110.0) == 5u32
+    assert lt_approx(mc.rect.h, 50.0, 0.1)
+    let top2 = 1.0e9
+    for r in rects {
+        if lt_approx(r.x, mc.rect.x + 110.0, 0.5) {
+            top2 = std.f64.min(top2, r.y)
+        }
+    }
+    assert lt_approx(top2, mc.rect.y, 0.1)
+    let _ = lines
+}
+
+test "layout multi-column keeps orphans like Blink and truncates margins at column breaks" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; margin-bottom: 20pt; }
+      p { margin: 0; }
+      .m p { margin: 10pt 0 0 0; }
+    </style></head><body>
+      <div id="mc1" class="mc"><p id="s">s</p><p>w1<br>w2<br>w3</p></div>
+      <div id="mc2" class="mc"><p>v1<br>v2</p></div>
+      <div id="mc3" class="mc m"><p>m1</p><p>m2</p><p id="m3">m3</p><p>m4</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // s + 3 lines: not 2|2 (one orphan), but s,w1,w2 | w3 (a widow is allowed
+    // when the paragraph is too short for both)
+    let mc1 = lt_must_id(lo, "mc1")
+    let r1: Vec<Rect> = []
+    lt_collect_lines(mc1, mut r1)
+    // (the one-line paragraph "s" holds its text itself, not in a line box)
+    assert r1.len() == 3u64
+    assert lt_count_lines_at_x(r1.view_of(), mc1.rect.x) == 2u32
+    assert lt_count_lines_at_x(r1.view_of(), mc1.rect.x + 110.0) == 1u32
+    assert lt_approx(lt_must_id(lo, "s").rect.x, mc1.rect.x, 0.5)
+    assert lt_approx(mc1.rect.h, 30.0, 0.1)
+    // A two-line paragraph alone is not split
+    let mc2 = lt_must_id(lo, "mc2")
+    let r2: Vec<Rect> = []
+    lt_collect_lines(mc2, mut r2)
+    assert lt_count_lines_at_x(r2.view_of(), mc2.rect.x) == 2u32
+    assert lt_approx(mc2.rect.h, 20.0, 0.1)
+    // The top margin of the first paragraph in column 2 is truncated
+    let mc3 = lt_must_id(lo, "mc3")
+    let m3 = lt_must_id(lo, "m3")
+    assert lt_approx(m3.rect.x, mc3.rect.x + 110.0, 0.5)
+    assert lt_approx(m3.rect.y, mc3.rect.y, 0.1)
+    assert lt_approx(mc3.rect.h, 40.0, 0.1)
+}
+
+test "layout multi-column column-span all splits the flow into balanced rows" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; column-rule: 1pt solid #000; }
+      p { margin: 0; }
+      #sp { column-span: all; margin: 5pt 0; height: 20pt; }
+    </style></head><body>
+      <div id="mc"><p>a1<br>a2<br>a3<br>a4</p><h2 id="sp">Span</h2><p>b1<br>b2<br>b3<br>b4</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    let sp = lt_must_id(lo, "sp")
+    // The spanner is as wide as the container and sits below the first row (2 lines)
+    assert lt_approx(sp.rect.w, 210.0, 0.1)
+    assert lt_approx(sp.rect.y, mc.rect.y + 25.0, 0.1)
+    assert lt_approx(mc.rect.h, 20.0 + 5.0 + 20.0 + 5.0 + 20.0, 0.1)
+    let rects: Vec<Rect> = []
+    lt_collect_lines(mc, mut rects)
+    let below = 0u32
+    for r in rects {
+        if r.y > sp.rect.y + 1.0 && lt_approx(r.x, mc.rect.x + 110.0, 0.5) {
+            below = below + 1u32
+        }
+    }
+    assert below == 2u32
+    // One column rule per row; none crosses the spanner
+    let ex = lo.extras[mc.extra_id.to_u64()]
+    assert ex.column_rules.len() == 2u64
+    assert lt_approx(ex.column_rules[0].y, mc.rect.y, 0.1) && lt_approx(ex.column_rules[0].h, 20.0, 0.1)
+    assert lt_approx(ex.column_rules[1].y, sp.rect.y + 25.0, 0.1) && lt_approx(ex.column_rules[1].h, 20.0, 0.1)
+}
+
+test "layout multi-column break-inside avoid stays whole and gap normal is 1em" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; }
+      #mg { width: 212pt; columns: 2; font-size: 9pt; line-height: 10pt; }
+      p { margin: 0; }
+      #av { break-inside: avoid; }
+    </style></head><body>
+      <div id="mc"><div id="av">v1<br>v2<br>v3<br>v4</div><p>t1<br>t2<br>t3<br>t4<br>t5<br>t6</p></div>
+      <div id="mg"><p id="g1">g1</p><p id="g2">g2</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    let av = lt_must_id(lo, "av")
+    // 10 lines: at 5 per column the avoid box would need a break after it
+    // that leaves one t line (an orphan), so the columns grow to 6 lines:
+    // the avoid box whole plus t1 t2 | t3 to t6
+    assert lt_approx(av.rect.x, mc.rect.x, 0.5)
+    assert lt_approx(av.rect.h, 40.0, 0.1)
+    let rects: Vec<Rect> = []
+    lt_collect_lines(mc, mut rects)
+    assert lt_count_lines_at_x(rects.view_of(), mc.rect.x + 110.0) == 4u32
+    assert lt_approx(mc.rect.h, 60.0, 0.1)
+    // column-gap: normal = 1em (9pt = 12px): columns of (212 - 9) / 2 = 101.5pt
+    let mg = lt_must_id(lo, "mg")
+    assert lt_approx(lt_must_id(lo, "g2").rect.x, mg.rect.x + 110.5, 0.5)
+}
+
+test "layout multi-column right-to-left columns start at the right" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      #mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; direction: rtl; }
+      p { margin: 0; }
+    </style></head><body>
+      <div id="mc"><p id="p1">a1<br>a2</p><p id="p2">b1<br>b2</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc = lt_must_id(lo, "mc")
+    assert lt_approx(lt_must_id(lo, "p1").rect.x, mc.rect.x + 110.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "p2").rect.x, mc.rect.x, 0.5)
 }
 
 test "layout wave2 aspect-ratio object-fit contain cover and background-image url" {

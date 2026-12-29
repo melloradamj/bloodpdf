@@ -1449,6 +1449,9 @@ pub struct ComputedStyle {
     pub column_count: u32
     pub column_width: Length
     pub column_rule: BorderSide
+    pub column_span_all: bool
+    pub column_fill_auto: bool
+    pub column_gap_normal: bool
     pub text_overflow: TextOverflow
     pub text_align_last: TextAlignLast
     pub text_decoration_color: Option<Color>
@@ -1597,6 +1600,9 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         column_count: 0
         column_width: Length.auto()
         column_rule: BorderSide.none()
+        column_span_all: false
+        column_fill_auto: false
+        column_gap_normal: true
         text_overflow: TextOverflow.Clip
         text_align_last: TextAlignLast.Auto
         text_decoration_color: .None
@@ -2000,6 +2006,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.justify_self != b.justify_self || a.grid_auto_flow != b.grid_auto_flow
         || a.caption_side != b.caption_side || a.column_count != b.column_count
         || !len_eq(a.column_width, b.column_width) || !border_side_eq(a.column_rule, b.column_rule)
+        || a.column_span_all != b.column_span_all || a.column_fill_auto != b.column_fill_auto
+        || a.column_gap_normal != b.column_gap_normal
         || a.text_overflow != b.text_overflow || a.text_align_last != b.text_align_last
         || a.text_decoration_color != b.text_decoration_color
         || a.text_decoration_style != b.text_decoration_style
@@ -3152,7 +3160,29 @@ pub struct LayoutExtra {
     pub heading_level: u8
     pub heading_text: str
     pub z_index: i32
-    pub column_rule_xs: Vec<f64>
+    // Column rules to paint, one per gap between two columns that hold content:
+    // x is the rule's centre line, y and h its extent (one column row each).
+    pub column_rules: Vec<Rect>
+    // Multi-column containers keep their content as one unfragmented column
+    // (relative to the container's origin at layout time) so pagination can
+    // refragment it when the container does not fit on the page.
+    pub mc_flow: Vec<LayoutBox>
+    pub mc_info: Option<MulticolInfo>
+}
+
+// Column geometry of a multi-column container, for refragmenting across pages.
+pub struct MulticolInfo {
+    pub cols: u64
+    pub col_w: f64
+    pub gap: f64
+    pub content_x: f64
+    pub content_y: f64
+    pub fill_auto: bool
+    // Content height when the container has a definite height, else -1.
+    pub fixed_h: f64
+    pub orphans: u64
+    pub widows: u64
+    pub rtl: bool
 }
 
 pub fn LayoutExtra.empty() -> LayoutExtra {
@@ -3167,7 +3197,9 @@ pub fn LayoutExtra.empty() -> LayoutExtra {
         heading_level: 0u8
         heading_text: ""
         z_index: 0i32
-        column_rule_xs: []
+        column_rules: []
+        mc_flow: []
+        mc_info: .None
     }
 }
 

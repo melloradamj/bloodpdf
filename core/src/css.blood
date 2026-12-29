@@ -4046,10 +4046,10 @@ priv fn css_parse_font_families(raw: str) -> Vec<str> {
 }
 
 priv fn css_parse_break_value(raw: str) -> Option<BreakValue> {
-    match packed_str_idx(";auto;always;page;avoid;avoid-page;left;right;", std.text.ascii_lower_str(raw.trim())) {
+    match packed_str_idx(";auto;always;page;avoid;avoid-page;left;right;avoid-column;", std.text.ascii_lower_str(raw.trim())) {
         0 => .Some(BreakValue.Auto)
         1 | 2 => .Some(BreakValue.Always)
-        3 | 4 => .Some(BreakValue.Avoid)
+        3 | 4 | 7 => .Some(BreakValue.Avoid)
         5 => .Some(BreakValue.Left)
         6 => .Some(BreakValue.Right)
         _ => .None
@@ -5181,7 +5181,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -5497,11 +5497,14 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         86 => { if css_parse_i32(v_lower) is .Some(o) { style.order = o } }
         87 | 88 => {
             let gs = css_parse_pt_list(val, ctx)
-            if gs.len() == 1 { style.row_gap = gs[0]; style.column_gap = gs[0] }
-            else if gs.len() >= 2 { style.row_gap = gs[0]; style.column_gap = gs[1] }
+            if gs.len() == 1 { style.row_gap = gs[0]; style.column_gap = gs[0]; style.column_gap_normal = false }
+            else if gs.len() >= 2 { style.row_gap = gs[0]; style.column_gap = gs[1]; style.column_gap_normal = false }
         }
         89 | 90 => { if css_pt(val, ctx) is .Some(v) { style.row_gap = v } }
-        91 | 92 => { if css_pt(val, ctx) is .Some(v) { style.column_gap = v } }
+        91 | 92 => {
+            if v_lower == "normal" { style.column_gap = 0.0; style.column_gap_normal = true }
+            else if css_pt(val, ctx) is .Some(v) { style.column_gap = v; style.column_gap_normal = false }
+        }
         93 => style.grid_template_columns = css_parse_grid_tracks(val, ctx)
         94 => style.grid_template_rows = css_parse_grid_tracks(val, ctx)
         95 => style.grid_column = css_parse_grid_placement(val)
@@ -5597,6 +5600,9 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         }
         124 => css_set_len(mut style.column_width, val, ctx)
         125 => {
+            // The shorthand resets both longhands; `auto` leaves one at its initial value.
+            style.column_count = 0
+            style.column_width = Length.auto()
             for tok in css_split_ws_tokens(val) {
                 let tl = std.text.ascii_lower_str(tok)
                 if tl == "auto" { continue }
@@ -5645,6 +5651,8 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             }
         }
         151 => { if css_parse_text_shadows(val, style.color, ctx) is .Some(v) { style.text_shadows = v } }
+        152 => match packed_str_idx(";all;none;", v_lower) { 0 => style.column_span_all = true, 1 => style.column_span_all = false, _ => {} }
+        153 => match packed_str_idx(";auto;balance;balance-all;", v_lower) { 0 => style.column_fill_auto = true, 1 | 2 => style.column_fill_auto = false, _ => {} }
         _ => {}
     }
 }

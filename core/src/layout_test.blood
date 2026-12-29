@@ -2758,3 +2758,57 @@ test "layout anonymous flex item text drops its collapsible edge spaces" {
     let lo_b = lt_run_layout("<html><body style=\"margin:0\"><div style=\"display:flex\">flex text<span id=\"s\">S</span></div></body></html>", 500.0, 800.0)
     assert lt_approx(lt_must_id(lo_a, "s").rect.x, lt_must_id(lo_b, "s").rect.x, 0.01)
 }
+
+test "layout before and after of table grid and flex containers are drawn once" {
+    let html = """
+    <html><head><style>body{margin:0;counter-reset:n}
+    .a::before{content:"PreB"}.a::after{content:"PostA"}
+    .f::before{counter-increment:n;content:"Num" counter(n) " "}
+    .d::before{content:attr(data-x)}
+    </style></head><body>
+    <div class="a" style="display:table">tableText</div>
+    <div class="a" style="display:grid;grid-template-columns:100pt 100pt 100pt">gridText</div>
+    <div class="a" style="display:flex">flexText</div>
+    <div class="f" style="display:flex">one</div>
+    <div class="f" style="display:flex">two</div>
+    <div class="d" data-x="FromAttr" style="display:flex">x</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let runs: Vec<TextRun> = []
+    lt_collect_runs(lo.root, lo, mut runs)
+    let pre_ys: Vec<f64> = []
+    let pre_xs: Vec<f64> = []
+    for i in 0..runs.len() {
+        if runs[i].text.contains("PreB") {
+            pre_ys.push(runs[i].y)
+            pre_xs.push(runs[i].x)
+        }
+    }
+    assert pre_ys.len() == 3u64
+    // Table: the ::before shares the anonymous cell line with the text, then the ::after.
+    let tt = lt_run_with(lo, "tableText")
+    assert lt_approx(pre_ys[0], tt.y, 0.5)
+    assert pre_xs[0] <= tt.x
+    // Grid: ::before, text and ::after are three items in three columns.
+    let gt = lt_run_with(lo, "gridText")
+    assert lt_approx(pre_ys[1], gt.y, 0.5)
+    assert lt_approx(gt.x, 100.0, 0.5)
+    // Flex: three items on one line.
+    let ft = lt_run_with(lo, "flexText")
+    assert lt_approx(pre_ys[2], ft.y, 0.5)
+    assert pre_xs[2] < ft.x
+    let post_count: u64 = 0
+    for i in 0..runs.len() {
+        if runs[i].text.contains("PostA") {
+            post_count = post_count + 1u64
+        }
+    }
+    assert post_count == 3u64
+    // The ::before counter-increment runs once per element.
+    assert lt_has_text(lo, "Num1")
+    assert lt_has_text(lo, "Num2")
+    assert !lt_has_text(lo, "Num3")
+    // attr() reads the element the pseudo-element belongs to.
+    assert lt_has_text(lo, "FromAttr")
+}

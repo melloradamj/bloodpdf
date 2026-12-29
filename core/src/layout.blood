@@ -1080,13 +1080,26 @@ priv fn parse_attr_length_pt(dom: DomTree, node_id: u32, name: str) -> Option<f6
     .Some(v * 0.75)
 }
 
+// The element whose attributes attr() reads for a pseudo-element of `node_id`: the parent
+// when `node_id` is the anonymous node hosting a container's pseudo-element.
+priv fn pseudo_origin_node(dom: DomTree, node_id: u32) -> u32 {
+    let idx = node_id.to_u64()
+    if idx < dom.nodes.len() && dom.nodes[idx].kind == NodeKind.Element && dom.nodes[idx].data_len == 0u32 && dom.node_tag_is(node_id, "") {
+        let p = dom.nodes[idx].parent
+        if p != DOM_NONE {
+            return p
+        }
+    }
+    node_id
+}
+
 priv fn eval_pseudo_content_with_state(state: LayoutState, tokens: [ContentToken], node_id: u32) -> str {
     let out = ""
     for i in 0..tokens.len() {
         match tokens[i] {
             ContentToken.Text { value } => out.push(value)
             ContentToken.Attr { name } => {
-                if state.dom.node_get_attr(node_id, name) is .Some(v) {
+                if state.dom.node_get_attr(pseudo_origin_node(state.dom, node_id), name) is .Some(v) {
                     out.push(v)
                 }
             }
@@ -1117,7 +1130,7 @@ priv fn eval_pseudo_content(dom: DomTree, tokens: [ContentToken], node_id: u32) 
         match tokens[i] {
             ContentToken.Text { value } => out.push(value)
             ContentToken.Attr { name } => {
-                if dom.node_get_attr(node_id, name) is .Some(v) {
+                if dom.node_get_attr(pseudo_origin_node(dom, node_id), name) is .Some(v) {
                     out.push(v)
                 }
             }
@@ -1388,7 +1401,16 @@ priv fn measure_text_node_intrinsic(state: LayoutState, fonts: FontRegistry, nod
     measure_text_intrinsic(fonts, txt, state.styled.pool.styles[0])
 }
 
-priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_id: u32, is_before: bool) -> IntrinsicWidths {
+@derive(Copy)
+priv struct PseudoIntrinsic {
+    iw: IntrinsicWidths
+    lead_ws: bool
+    trail_ws: bool
+}
+
+// Widths of a pseudo-element's text without its collapsible edge white space (reported in
+// lead_ws / trail_ws: it only counts when other inline content sits on that side).
+priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_id: u32, is_before: bool) -> PseudoIntrinsic {
     let sid_opt = if is_before {
         state.styled.before_style_id(node_id)
     } else {
@@ -1400,10 +1422,13 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
             // Use the live counters so counter() text has a real width
             // (an empty counter made items too narrow and wrapped early).
             let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
-            return measure_text_intrinsic(fonts, txt, ps)
+            let core = trim_collapsible_edges(txt, ps.white_space)
+            let lead_ws = core.len() < txt.len() && !core.is_empty() && !txt.starts_with(core)
+            let trail_ws = core.len() < txt.len() && !core.is_empty() && !txt.ends_with(core)
+            return PseudoIntrinsic { iw: measure_text_intrinsic(fonts, core, ps), lead_ws, trail_ws }
         }
     }
-    IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
+    PseudoIntrinsic { iw: IntrinsicWidths { min_w: 0.0, max_w: 0.0 }, lead_ws: false, trail_ws: false }
 }
 
 priv fn measure_node_intrinsic(
@@ -1526,7 +1551,8 @@ priv fn measure_node_intrinsic(
     // Collapse leading/trailing ASCII whitespace around inline runs (CSS Text 3)
     let best_min = 0.0
     let best_max = 0.0
-    let before_iw = measure_pseudo_intrinsic(state, fonts, node_id, true)
+    let before_pm = measure_pseudo_intrinsic(state, fonts, node_id, true)
+    let before_iw = before_pm.iw
     let cur_inline_min = before_iw.min_w
     let cur_inline_max = before_iw.max_w
     let has_inline_content = before_iw.max_w > 0.0
@@ -1534,6 +1560,10 @@ priv fn measure_node_intrinsic(
     let preserve_ws = s.white_space == WhiteSpace.Pre
         || s.white_space == WhiteSpace.PreWrap
         || s.white_space == WhiteSpace.BreakSpaces
+    if has_inline_content && before_pm.trail_ws {
+        let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+        pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing) + s.word_spacing
+    }
 
     let cid = state.dom.first_child(node_id)
     while cid != DOM_NONE {
@@ -1605,8 +1635,13 @@ priv fn measure_node_intrinsic(
         cid = state.dom.next_sibling(cid)
     }
 
-    let after_iw = measure_pseudo_intrinsic(state, fonts, node_id, false)
+    let after_pm = measure_pseudo_intrinsic(state, fonts, node_id, false)
+    let after_iw = after_pm.iw
     if after_iw.max_w > 0.0 || after_iw.min_w > 0.0 {
+        if has_inline_content && after_pm.lead_ws && pending_space_w == 0.0 {
+            let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+            pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing) + s.word_spacing
+        }
         if has_inline_content && pending_space_w > 0.0 {
             cur_inline_max = cur_inline_max + pending_space_w
         }
@@ -10158,11 +10193,11 @@ pub fn lazy_table_take_dom_and_styles(
     let ns = std.mem.take(mut lazy.node_style)
     // The streaming parser keeps building on this DOM: give it back without the anonymous
     // wrappers (their links would point past the nodes it keeps).
-    if std.mem.take(mut lazy.anon_undo) is .Some(undo) {
-        anon_fixup_undo(mut dom, mut ns, undo)
-    }
     let bs = std.mem.replace(mut lazy.before_styles, Map.new<u32, u32>())
     let af = std.mem.replace(mut lazy.after_styles, Map.new<u32, u32>())
+    if std.mem.take(mut lazy.anon_undo) is .Some(undo) {
+        anon_fixup_undo(mut dom, mut ns, mut bs, mut af, undo)
+    }
     (move dom, move ns, move bs, move af)
 }
 
@@ -10806,6 +10841,9 @@ priv struct AnonFixupUndo {
     tag_pool_len: u64
     saved_nodes: Vec<(u32, DomNode)>
     saved_styles: Vec<(u32, u32)>
+    // (node, original pseudo style id) of ::before / ::after moved to a host
+    saved_before: Vec<(u32, u32)>
+    saved_after: Vec<(u32, u32)>
 }
 
 // How a child takes part in the runs of one parent: 0 = neutral (no box: comments, white
@@ -10822,6 +10860,7 @@ priv const ANON_CTX_ROW_GROUP: u8 = 2u8
 priv const ANON_CTX_ROW: u8 = 3u8
 priv const ANON_CTX_GRID: u8 = 4u8
 priv const ANON_CTX_FLOW: u8 = 5u8
+priv const ANON_CTX_FLEX: u8 = 6u8
 
 priv fn anon_is_table_internal(d: Display) -> bool {
     d == Display.TableRowGroup
@@ -10850,6 +10889,7 @@ priv fn anon_context_of(d: Display) -> u8 {
         Display.TableRowGroup | Display.TableHeaderGroup | Display.TableFooterGroup => ANON_CTX_ROW_GROUP
         Display.TableRow => ANON_CTX_ROW
         Display.Grid | Display.InlineGrid => ANON_CTX_GRID
+        Display.Flex | Display.InlineFlex => ANON_CTX_FLEX
         Display.Block | Display.FlowRoot | Display.Inline | Display.InlineBlock | Display.ListItem => ANON_CTX_FLOW
         Display.TableCell | Display.TableCaption => ANON_CTX_FLOW
         _ => ANON_CTX_NONE
@@ -10980,6 +11020,91 @@ priv fn anon_wrap_run(
     w
 }
 
+// Table, row group, row, grid and flex layout lay out child nodes only, so a ::before or
+// ::after of such a container would be lost. Chrome makes it a child box like any other:
+// inline content of the table's anonymous cell, or a grid / flex item of its own. Here it
+// moves to a new anonymous child node (first or last) that carries it as its own pseudo-
+// element: inline in a table part (so it shares the anonymous cell with the text next to
+// it), a block in a grid or flex container. The container keeps a display:none copy, as
+// the map cannot drop a key.
+priv fn anon_host_pseudo(
+    mut dom: DomTree,
+    mut styled: StyledTree,
+    mut undo: AnonFixupUndo,
+    mut style_cache: Map<u64, u32>,
+    anon_tag: u16,
+    parent: u32,
+    ctx: u8,
+    is_before: bool,
+) -> () {
+    let ps_opt = if is_before { styled.before_style_id(parent) } else { styled.after_style_id(parent) }
+    let .Some(ps_sid) = ps_opt else {
+        return
+    }
+    let ps = styled.pool.styles[ps_sid.to_u64()].clone()
+    if !ps.has_content || ps.display == Display.None || ps.position == Position.Absolute || ps.position == Position.Fixed {
+        return
+    }
+    let block_level = ps.display == Display.Block
+        || ps.display == Display.ListItem
+        || ps.display == Display.FlowRoot
+        || ps.display == Display.Table
+        || ps.display == Display.Flex
+        || ps.display == Display.Grid
+    let disp = if ctx == ANON_CTX_GRID || ctx == ANON_CTX_FLEX || block_level { Display.Block } else { Display.Inline }
+    let psid = styled.node_style_id(parent)
+    let key = (psid.to_u64() << 8u64) | anon_display_code(disp)
+    let hsid = if style_cache.lookup(key) is .Some(v) {
+        v
+    } else {
+        let st = css_anonymous_box_style(styled.pool.styles[psid.to_u64()], disp)
+        let v = styled.pool.intern(move st)
+        style_cache.insert(key, v)
+        v
+    }
+    let h = dom.nodes.len().to_u32()
+    let first = dom.nodes[parent.to_u64()].first_child
+    dom.nodes.push(DomNode {
+        parent
+        first_child: DOM_NONE
+        next_sibling: if is_before { first } else { DOM_NONE }
+        data_start: 0u32
+        data_len: 0u32
+        tag_id: anon_tag
+        kind: NodeKind.Element
+        is_svg: false
+    })
+    styled.node_style.push(hsid)
+    if is_before || first == DOM_NONE {
+        anon_save_node(mut undo, dom, parent)
+        dom.nodes[parent.to_u64()].first_child = h
+    } else {
+        let last = first
+        while dom.nodes[last.to_u64()].next_sibling != DOM_NONE {
+            last = dom.nodes[last.to_u64()].next_sibling
+        }
+        anon_save_node(mut undo, dom, last)
+        dom.nodes[last.to_u64()].next_sibling = h
+    }
+    let dead = ps.clone()
+    dead.display = Display.None
+    let dead_sid = styled.pool.intern(move dead)
+    if is_before {
+        styled.before_styles.insert(h, ps_sid)
+        styled.before_styles.insert(parent, dead_sid)
+    } else {
+        styled.after_styles.insert(h, ps_sid)
+        styled.after_styles.insert(parent, dead_sid)
+    }
+    if parent.to_u64() < undo.nodes_len {
+        if is_before {
+            undo.saved_before.push((parent, ps_sid))
+        } else {
+            undo.saved_after.push((parent, ps_sid))
+        }
+    }
+}
+
 priv fn anon_display_code(d: Display) -> u64 {
     match d {
         Display.Table => 1u64
@@ -11006,7 +11131,7 @@ priv fn anon_fix_children(
     }
     let pd = styled.pool.styles[styled.node_style_id(parent).to_u64()].display
     let ctx = anon_context_of(pd)
-    if ctx == ANON_CTX_NONE {
+    if ctx == ANON_CTX_NONE || ctx == ANON_CTX_FLEX {
         return false
     }
     let wrap_disp = match ctx {
@@ -11056,33 +11181,81 @@ priv fn anon_fixup_dom(mut dom: DomTree, mut styled: StyledTree, first_parent: u
         tag_pool_len: dom.tag_pool.len()
         saved_nodes: []
         saved_styles: []
+        saved_before: []
+        saved_after: []
     }
     let style_cache = Map.new<u64, u32>()
+    let has_pseudos = !styled.before_styles.is_empty() || !styled.after_styles.is_empty()
     let anon_tag: u16 = 0u16
     let tag_ready = false
     let i: u64 = first_parent
     while i < dom.nodes.len() {
         let n = dom.nodes[i]
-        if n.kind == NodeKind.Element && n.first_child != DOM_NONE && !n.is_svg {
-            if !tag_ready {
-                // The anonymous wrappers carry the empty tag name (the parser interns "" first).
-                if dom.tag_pool.is_empty() || !dom.tag_pool[0].is_empty() {
-                    anon_tag = dom.tag_pool.len().to_u16()
-                    dom.tag_pool.push("")
+        if n.kind == NodeKind.Element && !n.is_svg {
+            let id = i.to_u32()
+            let ctx = anon_context_of(styled.pool.styles[styled.node_style_id(id).to_u64()].display)
+            let host = has_pseudos
+                && ctx != ANON_CTX_NONE
+                && ctx != ANON_CTX_FLOW
+                && (styled.before_styles.contains(id) || styled.after_styles.contains(id))
+            if host || (n.first_child != DOM_NONE && ctx != ANON_CTX_NONE && ctx != ANON_CTX_FLEX) {
+                if !tag_ready {
+                    // The anonymous nodes carry the empty tag name (the parser interns "" first).
+                    if dom.tag_pool.is_empty() || !dom.tag_pool[0].is_empty() {
+                        anon_tag = dom.tag_pool.len().to_u16()
+                        dom.tag_pool.push("")
+                    }
+                    while styled.node_style.len() < dom.nodes.len() {
+                        styled.node_style.push(0u32)
+                    }
+                    tag_ready = true
                 }
-                while styled.node_style.len() < dom.nodes.len() {
-                    styled.node_style.push(0u32)
+                if host {
+                    // Hosted before the children are wrapped, so a table's ::before and
+                    // ::after join the anonymous row and cell of the text next to them.
+                    anon_host_pseudo(mut dom, mut styled, mut undo, mut style_cache, anon_tag, id, ctx, true)
+                    anon_host_pseudo(mut dom, mut styled, mut undo, mut style_cache, anon_tag, id, ctx, false)
                 }
-                tag_ready = true
+                let _ = anon_fix_children(mut dom, mut styled, mut undo, mut style_cache, anon_tag, id)
             }
-            let _ = anon_fix_children(mut dom, mut styled, mut undo, mut style_cache, anon_tag, i.to_u32())
         }
         i = i + 1u64
     }
     undo
 }
 
-priv fn anon_fixup_undo(mut dom: DomTree, mut node_style: Vec<u32>, undo: AnonFixupUndo) -> () {
+// Keeps only the entries of `m` for nodes below `nodes_len`.
+priv fn anon_drop_pseudo_keys(m: Map<u32, u32>, nodes_len: u64) -> Map<u32, u32> {
+    let out = Map.new<u32, u32>()
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    for k in 0..ks.len() {
+        if ks[k].to_u64() < nodes_len {
+            out.insert(ks[k], vs[k])
+        }
+    }
+    out
+}
+
+priv fn anon_fixup_undo(
+    mut dom: DomTree,
+    mut node_style: Vec<u32>,
+    mut before_styles: Map<u32, u32>,
+    mut after_styles: Map<u32, u32>,
+    undo: AnonFixupUndo,
+) -> () {
+    if !undo.saved_before.is_empty() || !undo.saved_after.is_empty() {
+        for pi in 0..undo.saved_before.len() {
+            let (id, sid) = undo.saved_before[pi]
+            before_styles.insert(id, sid)
+        }
+        for pi in 0..undo.saved_after.len() {
+            let (id, sid) = undo.saved_after[pi]
+            after_styles.insert(id, sid)
+        }
+        before_styles = anon_drop_pseudo_keys(before_styles, undo.nodes_len)
+        after_styles = anon_drop_pseudo_keys(after_styles, undo.nodes_len)
+    }
     let k = undo.saved_nodes.len()
     while k > 0u64 {
         k = k - 1u64

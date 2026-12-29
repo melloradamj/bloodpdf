@@ -320,7 +320,8 @@ test "engine draws text in anonymous table boxes around a long streamed table" {
     opts.compress = false
     for n in [20u64, 300u64] {
         let sb = std.bytes.Bytes.new()
-        sb.push_str("<html><body><div style=\"display:table\">ANONBEFORE</div>")
+        sb.push_str("<html><head><style>.p::before{content:\"PSEUDO\" attr(data-k)}</style></head><body>")
+        sb.push_str("<div style=\"display:table\">ANONBEFORE</div><div class=\"p\" data-k=\"FLEXBEFORE\" style=\"display:flex\">x</div>")
         sb.push_str("<div><span style=\"display:table-cell\">STRAYCELL</span></div>")
         sb.push_str("<table><tbody>")
         for i in 1..(n + 1u64) {
@@ -329,7 +330,7 @@ test "engine draws text in anonymous table boxes around a long streamed table" {
             sb.push_str("</td><td>V</td></tr>")
         }
         sb.push_str("</tbody></table><div style=\"display:table\">ANONAFTER</div>")
-        sb.push_str("<div style=\"display:grid\">GRIDAFTER</div><p>TAILMARKER</p></body></html>")
+        sb.push_str("<div style=\"display:grid\">GRIDAFTER</div><div class=\"p\" data-k=\"GRIDAFTER2\" style=\"display:grid\">y</div><p>TAILMARKER</p></body></html>")
         let html = sb.to_str()?
         let res = render_html_to_pdf(html, opts)
         let bytes = res.pdf_bytes.view_of()
@@ -337,6 +338,8 @@ test "engine draws text in anonymous table boxes around a long streamed table" {
         assert engine_test_bytes_contains_ascii(bytes, "STRAYCELL")
         assert engine_test_bytes_contains_ascii(bytes, "ANONAFTER")
         assert engine_test_bytes_contains_ascii(bytes, "GRIDAFTER")
+        assert engine_test_bytes_contains_ascii(bytes, "PSEUDOFLEXBEFORE")
+        assert engine_test_bytes_contains_ascii(bytes, "PSEUDOGRIDAFTER2")
         assert engine_test_bytes_contains_ascii(bytes, "TAILMARKER")
         let last = std.bytes.Bytes.new()
         last.push_str("(R")

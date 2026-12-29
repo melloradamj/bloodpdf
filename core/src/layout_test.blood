@@ -3708,3 +3708,20 @@ test "layout rtl overflowing line is start aligned and its ellipsis goes on the 
     // The first word (logically) is still whole at the right edge
     assert lt_run_x_with(e, lo, "אאאא") is .Some(_)
 }
+
+test "layout width 100 percent table rows stay inside the table with border-spacing" {
+    let html = """
+    <html><head><style>body { margin: 0; } table { width: 100%; border-spacing: 4pt; }</style></head><body>
+      <table id="t"><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>cell one</td><td>right end</td></tr></tbody></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "t").rect.w, 400.0, 0.01)
+    let doc_w = document_overflow_right(lo.root, lo.style_pool, lo.edge_pool, lo.run_pool)
+    assert doc_w <= 400.01
+    // Tables are box-sizing: border-box (Chrome's UA style), also <table width=100% border=1>;
+    // an author box-sizing still applies
+    let lo2 = lt_run_layout("<html><body style=\"margin:0\"><table id=\"t2\" width=\"100%\" border=\"1\" style=\"border-width:6pt\"><tr><td>x</td></tr></table><table id=\"t3\" style=\"width:100pt;border:6pt solid;box-sizing:content-box\"><tr><td>x</td></tr></table></body></html>", 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo2, "t2").rect.w, 400.0, 0.01)
+    assert lt_approx(lt_must_id(lo2, "t3").rect.w, 112.0, 0.01)
+}

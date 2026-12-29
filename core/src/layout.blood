@@ -10376,7 +10376,10 @@ priv fn layout_table_box_impl(
             tbl_bb,
             tbl_bl,
             tbl_br,
-            final_cw,
+            // Row groups and rows start at the first column, inside the outer border-spacing, so they
+            // span the content width less the spacing on both sides (they passed the table's right
+            // edge by one spacing, and a width:100% table made the page look too wide to print)
+            std.f64.max(0.0, final_cw - 2.0 * spacing_h),
             avail_h,
             href,
         )

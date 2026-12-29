@@ -1850,10 +1850,10 @@ test "layout wave2 typography wbr small-caps text-overflow ellipsis text-align-l
     }
     assert saw_scaled
 
-    // text-overflow: ellipsis truncates with "..."
+    // text-overflow: ellipsis truncates with U+2026 (the font has the glyph), like Blink
     let ell_texts: Vec<str> = []
     lt_collect_texts(lt_must_id(lo, "ell-box"), lo, mut ell_texts)
-    assert !ell_texts.is_empty() && ell_texts[0].ends_with("...")
+    assert !ell_texts.is_empty() && ell_texts[0].ends_with("\u{2026}")
 
     // Turkish lang="tr" uppercase i->İ and lowercase I->ı
     let up_texts: Vec<str> = []
@@ -3001,4 +3001,48 @@ test "layout inline grid and column flex shrink to their content" {
     let qz = lt_run_with(lo, "qz")
     assert lt_approx(lt_must_id(lo, "h").rect.w, wide.width + 6.0 + qz.width, 1.0)
     assert lt_approx(lt_must_id(lo, "f").rect.w, lt_run_with(lo, "bottomword").width, 1.0)
+}
+
+test "layout capitalize keeps the word open across inline elements" {
+    let html = """
+    <html><body><p id="p" style="text-transform: capitalize"><span>foo</span><b>bar</b> <i>x.</i><span>y</span></p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let texts: Vec<str> = []
+    lt_collect_texts(lt_must_id(lo, "p"), lo, mut texts)
+    let all = ""
+    for t in texts { all.push(t) }
+    assert all.contains("Foo") && all.contains("bar") && !all.contains("Bar")
+    assert all.contains("X.") && all.contains("Y")
+}
+
+test "layout text-overflow ellipsis keeps every character that fits before U+2026" {
+    // Helvetica 10pt: V 6.67 e 5.56 r 3.33 y 5.0, ellipsis 10.0 -> 30pt for the text in 40pt
+    let html = """
+    <html><body><div id="e" style="width: 40pt; font: 10pt Helvetica; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Veryyyyyyy</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let texts: Vec<str> = []
+    lt_collect_texts(lt_must_id(lo, "e"), lo, mut texts)
+    assert texts.len() == 1u64
+    assert texts[0] == "Veryy\u{2026}"
+}
+
+priv fn lt_runs_width(b: LayoutBox, lo: LayoutOutput) -> f64 {
+    let w = 0.0
+    for r in lt_runs(b, lo) { w = w + r.width }
+    for c in b.children { w = w + lt_runs_width(c, lo) }
+    w
+}
+
+test "layout word-spacing widens spaces in measured and drawn runs" {
+    let html = """
+    <html><body style="font: 10pt Helvetica"><p id="a">aa bb cc dd</p><p id="b" style="word-spacing: 5pt">aa bb cc dd</p><div id="c" style="display: inline-block; word-spacing: 5pt">aa bb</div><div id="d" style="display: inline-block">aa bb</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let wa = lt_runs_width(lt_must_id(lo, "a"), lo)
+    let wb = lt_runs_width(lt_must_id(lo, "b"), lo)
+    assert std.f64.abs(wb - wa - 15.0) < 0.01
+    // shrink-to-fit (intrinsic) width includes it too
+    assert std.f64.abs(lt_must_id(lo, "c").rect.w - lt_must_id(lo, "d").rect.w - 5.0) < 0.01
 }

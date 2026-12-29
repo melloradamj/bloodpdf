@@ -1045,3 +1045,29 @@ test "engine gh6 soft hyphen pdf output unbroken vs narrow broken" {
 
 
 
+
+test "engine small-caps keeps the source letters in the text layer and text-shadow draws paths" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: "SynthSc", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let opts = RenderOptions.default()
+    opts.compress = false
+    // small-caps: "v" is drawn as a small "V" but copies as "v" (/ActualText <FEFF0076>)
+    let sc = render_html_to_pdf_with_registries("<p style=\"font-family: 'SynthSc'; font-variant: small-caps\">Av</p>", opts.clone(), mut fonts, mut imgs)
+    assert engine_test_bytes_contains_ascii(sc.pdf_bytes.view_of(), "/ActualText <FEFF0076>")
+
+    // text-shadow on an embedded font: a red filled glyph outline (path, not text) behind the text
+    fonts.reset_render_state()
+    let sh = render_html_to_pdf_with_registries("<p style=\"font-family: 'SynthSc'; text-shadow: 2px 2px 0 red\">AV</p>", opts.clone(), mut fonts, mut imgs)
+    let b = sh.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "1 0 0 rg")
+    assert engine_test_bytes_contains_ascii(b, " cm\n")
+    assert engine_test_count_ascii(b, " TJ") + engine_test_count_ascii(b, " Tj") == 1u32
+
+    // Standard-14 text: the shadow copy is text, marked so text extraction skips it
+    let s14 = render_html_to_pdf("<p style=\"font-family: Helvetica; text-shadow: 1px 1px 0 #00f\">Hi</p>", opts)
+    assert engine_test_bytes_contains_ascii(s14.pdf_bytes.view_of(), "/Artifact BMC\n/Span << /ActualText () >> BDC")
+    assert engine_test_bytes_contains_ascii(s14.pdf_bytes.view_of(), "0 0 1 rg")
+}

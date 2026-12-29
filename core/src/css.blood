@@ -4057,6 +4057,45 @@ priv fn css_parse_box_shadows(raw: str, current_color: Color, ctx: CssEvalCtx) -
     out
 }
 
+// text-shadow: none | [ <color>? <offset-x> <offset-y> <blur-radius>? ]#  (color defaults to
+// currentColor). An invalid list leaves the declaration ignored (.None).
+priv fn css_parse_text_shadows(raw: str, current_color: Color, ctx: CssEvalCtx) -> Option<Vec<BoxShadow>> {
+    let out: Vec<BoxShadow> = []
+    let t = raw.trim()
+    if std.text.ascii_lower_str(t) == "none" {
+        return .Some(out)
+    }
+    if t.is_empty() {
+        return .None
+    }
+    for item in css_split_top_level(t, ',') {
+        let lens: Vec<f64> = []
+        let color = current_color
+        let ok = true
+        for tok in css_split_ws_tokens(item) {
+            if parse_length_value(tok, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(l) {
+                if l.kind == LengthKind.Pt { lens.push(l.value) } else { ok = false }
+            } else if css_parse_color_with_current(tok, current_color) is .Some(c) {
+                color = c
+            } else {
+                ok = false
+            }
+        }
+        if !ok || lens.len() < 2 || lens.len() > 3 || (lens.len() == 3 && lens[2] < 0.0) {
+            return .None
+        }
+        out.push(BoxShadow {
+            offset_x: lens[0]
+            offset_y: lens[1]
+            blur: if lens.len() == 3 { lens[2] } else { 0.0 }
+            spread: 0.0
+            color
+            inset: false
+        })
+    }
+    .Some(out)
+}
+
 priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
     let ops: Vec<TransformOp> = []
     let t = raw.trim()
@@ -4144,12 +4183,30 @@ priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
     ops
 }
 
+// font-variant / font-variant-caps: the caps part. Petite caps are synthesized like small caps
+// (Blink does so for fonts without `pcap`); other font-variant keywords leave caps normal.
+priv fn css_parse_font_variant_caps(v_lower: str) -> Option<FontVariant> {
+    let out: Option<FontVariant> = .None
+    for tok in css_split_ws_tokens(v_lower) {
+        match packed_str_idx(";small-caps;petite-caps;all-small-caps;all-petite-caps;normal;none;", tok) {
+            0 | 1 => out = .Some(FontVariant.SmallCaps)
+            2 | 3 => out = .Some(FontVariant.AllSmallCaps)
+            4 | 5 => out = .Some(FontVariant.Normal)
+            _ => {
+                if out.is_none() { out = .Some(FontVariant.Normal) }
+            }
+        }
+    }
+    out
+}
+
 priv fn css_apply_font_shorthand(mut style: ComputedStyle, raw: str, ctx: CssEvalCtx) {
     let toks = css_split_ws_tokens(raw)
     if toks.is_empty() {
         return
     }
     let size_idx: Option<u64> = .None
+    let small_caps = false
     for i in 0..toks.len() {
         let tok = toks[i].clone()
         let tl = std.text.ascii_lower_str(tok)
@@ -4162,6 +4219,10 @@ priv fn css_apply_font_shorthand(mut style: ComputedStyle, raw: str, ctx: CssEva
             continue
         }
         if tl == "normal" {
+            continue
+        }
+        if tl == "small-caps" {
+            small_caps = true
             continue
         }
         if packed_str_has(";bold;bolder;lighter;100;200;300;400;500;600;700;800;900;", tl) {
@@ -4184,6 +4245,8 @@ priv fn css_apply_font_shorthand(mut style: ComputedStyle, raw: str, ctx: CssEva
         }
     }
     if size_idx is .Some(si) {
+        // the shorthand resets font-variant (only `small-caps` is allowed in it)
+        style.font_variant = if small_caps { FontVariant.SmallCaps } else { FontVariant.Normal }
         if si + 1 < toks.len() {
             let fam_buf = std.bytes.Bytes.new()
             for j in (si + 1)..toks.len() {
@@ -4564,10 +4627,10 @@ priv fn css_parse_text_decoration_style(v_lower: str) -> Option<TextDecorationSt
 }
 
 priv fn css_prop_is_inherited(prop: str) -> bool {
-    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;", prop)
+    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;"
 
 priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_parent: bool, prop: str) -> bool {
     let pid = packed_str_idx(CSS_COPY_PROPS, prop)
@@ -4605,7 +4668,7 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         30 => dst.font_variant = src.font_variant
         31 => { dst.line_height = src.line_height; dst.line_height_is_mult = src.line_height_is_mult; dst.line_height_is_normal = src.line_height_is_normal }
         32 => dst.letter_spacing = src.letter_spacing
-        33 => dst.word_spacing = src.word_spacing
+        33 => { dst.word_spacing = src.word_spacing; dst.word_spacing_pct = src.word_spacing_pct }
         34 => dst.text_align = src.text_align
         35 => dst.text_align_last = src.text_align_last
         36 => dst.text_transform = src.text_transform
@@ -4628,6 +4691,7 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         54 => dst.page_name = src.page_name.clone()
         55 => dst.list_style_type = src.list_style_type
         56 => dst.list_style_inside = src.list_style_inside
+        57 => dst.text_shadows = src.text_shadows.clone()
         _ => return false
     }
     true
@@ -4860,7 +4924,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -4998,8 +5062,11 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             else if css_pt(val, ctx) is .Some(v) { style.letter_spacing = v }
         }
         51 => {
-            if v_lower == "normal" { style.word_spacing = 0.0 }
-            else if css_pt(val, ctx) is .Some(v) { style.word_spacing = v }
+            if v_lower == "normal" { style.word_spacing = 0.0; style.word_spacing_pct = 0.0 }
+            else if css_len(val, ctx) is .Some(l) {
+                if l.kind == LengthKind.Pt { style.word_spacing = l.value; style.word_spacing_pct = 0.0 }
+                else if l.kind == LengthKind.Percent { style.word_spacing_pct = l.pct; style.word_spacing = l.pct / 100.0 * style.font_size }
+            }
         }
         52 => {
             style.text_align = match packed_str_idx(";left;start;center;right;end;justify;inherit;", v_lower) {
@@ -5081,7 +5148,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 _ => style.text_align_last
             }
         }
-        65 | 66 => match packed_str_idx(";small-caps;all-small-caps;normal;", v_lower) { 0 | 1 => style.font_variant = FontVariant.SmallCaps, 2 => style.font_variant = FontVariant.Normal, _ => {} }
+        65 | 66 => { if css_parse_font_variant_caps(v_lower) is .Some(fv) { style.font_variant = fv } }
         67 => match packed_str_idx(";rtl;ltr;", v_lower) {
             0 => { style.direction = Direction.Rtl; style.dir_auto = false }
             1 => { style.direction = Direction.Ltr; style.dir_auto = false }
@@ -5315,6 +5382,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 style.justify_content = css_parse_justify_content_kw(j, style.justify_content)
             }
         }
+        151 => { if css_parse_text_shadows(val, style.color, ctx) is .Some(v) { style.text_shadows = v } }
         _ => {}
     }
 }
@@ -5550,6 +5618,10 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.line_height_is_normal = parent.line_height_is_normal
     s.letter_spacing = parent.letter_spacing
     s.word_spacing = parent.word_spacing
+    s.word_spacing_pct = parent.word_spacing_pct
+    if !parent.text_shadows.is_empty() {
+        s.text_shadows = parent.text_shadows.clone()
+    }
     s.text_align = parent.text_align
     s.text_align_last = parent.text_align_last
     s.text_transform = parent.text_transform
@@ -5723,6 +5795,10 @@ priv fn css_apply_matched_list(
         } else {
             css_apply_declaration(mut style, parent, p, val, ctx)
         }
+    }
+    // A percentage word-spacing (own or inherited) follows this element's font-size, like Blink.
+    if style.word_spacing_pct != 0.0 {
+        style.word_spacing = style.word_spacing_pct / 100.0 * style.font_size
     }
     defined_custom_props
 }

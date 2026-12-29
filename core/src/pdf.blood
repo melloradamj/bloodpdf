@@ -1919,6 +1919,9 @@ priv fn emit_text_run(
     if run.text.is_empty() && run.gids.is_empty() {
         return
     }
+    if !run.shadows.is_empty() {
+        emit_text_shadows(mut w, mut tr, mut s, mut st, run, page_h, fonts, tt_end_id)
+    }
     let has_alpha = run.color.a < 255
     let has_actual_text = run.actual_text && !run.text.is_empty()
     let isolated = has_alpha || has_actual_text
@@ -2108,6 +2111,84 @@ priv fn emit_text_run(
             st.font_size = run.font_size
         }
     }
+}
+
+// text-shadow for runs that paginate could not draw as glyph outlines (Standard-14 fonts, see
+// push_text_shadow_paths): copies of the run's glyphs in the shadow colour, offset, drawn
+// before the text (the list's last shadow first, so the first one ends on top).
+// PDF has no blur filter: a blurred shadow is approximated by a centre copy plus rings of
+// fainter copies spread over the blur radius (Gaussian sigma = blur / 2), which gives the
+// soft halo at the right offset, size and colour.
+// The copies are an /Artifact marked-content sequence with an empty /ActualText, so text
+// extraction (copy and paste, search) sees the text once, not once per shadow.
+priv fn emit_text_shadows(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    mut s: std.bytes.Bytes,
+    mut st: PdfStreamState,
+    run: TextRun,
+    page_h: f64,
+    fonts: [PdfFontResource],
+    tt_end_id: u32,
+) -> () {
+    end_text_if_open(mut st, mut s)
+    s.push_str("/Artifact BMC\n/Span << /ActualText () >> BDC\n")
+    let n = run.shadows.len()
+    for ri in 0..n {
+        let sh = run.shadows[n - 1 - ri]
+        if sh.color.is_transparent() {
+            continue
+        }
+        let sigma = sh.blur * 0.5
+        // rings of copies: none for a sharp shadow, one ring up to 3pt blur, two beyond
+        let rings: u64 = if sigma < 0.3 { 0u64 } else if sh.blur <= 3.0 { 1u64 } else { 2u64 }
+        let n_copies = 1u64 + 8u64 * rings
+        let base_a = sh.color.alpha_f64()
+        // A Gaussian blur leaves a glyph stroke of width w at peak erf(w / (2*sqrt(2)*sigma));
+        // about 1 + 2 * rings copies overlap on a stroke, so each copy gets the alpha that
+        // composites to that peak. Strokes are taken as 9% of the font size (regular text).
+        let copy_a = if rings == 0u64 {
+            base_a
+        } else {
+            let stroke = run.font_size * 0.09
+            let peak = base_a * shadow_erf(stroke / (2.8284271247 * sigma))
+            let overlap = (1u64 + 2u64 * rings).to_f64()
+            1.0 - std.f64.pow(1.0 - std.f64.clamp(peak, 0.0, 0.999), 1.0 / overlap)
+        }
+        for ci in 0..n_copies {
+            let zero: f64 = 0.0
+            let (ox, oy) = if ci == 0u64 {
+                (zero, zero)
+            } else {
+                let ring = (ci - 1u64) / 8u64
+                let k = ((ci - 1u64) % 8u64).to_f64()
+                let rad = sigma * (if ring == 0u64 { 0.85 } else { 1.9 })
+                let ang = k * 0.7853981633974483 + (if ring == 0u64 { 0.0 } else { 0.39269908169872414 })
+                (rad * std.f64.cos(ang), rad * std.f64.sin(ang))
+            }
+            let a8 = std.f64.clamp(copy_a * 255.0 + 0.5, 1.0, 255.0)
+            let copy = TextRun {
+                x: run.x + sh.offset_x + ox
+                y: run.y + sh.offset_y + oy
+                font_id: run.font_id
+                font_size: run.font_size
+                color: Color.rgba(sh.color.r, sh.color.g, sh.color.b, a8.to_u8())
+                text: run.text.clone()
+                gids: run.gids.clone()
+                letter_spacing: run.letter_spacing
+                word_spacing: run.word_spacing
+                width: run.width
+                kerns: run.kerns.clone()
+                snap_y: run.snap_y
+                actual_text: false
+                y_offsets: run.y_offsets.clone()
+                pos_marks: run.pos_marks
+            }
+            emit_text_run(mut w, mut tr, mut s, mut st, copy, page_h, fonts, tt_end_id)
+        }
+    }
+    end_text_if_open(mut st, mut s)
+    s.push_str("EMC\nEMC\n")
 }
 
 priv fn emit_vector_path(
@@ -2652,6 +2733,7 @@ pub fn PageStreamEncoder.emit_pool_run_fast(
         || fid < 14u32
         || fid >= enc.tt_end_id
         || (rs.flags & COMPACT_RUN_FLAG_ACTUAL_TEXT) != 0u16
+        || (rs.flags & COMPACT_RUN_FLAG_SHADOW) != 0u16
         || has_legacy_y
         || rs.spacing_idx != 0u16
     {

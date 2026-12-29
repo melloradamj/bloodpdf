@@ -786,13 +786,15 @@ priv fn transform_text_locale(raw: str, transform: TextTransform, lang: str) -> 
     if transform == TextTransform.None || raw.is_empty() {
         return raw.clone()
     }
+    if transform == TextTransform.Capitalize {
+        return capitalize_text_after(raw, "")
+    }
     let turkic = is_turkic_lang(lang)
     if !turkic && !raw.contains("ß") {
         return transform_text(raw, transform)
     }
     let cps = decode_utf8_codepoints(raw)
     let out: Vec<u32> = Vec.with_capacity<u32>(cps.len())
-    let cap_next = true
     for i in 0..cps.len() {
         let cp = cps[i]
         match transform {
@@ -821,26 +823,7 @@ priv fn transform_text_locale(raw: str, transform: TextTransform, lang: str) -> 
                     for k in 0..lcps.len() { out.push(lcps[k]) }
                 }
             }
-            TextTransform.Capitalize => {
-                let is_sep = cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 45u32
-                if is_sep {
-                    out.push(cp)
-                    cap_next = true
-                } else if cap_next {
-                    cap_next = false
-                    if turkic && cp == 0x0069u32 {
-                        out.push(0x0130u32)
-                    } else if turkic && cp == 0x0131u32 {
-                        out.push(0x0049u32)
-                    } else {
-                        let s1 = transform_text(encode_utf8_codepoints([cp]), TextTransform.Uppercase)
-                        let ucps = decode_utf8_codepoints(s1)
-                        for k in 0..ucps.len() { out.push(ucps[k]) }
-                    }
-                } else {
-                    out.push(cp)
-                }
-            }
+            TextTransform.Capitalize => out.push(cp) // handled above
             TextTransform.None => out.push(cp)
         }
     }
@@ -1303,10 +1286,14 @@ priv fn measure_text_with_fallback(
     s: ComputedStyle,
     text: str,
 ) -> f64 {
+    let ws_extra = text_word_spacing_total(text, s.word_spacing)
     if fonts.text_all_in_font(primary_fid, text) {
-        return fonts.measure_text(primary_fid, text, s.font_size, s.letter_spacing)
+        if s.font_variant != FontVariant.Normal {
+            return measure_small_caps_text(fonts, primary_fid, s, text) + ws_extra
+        }
+        return fonts.measure_text(primary_fid, text, s.font_size, s.letter_spacing) + ws_extra
     }
-    let total = 0.0
+    let total = ws_extra
     let n = text.len()
     let i: u64 = 0
     while i < n {
@@ -2364,7 +2351,7 @@ priv fn layout_form_control(
                 let raw_run = fonts.shape_run(font_id, label, font_size, text_col, border.left + fp.left, (bh + ascent - descent) * 0.5, sel_ls, 0.0)
                 let max_label_w = std.f64.max(8.0, inner_w - fp.left - 11.0)
                 let final_run = if raw_run.width > max_label_w + 0.5 {
-                    truncate_run_with_ellipsis(mut fonts, move raw_run, max_label_w)
+                    truncate_run_with_ellipsis(mut fonts, move raw_run, max_label_w, 0.0)
                 } else { raw_run }
                 r_start = state.runs.push_text_run(final_run)
                 r_len = 1u16
@@ -2448,6 +2435,8 @@ priv struct InlineTextProps {
     text_overline: bool
     word_break_all: bool
     overflow_wrap_break: bool
+    // style whose text-shadow list the text draws (STYLE_NONE: no shadow)
+    shadow_sid: u32
 }
 
 priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
@@ -2464,6 +2453,7 @@ priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
         text_overline: s.text_overline
         word_break_all: s.word_break_all
         overflow_wrap_break: s.overflow_wrap_break
+        shadow_sid: STYLE_NONE
     }
 }
 
@@ -2490,6 +2480,9 @@ priv struct InlineAtom {
     span_pad_right: f64
     span_pad_top: f64
     span_pad_bottom: f64
+    // the source text when a Word draws other characters (synthesized small caps draw
+    // capitals for lowercase letters); goes to the PDF text layer as /ActualText
+    actual_text: str = ""
 }
 
 priv fn inline_has_chrome(s: ComputedStyle) -> bool {
@@ -2501,6 +2494,66 @@ priv fn inline_has_chrome(s: ComputedStyle) -> bool {
         || border_side_w(s.border_left) > 0.0
         || s.padding_left.resolve(0.0) > 0.0
         || s.padding_right.resolve(0.0) > 0.0
+}
+
+// Width of synthesized small caps (as push_small_caps_word_atoms lays them out).
+priv fn measure_small_caps_text(fonts: FontRegistry, font_id: u32, s: ComputedStyle, text: str) -> f64 {
+    let all_caps = s.font_variant == FontVariant.AllSmallCaps
+    let cps = decode_utf8_codepoints(text)
+    let n = cps.len()
+    let total = 0.0
+    let i: u64 = 0
+    while i < n {
+        let is_low = all_caps || is_small_caps_lowercase_cp(cps[i])
+        let seg: Vec<u32> = [cps[i]]
+        i = i + 1u64
+        while i < n {
+            let l2 = all_caps || is_small_caps_lowercase_cp(cps[i])
+            if l2 != is_low { break }
+            seg.push(cps[i])
+            i = i + 1u64
+        }
+        let raw_seg = encode_utf8_codepoints(seg)
+        if is_low {
+            total = total + fonts.measure_text(font_id, transform_text_locale(raw_seg, TextTransform.Uppercase, s.lang), blink_small_caps_size_pt(s.font_size), s.letter_spacing)
+        } else {
+            total = total + fonts.measure_text(font_id, raw_seg, s.font_size, s.letter_spacing)
+        }
+    }
+    total
+}
+
+// `word-spacing` on every word separator (U+0020, U+00A0) of a measured string.
+priv fn text_word_spacing_total(text: str, word_spacing: f64) -> f64 {
+    if word_spacing == 0.0 {
+        return 0.0
+    }
+    let n: u64 = 0
+    let len = text.len()
+    for i in 0..len {
+        let b = text.byte(i)
+        if b == 32u8 || (b == 0xC2u8 && i + 1u64 < len && text.byte(i + 1u64) == 0xA0u8) {
+            n = n + 1u64
+        }
+    }
+    word_spacing * n.to_f64()
+}
+
+// `word-spacing` also widens each no-break space (U+00A0, a word separator) inside a word atom;
+// the shaper draws it the same way (font_is_word_separator_cp).
+// (Standard-14 fonts draw word-spacing with `Tw`, which skips U+00A0.)
+priv fn word_nbsp_spacing(fonts: FontRegistry, font_id: u32, word: str, word_spacing: f64) -> f64 {
+    if word_spacing == 0.0 || !fonts.is_truetype(font_id) {
+        return 0.0
+    }
+    let n: u64 = 0
+    let len = word.len()
+    for i in 0..len {
+        if word.byte(i) == 0xC2u8 && i + 1u64 < len && word.byte(i + 1u64) == 0xA0u8 {
+            n = n + 1u64
+        }
+    }
+    word_spacing * n.to_f64()
 }
 
 priv fn push_small_caps_word_atoms(
@@ -2522,14 +2575,16 @@ priv fn push_small_caps_word_atoms(
     let n = cps.len()
     let i: u64 = 0
     let sp_sid = if need_span_style { style_id } else { STYLE_NONE }
+    let all_caps = s.font_variant == FontVariant.AllSmallCaps
     while i < n {
         let cp = cps[i]
-        let is_low = is_small_caps_lowercase_cp(cp)
+        // all-small-caps draws every character (capitals, digits, punctuation) small, like Blink
+        let is_low = all_caps || is_small_caps_lowercase_cp(cp)
         let seg: Vec<u32> = [cp]
         i = i + 1u64
         while i < n {
             let c2 = cps[i]
-            let l2 = is_small_caps_lowercase_cp(c2)
+            let l2 = all_caps || is_small_caps_lowercase_cp(c2)
             if l2 != is_low { break }
             seg.push(c2)
             i = i + 1u64
@@ -2539,10 +2594,12 @@ priv fn push_small_caps_word_atoms(
         let eff_sz = if is_low { blink_small_caps_size_pt(s.font_size) } else { s.font_size }
         let seg_props = extract_inline_props(s)
         seg_props.font_size = eff_sz
+        seg_props.shadow_sid = if s.text_shadows.is_empty() { STYLE_NONE } else { style_id }
         let seg_ascent = fonts.ascent_pt(font_id, s.font_size)
         let seg_descent = -fonts.descent_pt(font_id, s.font_size)
         let seg_lh = resolve_line_height_for_font(fonts, font_id, s)
-        let ww = fonts.measure_text_mut(font_id, txt_seg, eff_sz, s.letter_spacing)
+        let ww = fonts.measure_text_mut(font_id, txt_seg, eff_sz, s.letter_spacing) + word_nbsp_spacing(fonts, font_id, txt_seg, s.word_spacing)
+        let actual = if txt_seg != raw_seg { raw_seg.clone() } else { "" }
         atoms.push(InlineAtom {
             kind: InlineAtomKind.Word { text: txt_seg }
             props: seg_props
@@ -2558,6 +2615,7 @@ priv fn push_small_caps_word_atoms(
             span_pad_right: pad_r
             span_pad_top: pad_t
             span_pad_bottom: pad_b
+            actual_text: actual
         })
     }
 }
@@ -2637,11 +2695,14 @@ priv fn push_word_atom_fallback(
     pad_t: f64,
     pad_b: f64,
 ) -> () {
-    if fonts.text_all_in_font(primary_fid, word) {
-        if s.font_variant == FontVariant.SmallCaps {
+    // synthesized small caps draw capitals: they need the capitals, not the lowercase letters
+    let sc_in_font = s.font_variant != FontVariant.Normal
+        && fonts.text_all_in_font(primary_fid, transform_text_locale(word, TextTransform.Uppercase, s.lang))
+    if sc_in_font || fonts.text_all_in_font(primary_fid, word) {
+        if s.font_variant != FontVariant.Normal {
             push_small_caps_word_atoms(mut atoms, mut fonts, word, s, style_id, primary_fid, link_href, span_chrome, need_span_style, 0.0, 0.0, pad_t, pad_b)
         } else {
-            let ww = fonts.measure_text_mut(primary_fid, word, s.font_size, s.letter_spacing)
+            let ww = fonts.measure_text_mut(primary_fid, word, s.font_size, s.letter_spacing) + word_nbsp_spacing(fonts, primary_fid, word, s.word_spacing)
             push_styled_atom(mut atoms, InlineAtomKind.Word { text: word }, props, sp_sid, primary_fid, ww, ascent, descent, lh, link_href, span_chrome, pad_t, pad_b)
         }
         return
@@ -2673,9 +2734,24 @@ priv fn push_word_atom_fallback(
         let seg_asc = if use_fb_metrics { fonts.ascent_pt(fid, s.font_size) } else { ascent }
         let seg_desc = if use_fb_metrics { -fonts.descent_pt(fid, s.font_size) } else { descent }
         let seg_lh = if use_fb_metrics { fonts.normal_line_height_pt(fid, s.font_size) } else { lh }
-        let ww = fonts.measure_text_mut(fid, seg, s.font_size, s.letter_spacing)
+        let ww = fonts.measure_text_mut(fid, seg, s.font_size, s.letter_spacing) + word_nbsp_spacing(fonts, fid, seg, s.word_spacing)
         push_styled_atom(mut atoms, InlineAtomKind.Word { text: seg }, props, sp_sid, fid, ww, seg_asc, seg_desc, seg_lh, link_href, span_chrome, pad_t, pad_b)
     }
+}
+
+// Text just before the next text in this inline content: the last word's text, or "" after a
+// space, break or atomic inline (a word start).
+priv fn inline_atoms_tail_text(atoms: [InlineAtom]) -> str {
+    let i = atoms.len()
+    while i > 0u64 {
+        i = i - 1u64
+        match atoms[i].kind {
+            InlineAtomKind.SoftBreak => continue
+            InlineAtomKind.Word { text } => return text.clone()
+            _ => return ""
+        }
+    }
+    ""
 }
 
 priv fn push_text_atoms_impl(
@@ -2688,7 +2764,13 @@ priv fn push_text_atoms_impl(
     span_chrome: bool,
     reset_vertical_align: bool,
 ) -> () {
-    let transformed = transform_text_locale(raw_text, s.text_transform, s.lang)
+    let transformed = if s.text_transform == TextTransform.Capitalize {
+        // Blink seeds capitalize with the previous character of the inline content
+        // (LayoutText::PreviousCharacter), so "<b>foo</b>bar" stays "Foobar".
+        capitalize_text_after(raw_text, inline_atoms_tail_text(atoms.view_of()))
+    } else {
+        transform_text_locale(raw_text, s.text_transform, s.lang)
+    }
     let text = collapse_whitespace_tab(transformed, s.white_space, s.tab_size)
     if text.is_empty() {
         return
@@ -2702,12 +2784,17 @@ priv fn push_text_atoms_impl(
         || s.white_space == WhiteSpace.BreakSpaces
     let preserve_nl = preserve_spaces || s.white_space == WhiteSpace.PreLine
     let space_font_id = fonts.resolve_for_codepoint_with_primary(font_id, s.font_family, s.font_weight, s.font_style, 32u32)
-    let sp_w = fonts.measure_text(space_font_id, " ", s.font_size, s.letter_spacing) + s.word_spacing
+    // all-small-caps also draws the spaces at the small-caps size
+    let space_fs = if s.font_variant == FontVariant.AllSmallCaps { blink_small_caps_size_pt(s.font_size) } else { s.font_size }
+    let sp_w = fonts.measure_text(space_font_id, " ", space_fs, s.letter_spacing) + s.word_spacing
     let props = extract_inline_props(s)
+    props.shadow_sid = if s.text_shadows.is_empty() { STYLE_NONE } else { style_id }
     if reset_vertical_align {
         props.vertical_align = VerticalAlign.Baseline
         props.vertical_align_offset = Length.auto()
     }
+    let space_props = props
+    space_props.font_size = space_fs
     let need_span_style = span_chrome || s.text_underline || s.text_line_through || s.text_overline
     let sp_sid = if need_span_style { style_id } else { STYLE_NONE }
 
@@ -2740,15 +2827,15 @@ priv fn push_text_atoms_impl(
                     }
                 }
                 let run_s = text[start..i].clone()
-                let rw = fonts.measure_text(space_font_id, run_s, s.font_size, s.letter_spacing) + s.word_spacing * sp_cnt.to_f64()
-                push_styled_atom(mut atoms, InlineAtomKind.Space { text: run_s, collapsible: false }, props, sp_sid, space_font_id, rw, ascent, descent, lh, link_href, span_chrome, pad_t, pad_b)
+                let rw = fonts.measure_text(space_font_id, run_s, space_fs, s.letter_spacing) + s.word_spacing * sp_cnt.to_f64()
+                push_styled_atom(mut atoms, InlineAtomKind.Space { text: run_s, collapsible: false }, space_props, sp_sid, space_font_id, rw, ascent, descent, lh, link_href, span_chrome, pad_t, pad_b)
             } else {
                 while i < n && (text.byte(i) == 32u8 || text.byte(i) == 9u8) {
                     i = i + 1u64
                 }
                 // Match Chrome HarfBuzzShaper: U+0020 always uses the primary font when it has a space glyph
                 // (space_font_id falls back only when !has_glyph(primary, 32), e.g. NotoSansCJK-Subset).
-                push_styled_atom(mut atoms, InlineAtomKind.Space { text: " ", collapsible: true }, props, sp_sid, space_font_id, sp_w, ascent, descent, lh, link_href, span_chrome, pad_t, pad_b)
+                push_styled_atom(mut atoms, InlineAtomKind.Space { text: " ", collapsible: true }, space_props, sp_sid, space_font_id, sp_w, ascent, descent, lh, link_href, span_chrome, pad_t, pad_b)
             }
             continue
         }
@@ -3351,15 +3438,20 @@ priv fn float_band_edges(
     (left_x, std.f64.max(left_x, right_x))
 }
 
+// text-overflow: ellipsis. Like Blink's NGLineTruncator: the ellipsis is U+2026 when the
+// primary font has that glyph ("..." otherwise), and the run keeps every leading character
+// whose end (with kerning, letter- and word-spacing) still fits before the ellipsis.
+// `word_spacing` is the CSS value: a shaped run has it baked into its kerns.
 priv fn truncate_run_with_ellipsis(
     mut fonts: FontRegistry,
     move run: TextRun,
     max_w: f64,
+    word_spacing: f64,
 ) -> TextRun {
     if run.width <= max_w + 0.01 {
         return run
     }
-    let ell = "..."
+    let ell = if fonts.has_glyph(run.font_id, 0x2026u32) { "\u{2026}" } else { "..." }
     let ell_w = fonts.measure_text(run.font_id, ell, run.font_size, run.letter_spacing)
     if ell_w >= max_w {
         return fonts.shape_run(run.font_id, ell, run.font_size, run.color, run.x, run.y, run.letter_spacing, 0.0)
@@ -3367,17 +3459,23 @@ priv fn truncate_run_with_ellipsis(
     let cps = decode_utf8_codepoints(run.text)
     let keep: Vec<u32> = []
     let cur_w = 0.0
+    let prev_cp: u32 = 0u32
+    let allow_liga = run.letter_spacing == 0.0
     for i in 0..cps.len() {
-        let cw = fonts.measure_codepoint(run.font_id, cps[i], run.font_size) + run.letter_spacing
-        if cur_w + cw + ell_w > max_w {
+        let cp = cps[i]
+        let cw = fonts.measure_codepoint(run.font_id, cp, run.font_size) + run.letter_spacing
+            + (if font_is_word_separator_cp(cp) { word_spacing } else { 0.0 })
+            + (if prev_cp != 0u32 { fonts.measure_pair_adjust(run.font_id, prev_cp, cp, run.font_size, allow_liga) } else { 0.0 })
+        if cur_w + cw + ell_w > max_w + 0.01 {
             break
         }
-        keep.push(cps[i])
+        keep.push(cp)
         cur_w = cur_w + cw
+        prev_cp = cp
     }
     let truncated = encode_utf8_codepoints(keep)
     truncated.push(ell)
-    fonts.shape_run(run.font_id, truncated, run.font_size, run.color, run.x, run.y, run.letter_spacing, run.word_spacing)
+    fonts.shape_run(run.font_id, truncated, run.font_size, run.color, run.x, run.y, run.letter_spacing, word_spacing)
 }
 
 priv fn layout_inline_atoms(
@@ -3953,7 +4051,9 @@ priv fn layout_inline_atoms_with_floats(
 
                         let txt = ""
                         let run_w = 0.0
-                        let justified_chrome_segs: Vec<(f64, str)> = []
+                        let justified_chrome_segs: Vec<(f64, str, str)> = []
+                        let act = ""
+                        let has_act = false
                         let seg_pen_x = run_start_x + (if run_chrome { run_pad_l } else { 0.0 })
 
                         while k < le {
@@ -3970,12 +4070,22 @@ priv fn layout_inline_atoms_with_floats(
                             }
                             match cur.kind {
                                 InlineAtomKind.Word { text } => {
+                                    // keep /ActualText spans word-sized (a new run for such a word)
+                                    if !cur.actual_text.is_empty() && !txt.is_empty() && !has_act {
+                                        break
+                                    }
                                     if run_chrome && extra_space_w > 0.0 {
-                                        justified_chrome_segs.push((seg_pen_x, text.clone()))
+                                        justified_chrome_segs.push((seg_pen_x, text.clone(), cur.actual_text.clone()))
                                         seg_pen_x = seg_pen_x + cur.width
                                         run_w = seg_pen_x - (run_start_x + run_pad_l)
                                     } else {
                                         txt.push(text)
+                                        if cur.actual_text.is_empty() {
+                                            act.push(text)
+                                        } else {
+                                            act.push(cur.actual_text)
+                                            has_act = true
+                                        }
                                         run_w = run_w + cur.width
                                     }
                                     if cur.span_pad_right > 0.0 {
@@ -3999,7 +4109,7 @@ priv fn layout_inline_atoms_with_floats(
                                         }
                                         continue
                                     }
-                                    if extra_space_w > 0.0 && !txt.is_empty() {
+                                    if (extra_space_w > 0.0 || has_act) && !txt.is_empty() {
                                         break
                                     }
                                     if extra_space_w > 0.0 {
@@ -4009,6 +4119,7 @@ priv fn layout_inline_atoms_with_floats(
                                         continue
                                     }
                                     txt.push(text)
+                                    act.push(text)
                                     run_w = run_w + cur.width
                                     if cur.span_pad_right > 0.0 {
                                         run_pad_r = cur.span_pad_right
@@ -4034,8 +4145,8 @@ priv fn layout_inline_atoms_with_floats(
                             let sp_r_start = state.runs.len().to_u32()
                             let sp_r_len: u16 = 0u16
                             for seg in move justified_chrome_segs {
-                                let (sx, stxt) = move seg
-                                let _ = fonts.shape_run_into(
+                                let (sx, stxt, sact) = move seg
+                                let seg_idx = fonts.shape_run_into(
                                     mut state.runs,
                                     run_font,
                                     stxt,
@@ -4047,6 +4158,10 @@ priv fn layout_inline_atoms_with_floats(
                                     run_props.word_spacing,
                                     true,
                                 )
+                                if !sact.is_empty() && fonts.is_truetype(run_font) {
+                                    state.runs.mark_actual_text(seg_idx, sact)
+                                }
+                                apply_run_text_shadow(mut state, seg_idx, run_props.shadow_sid)
                                 sp_r_len = sp_r_len + 1u16
                             }
                             let span_w = run_w + run_pad_l + run_pad_r
@@ -4058,7 +4173,7 @@ priv fn layout_inline_atoms_with_floats(
                             pen_x = run_start_x + span_w
                         } else if !txt.is_empty() {
                             pen_x = emit_inline_text_run(
-                                mut state, mut fonts, run_font, txt, run_props, run_span_sid, run_href,
+                                mut state, mut fonts, run_font, txt, if has_act { act } else { "" }, run_props, run_span_sid, run_href,
                                 InlineSpanGeom {
                                     has_chrome: run_chrome
                                     pad_l: run_pad_l
@@ -4180,6 +4295,15 @@ priv struct BidiVisItem {
     kind: BidiVisItemKind
 }
 
+// text-shadow: the run carries its style's shadow list; the painter draws it behind the glyphs.
+priv fn apply_run_text_shadow(mut state: LayoutState, r_idx: u32, shadow_sid: u32) {
+    if shadow_sid == STYLE_NONE || shadow_sid.to_u64() >= state.styled.pool.styles.len() {
+        return
+    }
+    let sh = state.styled.pool.styles[shadow_sid.to_u64()].text_shadows.clone()
+    state.runs.set_run_shadows(r_idx, sh.view_of())
+}
+
 priv fn same_inline_atom_group(
     cur: InlineAtom,
     run_font: u32,
@@ -4191,11 +4315,13 @@ priv fn same_inline_atom_group(
         && cur.props.font_size == run_props.font_size
         && cur.props.color == run_props.color
         && cur.props.letter_spacing == run_props.letter_spacing
+        && cur.props.word_spacing == run_props.word_spacing
         && cur.props.vertical_align == run_props.vertical_align
         && cur.link_href == run_href
         && cur.has_span_chrome == run_chrome
         && cur.props.text_underline == run_props.text_underline
         && cur.props.text_line_through == run_props.text_line_through
+        && cur.props.shadow_sid == run_props.shadow_sid
         && cur.props.text_overline == run_props.text_overline
 }
 
@@ -4304,6 +4430,7 @@ priv fn emit_inline_text_run(
     mut fonts: FontRegistry,
     run_font: u32,
     txt: str,
+    actual_txt: str,
     run_props: InlineTextProps,
     run_span_sid: u32,
     run_href: str,
@@ -4322,6 +4449,7 @@ priv fn emit_inline_text_run(
     let do_snap = !(ctx.line_has_sub_sup
         || run_props.vertical_align == VerticalAlign.Super
         || run_props.vertical_align == VerticalAlign.Sub)
+    let truncated = false
     let r_idx: u32 = if ctx.do_ellipsis {
         let shaped = fonts.shape_run(
             run_font,
@@ -4336,8 +4464,9 @@ priv fn emit_inline_text_run(
         shaped.snap_y = do_snap
         if (text_x - ctx.band_l) + shaped.width > ctx.avail_line_w + 0.01 {
             let rem_w = std.f64.max(0.0, (ctx.band_l + ctx.avail_line_w) - text_x)
-            shaped = truncate_run_with_ellipsis(mut fonts, move shaped, rem_w)
+            shaped = truncate_run_with_ellipsis(mut fonts, move shaped, rem_w, run_props.word_spacing)
             shaped.snap_y = do_snap
+            truncated = true
         }
         state.runs.push_text_run(shaped)
     } else {
@@ -4354,6 +4483,10 @@ priv fn emit_inline_text_run(
             do_snap,
         )
     }
+    if !actual_txt.is_empty() && !truncated && fonts.is_truetype(run_font) {
+        state.runs.mark_actual_text(r_idx, actual_txt)
+    }
+    apply_run_text_shadow(mut state, r_idx, run_props.shadow_sid)
     let rw_shaped = state.runs.run_width(r_idx.to_u64())
     let shaped_w = if rw_shaped > 0.0 { rw_shaped } else { geom.est_w }
     let has_deco = run_props.text_underline || run_props.text_line_through || run_props.text_overline
@@ -4660,7 +4793,7 @@ priv fn emit_bidi_line_atoms(
                     text.clone()
                 }
                 pen_x = emit_inline_text_run(
-                    mut state, mut fonts, font_id, eff_txt, props, span_style_id, link_href,
+                    mut state, mut fonts, font_id, eff_txt, "", props, span_style_id, link_href,
                     geom, pen_x, ctx, mut line_children, mut line_run_indices,
                 )
             }
@@ -5646,6 +5779,7 @@ priv fn compute_block_setup(
         && s.text_indent_pct == 0.0
         && s.word_spacing == 0.0
         && s.font_variant == FontVariant.Normal
+        && s.text_shadows.is_empty()
         && s.text_overflow == TextOverflow.Clip
         && s.direction == Direction.Ltr
         && !s.word_break_all
@@ -10053,6 +10187,7 @@ priv fn try_layout_plain_table_cell(
         || s.text_indent_pct != 0.0
         || s.word_spacing != 0.0
         || s.font_variant != FontVariant.Normal
+        || !s.text_shadows.is_empty()
         || s.text_overflow != TextOverflow.Clip
         || s.direction != Direction.Ltr
         || s.word_break_all

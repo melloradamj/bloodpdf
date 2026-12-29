@@ -955,16 +955,90 @@ priv fn counters_get_all(state: LayoutState, name: str) -> Vec<i32> {
     out
 }
 
+// Key of `LayoutState.image_cache`: a long URL (a data: URI can be megabytes) is keyed by its
+// length and two 64-bit FNV-1a hashes instead of a full copy kept for the whole layout.
+priv fn image_cache_key(url: str) -> str {
+    let n = url.len()
+    if n <= 256u64 {
+        let o = std.bytes.Bytes.with_capacity(n)
+        o.push_str(url)
+        return o.into_str_lossy()
+    }
+    let (h1, h2) = image_url_hashes(url)
+    "\u{1}img:$n:$h1:$h2"
+}
+
+priv fn image_cache_key_of_dom_text(dom: DomTree, s: u64, e: u64) -> str {
+    let url: view str = dom.text_buf[s..e]
+    image_cache_key(url)
+}
+
+@overflow(wrap)
+priv fn image_url_hashes(url: str) -> (u64, u64) {
+    let h1: u64 = 14695981039346656037u64
+    let h2: u64 = 0x9E3779B97F4A7C15u64
+    for i in 0..url.len() {
+        let b = url.byte(i).to_u64()
+        h1 = (h1 ^ b) * 1099511628211u64
+        h2 = (h2 ^ b) * 0x100000001B3u64 + 0x632BE59BD9B4E019u64
+    }
+    (h1, h2)
+}
+
+// Resolves an image URL stored in the DOM's text buffer in place (no copy of a large data: URI).
+priv fn resolve_dom_text_src(mut state: LayoutState, id: u32, s: u64, e: u64) -> Option<DataUriPayload> fails { PdfError } {
+    let ext = std.mem.replace(mut state.ext_images, ImageCache.new())
+    let res = try {
+        let src: view str = state.dom.text_buf[s..e]
+        ext.resolve_src(id, src)?
+    } catch {
+        PdfError { message } => {
+            state.ext_images = move ext
+            fail PdfError { message }
+        }
+    }
+    state.ext_images = move ext
+    res
+}
+
+// Resolves `DomTree.data_urls[n]` in place.
+priv fn resolve_dom_data_url(mut state: LayoutState, id: u32, n: u64) -> Option<DataUriPayload> fails { PdfError } {
+    let ext = std.mem.replace(mut state.ext_images, ImageCache.new())
+    let res = try {
+        let src: view str = state.dom.data_urls[n]
+        ext.resolve_src(id, src)?
+    } catch {
+        PdfError { message } => {
+            state.ext_images = move ext
+            fail PdfError { message }
+        }
+    }
+    state.ext_images = move ext
+    res
+}
+
 priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
     if url.is_empty() {
         return .None
     }
-    if state.image_cache.get_view(url) is .Some(cached_id) {
+    let data_idx = dom_data_url_index(url)
+    if data_idx is .Some(n) {
+        if n >= state.dom.data_urls.len() {
+            return .None
+        }
+    }
+    // Keyed by the URI itself, so an <img> and a background with the same data: URI share one image
+    let key = if data_idx is .Some(n) { image_cache_key(state.dom.data_urls[n]) } else { image_cache_key(url) }
+    if state.image_cache.get_view(key) is .Some(cached_id) {
         return .Some(cached_id.to_owned())
     }
     let next_id = (state.images.len() + 1u64).to_u32()
     let decoded_res: Option<DataUriPayload> = try {
-        state.ext_images.resolve_src(next_id, url)?
+        if data_idx is .Some(n) {
+            resolve_dom_data_url(mut state, next_id, n)?
+        } else {
+            state.ext_images.resolve_src(next_id, url)?
+        }
     } catch {
         PdfError { message } => {
             state.warnings.push("bg-image decode failed: $message")
@@ -975,7 +1049,7 @@ priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
         match payload {
             DataUriPayload.Image { image } => {
                 let assigned_id = image.id
-                state.image_cache.insert(url.clone(), assigned_id)
+                state.image_cache.insert(move key, assigned_id)
                 state.images.push(move image)
                 return .Some(assigned_id)
             }
@@ -1908,14 +1982,15 @@ priv fn layout_img_element(
     let border = resolve_border(s)
     let margin = resolve_margin(s, avail_w)
 
-    let src = state.dom.node_get_attr(node_id, "src") ?? ""
+    let (src_s, src_e) = state.dom.node_attr_range(node_id, "src")
     let img_id_opt: Option<u32> = .None
     let svg_markup_opt: Option<str> = .None
     let nat_w = 100.0
     let nat_h = 100.0
 
-    if !src.is_empty() {
-        if state.image_cache.get_view(src) is .Some(cached_id) {
+    if src_e > src_s {
+        let src_key = image_cache_key_of_dom_text(state.dom, src_s, src_e)
+        if state.image_cache.get_view(src_key) is .Some(cached_id) {
             let cid = cached_id.to_owned()
             img_id_opt = .Some(cid)
             for i in 0..state.images.len() {
@@ -1928,7 +2003,7 @@ priv fn layout_img_element(
         } else {
             let next_id = (state.images.len() + 1u64).to_u32()
             let decoded_res: Option<DataUriPayload> = try {
-                state.ext_images.resolve_src(next_id, src)?
+                resolve_dom_text_src(mut state, next_id, src_s, src_e)?
             } catch {
                 PdfError { message } => {
                     state.warnings.push("img decode failed: $message")
@@ -1941,7 +2016,7 @@ priv fn layout_img_element(
                         nat_w = std.f64.max(1.0, image.width.to_f64() * 0.75)
                         nat_h = std.f64.max(1.0, image.height.to_f64() * 0.75)
                         let assigned_id = image.id
-                        state.image_cache.insert(src.clone(), assigned_id)
+                        state.image_cache.insert(move src_key, assigned_id)
                         state.images.push(move image)
                         img_id_opt = .Some(assigned_id)
                     }

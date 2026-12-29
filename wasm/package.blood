@@ -21,6 +21,9 @@ Package {
             "bloodpdf_copy_warnings"
             "bloodpdf_error_len"
             "bloodpdf_copy_error"
+            "bloodpdf_set_input"
+            "bloodpdf_render_input"
+            "bloodpdf_copy_output_range"
         ]
     }
     deps: [

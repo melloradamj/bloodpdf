@@ -64,6 +64,11 @@ priv fn parse_and_resolve_sheets(
     }
     dom.styles = []
     options.extra_css = ""
+    for face in mut sheet.font_faces {
+        if dom_data_url_index(face.src_data_uri) is .Some(n) {
+            face.src_data_uri = if n < dom.data_urls.len() { dom.data_urls[n].clone() } else { "" }
+        }
+    }
     (move sheet, viewport_w, viewport_h, content_w, content_h)
 }
 
@@ -386,6 +391,25 @@ pub fn StreamingRenderer.push_html_chunk_with_registries(
         return
     }
     r.parser.feed_bytes(chunk)
+    sr_drain_parser(mut r, mut fonts, mut ext_images)
+}
+
+// Feeds a whole in-memory document without copying it into the parser's buffer (a large data:
+// URI is then never re-copied while the parser waits for the end of its attribute).
+pub fn StreamingRenderer.push_html_owned_with_registries(
+    mut r: StreamingRenderer,
+    move html: str,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+) -> () {
+    if html.is_empty() || r.finish_stage != 0u8 {
+        return
+    }
+    r.parser.feed_owned_str(move html)
+    sr_drain_parser(mut r, mut fonts, mut ext_images)
+}
+
+priv fn sr_drain_parser(mut r: StreamingRenderer, mut fonts: FontRegistry, mut ext_images: ImageCache) -> () {
     while true {
         match r.parser.step(false) {
             HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
@@ -506,7 +530,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
         fonts = FontRegistry.new()
     }
     if std.mem.take(mut r.sess) is .Some(sess) {
-        sess.finish_trailer(r.meta, font_resources.view_of(), r.images.view_of())
+        sess.finish_trailer(r.meta, font_resources.view_of(), mut r.images)
         r.sess = .Some(move sess)
     }
     r.images = []
@@ -581,38 +605,14 @@ priv fn render_html_impl(
     // Unified streaming pipeline: guarantees 100% bit-for-bit CLI === Wasm SHA-256
     // on ALL documents (51p, 101p, 1,001p, and all small docs)!
     let r = streaming_renderer_new_impl(move options, register_option_fonts)
-    let out = std.bytes.Bytes.new()
-    let n = html.len()
-    let pos: u64 = 0
-    while pos < n {
-        let end = std.num.min(n, pos + 65536u64)
-        while end < n && (html.byte(end) & 0xC0u8) == 0x80u8 {
-            end = end + 1u64
-        }
-        let sub: view str = html[pos..end]
-        let chunk = std.bytes.of_str(sub)
-        r.push_html_chunk_with_registries(chunk.view_of(), mut fonts, mut ext_images)
-        if r.output_len() > 0u64 {
-            let c = r.take_output_chunk()
-            out.push_bytes(c.view_of())
-        }
-        pos = end
-    }
-    html = ""
-    while r.finish_step_with_registries(mut fonts, mut ext_images) {
-        if r.output_len() > 0u64 {
-            let c = r.take_output_chunk()
-            out.push_bytes(c.view_of())
-        }
-    }
-    let pdf_bytes = if !r.active && out.is_empty() {
+    r.push_html_owned_with_registries(move html, mut fonts, mut ext_images)
+    // The whole PDF accumulates in the writer's own buffer and is moved out once at the end
+    // (taking chunks into a second growing buffer would hold the output twice).
+    while r.finish_step_with_registries(mut fonts, mut ext_images) {}
+    let pdf_bytes = if !r.active {
         std.mem.take(mut r.fallback_bytes)
     } else {
-        if r.output_len() > 0u64 {
-            let c = r.take_output_chunk()
-            out.push_bytes(c.view_of())
-        }
-        std.bytes.Bytes.into_vec(move out)
+        r.take_output_chunk()
     }
     let page_count = r.page_count()
     let warnings = std.mem.take(mut r.warnings)

@@ -4534,3 +4534,34 @@ test "layout quirks mode keeps the strut for block text, a lone br and list item
     assert lt_must_id(s, "img-br").rect.h > 16.0
     assert lt_approx(lt_must_id(q, "li").rect.h, lt_must_id(s, "li").rect.h, 0.01)
 }
+
+// Chrome (Blink HandleOpenTag): an inline box with no content still has its strut in standards
+// mode, so an empty 40px span makes its line taller; a line of nothing but empty boxes has no
+// height. An empty box with inline padding or border is content in both modes: its line gets its
+// strut and the border is drawn; a margin takes its room.
+test "layout an empty inline box gives its line its strut in standards mode like Chrome" {
+    let png_uri = lt_make_rgb_png_data_uri(2u32, 2u32)
+    let html = """
+    <!DOCTYPE html><html><head><style>body { margin: 0; font-size: 16px; } p, div { margin: 0; }</style></head><body>
+      <p id="ref">Before after</p>
+      <p id="big">Before <span style="font-size:40px"></span> after</p>
+      <div id="alone"><span style="font-size:40px"></span> </div>
+      <div id="edge"><img src="$png_uri" style="width:7.5pt;height:7.5pt"><span id="bl" style="border-left:2px solid red;font-size:30px"></span></div>
+      <div id="img"><img src="$png_uri" style="width:7.5pt;height:7.5pt"></div>
+    </body></html>
+    """
+    let s = lt_run_layout(html, 400.0, 800.0)
+    let q = lt_run_layout_quirks(html, 400.0, 800.0)
+    let ref_h = lt_must_id(s, "ref").rect.h
+    // the 40px span's normal line height (about 34.5pt) sets the line
+    assert lt_must_id(s, "big").rect.h > ref_h + 15.0
+    assert lt_approx(lt_must_id(s, "alone").rect.h, 0.0, 0.01)
+    assert lt_approx(lt_must_id(q, "big").rect.h, lt_must_id(q, "ref").rect.h, 0.01)
+    assert lt_approx(lt_must_id(q, "alone").rect.h, 0.0, 0.01)
+    // the bordered empty span: its 30px strut in both modes, and a 2px (1.5pt) wide box
+    assert lt_must_id(s, "edge").rect.h > 25.0
+    assert lt_must_id(q, "edge").rect.h > 25.0
+    assert lt_approx(lt_must_id(q, "img").rect.h, 7.5, 0.01)
+    let edge = lt_must_id(q, "edge")
+    assert lt_count_kind(edge, BoxKind.Inline) == 1u32
+}

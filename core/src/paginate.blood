@@ -2133,6 +2133,9 @@ priv fn detach_overflow_below(mut b: LayoutBox, end_y: f64, style_pool: StylePoo
             keep.push(move cc)
         } else if c.kind == BoxKind.TextLine && c_bottom > end_y + 0.5 {
             out.push(move c)
+        } else if first_line_bottom(c, style_pool, 0u32) > end_y + 0.5 {
+            // Not even its first line fits before the break: the box moves on whole.
+            out.push(move c)
         } else if depth < 16u32 && overflow_fragmentable(c, style_pool) {
             let cc = move c
             detach_overflow_below(mut cc, end_y, style_pool, mut out, depth + 1u32)
@@ -2142,6 +2145,20 @@ priv fn detach_overflow_below(mut b: LayoutBox, end_y: f64, style_pool: StylePoo
         }
     }
     b.children = move keep
+}
+
+// Where the first line of a box ends (its first in-flow descendant line), or its own end.
+priv fn first_line_bottom(b: LayoutBox, style_pool: StylePool, depth: u32) -> f64 {
+    if b.kind == BoxKind.TextLine || depth >= 16u32 {
+        return b.rect.y + b.rect.h
+    }
+    for i in 0..b.children.len() {
+        let cpos = style_pool.styles[b.children[i].style_id.to_u64()].position
+        if cpos != Position.Absolute && cpos != Position.Fixed {
+            return first_line_bottom(b.children[i], style_pool, depth + 1u32)
+        }
+    }
+    b.rect.y + b.rect.h
 }
 
 // Puts the held overflow pieces on the page just started: at their offsets from its top (a piece

@@ -2039,3 +2039,16 @@ test "paginate text overflowing a nested set-height box continues on the next pa
         }
     }
 }
+
+// A box in the overflow that crosses the page end before its first line fits moves on whole,
+// with its top padding and background (Chrome breaks before it).
+test "paginate overflowing box whose first line does not fit moves to the next page whole" {
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; }</style></head><body><div style=\"height: 130pt\"></div><section><div style=\"height: 10pt\"><div style=\"height: 25pt\"></div><div style=\"padding-top: 10pt; background: #ff0000\">ITEMLINE</div></div></section></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_fills(out.pages[0], 255u8, 0u8, 0u8).is_empty()
+    let fills = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    assert !fills.is_empty()
+    assert pt_approx(pt_fills_top(fills.view_of()), 20.0, 0.5)
+    assert pt_page_contains_text(out.pages[1], "ITEMLINE")
+}

@@ -2085,3 +2085,22 @@ test "css conic gradient from angle position and angular stops" {
     assert s.background_gradient is .Some(_)
     assert s.background_color == Color.rgb(255, 221, 0)
 }
+
+test "html dir attribute makes the element a bidi isolate unless css says otherwise" {
+    let html = """
+        <html><body>
+            <p id="p">x <span id="r" dir="rtl">a</span> <span id="l" dir="ltr">b</span> <span id="a" dir="auto">c</span>
+            <span id="n" dir="rtl" style="unicode-bidi: normal">d</span> <span id="plain">e</span>
+            <bdo id="o" dir="rtl">f</bdo></p>
+        </body></html>
+    """
+    let dom = parse_html(html)
+    let st = compute_styles(dom, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(dom, "r")).unicode_bidi == UnicodeBidi.Isolate
+    assert st.style_of(css_find_id(dom, "l")).unicode_bidi == UnicodeBidi.Isolate
+    assert st.style_of(css_find_id(dom, "a")).unicode_bidi == UnicodeBidi.Isolate
+    assert st.style_of(css_find_id(dom, "n")).unicode_bidi == UnicodeBidi.Normal
+    assert st.style_of(css_find_id(dom, "plain")).unicode_bidi == UnicodeBidi.Normal
+    // bdo keeps its override from the UA style sheet
+    assert st.style_of(css_find_id(dom, "o")).unicode_bidi == UnicodeBidi.BidiOverride
+}

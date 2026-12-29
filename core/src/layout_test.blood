@@ -1925,7 +1925,8 @@ test "layout wave2 ol reversed start negative value type and list-style-position
 
     // list-style-position: inside places vector disc marker inside content_rect and shifts text right
     let in_li = lt_must_id(lo, "in-li")
-    let in_li_r = lt_runs(in_li, lo)
+    // The marker width is reserved at the start of the first line, whose runs sit in a TextLine child
+    let in_li_r = if in_li.run_len > 0u16 || in_li.children.is_empty() { lt_runs(in_li, lo) } else { lt_runs(in_li.children[0], lo) }
     assert lt_svg_len(in_li, lo) > 0u64
     assert !in_li_r.is_empty()
     assert in_li_r[0].x > box_content_rect(in_li, lo.edge_pool, lo.extras.view_of()).x + 2.0
@@ -2403,10 +2404,13 @@ test "layout rtl physical text-align left right vs logical start end and multi-r
     let r_right = lt_runs(lt_must_id(lo, "r-right").children[0], lo)
     let r_end = lt_runs(lt_must_id(lo, "r-end").children[0], lo)
     assert !r_def.is_empty() && !r_left.is_empty() && !r_right.is_empty() && !r_end.is_empty()
-    assert r_def[0].x > 200.0
-    assert lt_approx(r_left[0].x, 0.0, 0.5)
-    assert r_right[0].x > 200.0
-    assert lt_approx(r_end[0].x, 0.0, 0.5)
+    // The 300pt divs sit at the right of the 400pt RTL body (x = 100, CSS 2.1 §10.3.3)
+    let bx = lt_must_id(lo, "r-left").rect.x
+    assert lt_approx(bx, 100.0, 0.5)
+    assert r_def[0].x > bx + 200.0
+    assert lt_approx(r_left[0].x, bx, 0.5)
+    assert r_right[0].x > bx + 200.0
+    assert lt_approx(r_end[0].x, bx, 0.5)
 
     // Multi-run RTL line preserves UAX #9 visual ordering across spans/fonts
     let r_bidi = lt_must_id(lo, "r-bidi")
@@ -3351,4 +3355,356 @@ test "layout column flex item min-height auto keeps its content height" {
     assert lt_approx(lt_must_id(lo, "b").rect.h, 40.0, 0.1)
     // flex: 1 (basis 0) in an auto-height column is still as tall as its content
     assert lt_approx(lt_must_id(lo, "c").rect.h, 60.0, 0.1)
+}
+
+// First MoveTo point of a box's first vector marker path (a disc bullet starts at (cx + r, cy))
+priv fn lt_first_svg_move(b: LayoutBox, lo: LayoutOutput) -> Option<(f64, f64)> {
+    if b.extra_id == BOX_EXTRA_NONE || b.extra_id.to_u64() >= lo.extras.len() {
+        return .None
+    }
+    let cmds = lo.extras[b.extra_id.to_u64()].svg_commands
+    for i in 0..cmds.len() {
+        if cmds[i] is DrawCommand.DrawPath { path } {
+            if !path.ops.is_empty() {
+                if path.ops[0] is PathOp.MoveTo { x, y } {
+                    return .Some((x, y))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lt_all_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_all_runs(b.children[i], lo, mut out)
+    }
+}
+
+test "layout rtl list indents on the right and puts outside markers right of the text" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      #wrap { width: 300pt; }
+    </style></head><body><div id="wrap" dir="rtl">
+      <ul id="ul"><li id="u1">Alef</li></ul>
+      <ol id="ol"><li id="o1">Bet</li><li id="o2">Gimel</li></ol>
+      <dl><dt>T</dt><dd id="dd">Def</dd></dl>
+    </div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // UA `padding-inline-start: 40px` is on the right in RTL: the item spans 0..270pt
+    let u1 = lt_must_id(lo, "u1")
+    let u1_cr = box_content_rect(u1, lo.edge_pool, lo.extras.view_of())
+    assert lt_approx(u1_cr.x, 0.0, 0.2)
+    assert lt_approx(u1_cr.x + u1_cr.w, 270.0, 0.2)
+    // The disc sits right of the content box (svg coordinates are relative to the content box)
+    let .Some((bx, _by)) = lt_first_svg_move(u1, lo) else {
+        assert false
+        return
+    }
+    assert bx > u1_cr.w + 4.0
+    assert bx < u1_cr.w + 15.0
+    // The text is right-aligned against the content edge
+    let u1_runs: Vec<TextRun> = []
+    lt_all_runs(u1, lo, mut u1_runs)
+    assert !u1_runs.is_empty()
+    assert u1_runs[0].x > 200.0
+    // A counter marker reads " .1" (RTL order) and starts at the content's right edge
+    let o2 = lt_must_id(lo, "o2")
+    let o2_cr = box_content_rect(o2, lo.edge_pool, lo.extras.view_of())
+    // The marker is the last run of the item box itself
+    let o2_own = lt_runs(o2, lo)
+    assert !o2_own.is_empty()
+    let o2_mk = o2_own[o2_own.len() - 1u64]
+    assert lo.run_pool.run_text_at(o2.run_start.to_u64() + o2_own.len() - 1u64).trim() == ".2"
+    assert lt_approx(o2_mk.x, o2_cr.x + o2_cr.w, 0.2)
+    // UA `dd { margin-inline-start: 40px }` is on the right too
+    let dd = lt_must_id(lo, "dd")
+    assert lt_approx(dd.rect.x, 0.0, 0.2)
+    assert lt_approx(dd.rect.x + dd.rect.w, 270.0, 0.2)
+}
+
+test "layout list inside marker reserves first line space in ltr and rtl" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      ul, ol { list-style-position: inside; padding: 0; margin: 0; width: 150pt; }
+    </style></head><body>
+      <ul><li id="l1">one two three four five six seven eight nine ten eleven twelve</li></ul>
+      <ol dir="rtl"><li id="r1">one two three four five six seven eight nine ten eleven twelve</li></ol>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // LTR: the first line starts after the marker box (bullet + 2px - 1px + 1em = 17px), wrapped lines at 0
+    let l1 = lt_must_id(lo, "l1")
+    assert l1.children.len() >= 2u64
+    let l1_a = lt_runs(l1.children[0], lo)
+    let l1_b = lt_runs(l1.children[1], lo)
+    assert !l1_a.is_empty() && !l1_b.is_empty()
+    assert l1_a[0].x > 10.0
+    assert lt_approx(l1_b[0].x, 0.0, 0.2)
+    // Every line fits the 150pt content box (the marker width was taken from the first line)
+    for li in 0..l1.children.len() {
+        let rr = lt_runs(l1.children[li], lo)
+        for k in 0..rr.len() { assert rr[k].x + rr[k].width <= 150.5 }
+    }
+    // The bullet is drawn at the start of the line, left of the text
+    let .Some((lbx, _lby)) = lt_first_svg_move(l1, lo) else {
+        assert false
+        return
+    }
+    assert lbx < l1_a[0].x
+    // RTL: the first line ends before the marker on the right; the marker " .1" sits right of it
+    let r1 = lt_must_id(lo, "r1")
+    assert r1.children.len() >= 2u64
+    let r1_a = lt_runs(r1.children[0], lo)
+    assert !r1_a.is_empty()
+    let r1_end = 0.0
+    for k in 0..r1_a.len() { r1_end = std.f64.max(r1_end, r1_a[k].x + r1_a[k].width) }
+    assert r1_end < 140.0
+    let r1_own = lt_runs(r1, lo)
+    assert !r1_own.is_empty()
+    assert lo.run_pool.run_text_at(r1.run_start.to_u64() + r1_own.len() - 1u64).trim() == ".1"
+    let mk = r1_own[r1_own.len() - 1u64]
+    assert mk.x >= r1_end - 0.2
+    assert mk.x + mk.width <= 150.5
+}
+
+test "layout list marker sits on the first line baseline when the line is taller" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+    </style></head><body>
+      <ol><li id="t1">small <span style="font-size:36px">BIG</span></li></ol>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let t1 = lt_must_id(lo, "t1")
+    let own = lt_runs(t1, lo)
+    assert !own.is_empty() && !t1.children.is_empty()
+    let line = lt_runs(t1.children[0], lo)
+    assert !line.is_empty()
+    // The marker run (the item's own last run) shares the baseline of the line's text runs
+    let mk = own[own.len() - 1u64]
+    assert lt_approx(mk.y, line[0].y, 0.05)
+}
+
+test "layout rtl containing block puts fixed-width blocks tables and abs boxes on the right" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      #rc { width: 300pt; position: relative; height: 200pt; }
+      #lc { width: 300pt; }
+    </style></head><body>
+      <div id="rc" dir="rtl">
+        <div id="fw" style="width:100pt">A</div>
+        <div id="mr" style="width:100pt;margin-right:20pt">B</div>
+        <div id="ml" style="width:100pt;margin-left:auto;margin-right:auto">C</div>
+        <div id="lt" dir="ltr" style="width:100pt">D</div>
+        <table id="tb" style="width:120pt"><tr><td>E</td></tr></table>
+        <div id="ab" style="position:absolute;width:50pt;height:10pt"></div>
+        <div id="ab2" style="position:absolute;width:50pt;height:10pt;left:10pt;right:10pt"></div>
+      </div>
+      <div id="lc"><div id="rl" dir="rtl" style="width:100pt">F</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Over-constrained margins: in an RTL containing block margin-left gives way (CSS 2.1 §10.3.3)
+    let fw = lt_must_id(lo, "fw")
+    assert lt_approx(fw.rect.x, 200.0, 0.2)
+    let mr = lt_must_id(lo, "mr")
+    assert lt_approx(mr.rect.x, 180.0, 0.2)
+    // auto margins still center
+    let ml = lt_must_id(lo, "ml")
+    assert lt_approx(ml.rect.x, 100.0, 0.2)
+    // it is the containing block's direction that counts, not the box's own
+    let lt = lt_must_id(lo, "lt")
+    assert lt_approx(lt.rect.x, 200.0, 0.2)
+    let rl = lt_must_id(lo, "rl")
+    assert lt_approx(rl.rect.x, 0.0, 0.2)
+    let tb = lt_must_id(lo, "tb")
+    assert lt_approx(tb.rect.x + tb.rect.w, 300.0, 0.3)
+    // An absolute box with left/right auto goes to the inline-start (right) edge in RTL, and with
+    // left, width and right all set, `left` gives way
+    let ab = lt_must_id(lo, "ab")
+    assert lt_approx(ab.rect.x, 250.0, 0.2)
+    let ab2 = lt_must_id(lo, "ab2")
+    assert lt_approx(ab2.rect.x, 240.0, 0.2)
+}
+
+test "layout rtl flex column cross axis and grid track origin start from the right" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      .c { width: 300pt; direction: rtl; }
+      .i { width: 50pt; height: 10pt; }
+    </style></head><body>
+      <div class="c" style="display:flex;flex-direction:column;align-items:flex-start">
+        <div id="fs" class="i"></div>
+        <div id="fe" class="i" style="align-self:flex-end"></div>
+        <div id="fml" class="i" style="align-self:flex-start;margin-left:auto;margin-right:10pt"></div>
+      </div>
+      <div class="c" style="display:grid;grid-template-columns:100pt 100pt">
+        <div id="g1" style="height:10pt"></div>
+        <div id="g2" style="height:10pt"></div>
+      </div>
+      <div class="c" style="display:grid;grid-template-columns:100pt 100pt;justify-items:start">
+        <div id="j1" class="i"></div>
+        <div id="j2" class="i" style="justify-self:end"></div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Column flex: flex-start is the right edge in RTL, flex-end the left
+    assert lt_approx(lt_must_id(lo, "fs").rect.x, 250.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "fe").rect.x, 0.0, 0.2)
+    // margin-left:auto pushes it to the right; its margin-right keeps 10pt from the edge
+    assert lt_approx(lt_must_id(lo, "fml").rect.x, 240.0, 0.2)
+    // Grid: column 1 starts at the right edge, the free 100pt stay on the left
+    assert lt_approx(lt_must_id(lo, "g1").rect.x, 200.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g2").rect.x, 100.0, 0.2)
+    // justify-self start = right side of the area, end = left side
+    assert lt_approx(lt_must_id(lo, "j1").rect.x, 250.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "j2").rect.x, 100.0, 0.2)
+}
+
+// x of the first run (in a box subtree) whose text contains `needle`
+priv fn lt_run_x_with(b: LayoutBox, lo: LayoutOutput, needle: str) -> Option<f64> {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        if lo.run_pool.run_text_at(rs + ri).contains(needle) {
+            return .Some(lo.run_pool.materialize(rs + ri).x)
+        }
+    }
+    for i in 0..b.children.len() {
+        if lt_run_x_with(b.children[i], lo, needle) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+test "layout span with dir attribute isolates its rtl content inside an ltr paragraph" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+    </style></head><body>
+      <p id="p">Date: <span dir="rtl">2026 תאריך</span> ok</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let p = lt_must_id(lo, "p")
+    let .Some(num_x) = lt_run_x_with(p, lo, "2026") else {
+        assert false
+        return
+    }
+    let .Some(ok_x) = lt_run_x_with(p, lo, "ok") else {
+        assert false
+        return
+    }
+    let .Some(heb_x) = lt_run_x_with(p, lo, "ת") else {
+        assert false
+        return
+    }
+    // RTL isolate: the number (logically first) is drawn right of the Hebrew word, both before "ok"
+    assert num_x > heb_x
+    assert ok_x > num_x
+}
+
+test "layout rtl inline box padding sits on its visual ends and inner fragment sides stay open" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      .k { padding: 0 10pt 0 2pt; border: 1pt solid #c90; background: #ff0; }
+    </style></head><body>
+      <p id="p" dir="rtl"><span class="k">abc שלום עולם</span> x</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let p = lt_must_id(lo, "p")
+    assert !p.children.is_empty()
+    let line = p.children[0]
+    // The span's fragments (one per run) in visual order
+    let xs: Vec<f64> = []
+    let lefts: Vec<f64> = []
+    let rights: Vec<f64> = []
+    let minx = 1.0e9
+    let maxx = -1.0e9
+    for i in 0..line.children.len() {
+        let c = line.children[i]
+        if c.kind != BoxKind.Inline { continue }
+        let e = lo.edge_pool.edges[c.edges_id.to_u64()]
+        xs.push(c.rect.x)
+        lefts.push(e.padding.left + e.border.left)
+        rights.push(e.padding.right + e.border.right)
+        minx = std.f64.min(minx, c.rect.x)
+        maxx = std.f64.max(maxx, c.rect.x + c.rect.w)
+    }
+    assert xs.len() >= 2u64
+    // Exactly one fragment owns the left side (2pt + border) and one the right side (10pt + border)
+    let n_l: u64 = 0
+    let n_r: u64 = 0
+    for i in 0..xs.len() {
+        if lefts[i] > 0.0 {
+            n_l = n_l + 1u64
+            assert lt_approx(lefts[i], 2.75, 0.3)
+            assert lt_approx(xs[i], minx, 0.05)
+        }
+        if rights[i] > 0.0 {
+            n_r = n_r + 1u64
+            assert lt_approx(rights[i], 10.75, 0.3)
+        }
+    }
+    assert n_l == 1u64
+    assert n_r == 1u64
+    // The span's right end touches the line's right edge (text-align start in RTL, then " x")
+    assert maxx < 400.0
+}
+
+test "layout rtl overflowing line is start aligned and its ellipsis goes on the left" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      div { width: 100pt; white-space: nowrap; }
+      #e { overflow: hidden; text-overflow: ellipsis; }
+    </style></head><body>
+      <div id="o" dir="rtl" style="text-align:left">אאאא בבבב גגגג דדדד הההה וווו זזזז</div>
+      <div id="e" dir="rtl">אאאא בבבב גגגג דדדד הההה וווו זזזז</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Overflow: the line's right end stays at the right edge (start), it spills out on the left
+    let o = lt_must_id(lo, "o")
+    let o_runs: Vec<TextRun> = []
+    lt_all_runs(o, lo, mut o_runs)
+    assert !o_runs.is_empty()
+    let o_min = 1.0e9
+    let o_max = -1.0e9
+    for k in 0..o_runs.len() {
+        o_min = std.f64.min(o_min, o_runs[k].x)
+        o_max = std.f64.max(o_max, o_runs[k].x + o_runs[k].width)
+    }
+    assert lt_approx(o_max, 100.0, 0.3)
+    assert o_min < 0.0
+    // Ellipsis: everything drawn stays inside the box and exactly one run carries the ellipsis
+    let e = lt_must_id(lo, "e")
+    let n_ell: u64 = 0
+    let e_texts: Vec<str> = []
+    lt_collect_texts(e, lo, mut e_texts)
+    // The ellipsis is U+2026 when the font has it (Blink), else "..."
+    for k in 0..e_texts.len() { if e_texts[k].contains("...") || e_texts[k].contains("\u{2026}") { n_ell = n_ell + 1u64 } }
+    assert n_ell == 1u64
+    let e_runs: Vec<TextRun> = []
+    lt_all_runs(e, lo, mut e_runs)
+    for k in 0..e_runs.len() {
+        if e_runs[k].width > 0.0 {
+            assert e_runs[k].x >= -0.05
+            assert e_runs[k].x + e_runs[k].width <= 100.3
+        }
+    }
+    // The first word (logically) is still whole at the right edge
+    assert lt_run_x_with(e, lo, "אאאא") is .Some(_)
 }

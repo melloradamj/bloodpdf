@@ -911,3 +911,37 @@ test "html parser moves long css data urls out of style text and style attribute
     assert dom_data_url_index("bloodpdf-data:0") == .Some(0u64)
     assert dom_data_url_index("bloodpdf-data:") == .None && dom_data_url_index("data:x") == .None
 }
+
+test "html dom_outer_html parses back to the same subtree" {
+    let html = "<table><tbody><tr><td>x</td></tr></tbody><tfoot class=\"f\" data-q=\"a&quot;b&amp;c\"><tr><td>A &amp; B &lt;c&gt; <b>bold</b><br><img src=\"i.png\"></td><td><pre>\n\nP</pre></td></tr></tfoot></table>"
+    let tree = parse_html(html)
+    let tf: u32 = DOM_NONE
+    for i in 0..tree.nodes.len() {
+        if tree.node_tag_is(i.to_u32(), "tfoot") {
+            tf = i.to_u32()
+        }
+    }
+    assert tf != DOM_NONE
+    let out = dom_outer_html(tree, tf, 4096u64)
+    assert out == "<tfoot class=\"f\" data-q=\"a&quot;b&amp;c\"><tr><td>A &amp; B &lt;c&gt; <b>bold</b><br><img src=\"i.png\"></td><td><pre>\n\nP</pre></td></tr></tfoot>"
+    // Parsed again inside a table, it serializes the same.
+    let wrapped = "<table>$out</table>"
+    let tree2 = parse_html(wrapped)
+    let tf2: u32 = DOM_NONE
+    for i in 0..tree2.nodes.len() {
+        if tree2.node_tag_is(i.to_u32(), "tfoot") {
+            tf2 = i.to_u32()
+        }
+    }
+    assert dom_outer_html(tree2, tf2, 4096u64) == out
+    // Too long, or holding a <style>: none.
+    assert dom_outer_html(tree, tf, 16u64) == ""
+    let tree3 = parse_html("<table><tfoot><tr><td><style>b{}</style>x</td></tr></tfoot></table>")
+    let tf3: u32 = DOM_NONE
+    for i in 0..tree3.nodes.len() {
+        if tree3.node_tag_is(i.to_u32(), "tfoot") {
+            tf3 = i.to_u32()
+        }
+    }
+    assert dom_outer_html(tree3, tf3, 4096u64) == ""
+}

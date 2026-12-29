@@ -1171,6 +1171,10 @@ pub struct StreamingHtmlParser {
     // Given to every DomTree this parser hands out (DomTree.quirks).
     quirks: bool = false
     kept_input: str = ""
+    // The table footer group to parse into the streamed table before its first row (see
+    // StreamingHtmlParser.set_footer_inject): its <tbody> node and the footer's HTML.
+    inject_tbody: u32 = DOM_NONE
+    inject_html: str = ""
     pub batch_row_limit: u32
 }
 
@@ -1464,6 +1468,9 @@ pub fn StreamingHtmlParser.step(mut p: StreamingHtmlParser, is_eof: bool) -> Htm
 priv fn StreamingHtmlParser.try_activate_stream_tbody(mut p: StreamingHtmlParser) -> () {
     if p.stream_tbody_id == DOM_NONE && !p.stream_disabled {
         if p.builder.check_open_tbody_is_direct_body_table() is .Some(tid) {
+            if tid == p.inject_tbody && !p.inject_html.is_empty() {
+                p.inject_footer_group()
+            }
             p.stream_tbody_id = tid
             p.stream_mark = HtmlBatchMark {
                 nodes_len: p.builder.nodes.len()
@@ -1477,6 +1484,48 @@ priv fn StreamingHtmlParser.try_activate_stream_tbody(mut p: StreamingHtmlParser
             p.stream_nested_table = 0
         }
     }
+}
+
+// Streamed tables repeat their footer group at the bottom of every page, so the layout needs it
+// before the first rows, but a <tfoot> written after the <tbody> is only parsed at the end. A
+// measuring pass (see TableColHint.footer_html) hands its HTML over: parse it here, while the
+// streamed <tbody> is open, as the table's child after the <tbody> (the DOM order it has in the
+// document). It is then kept like the <thead> (it comes before the batch mark), and the copy
+// parsed at the end is left out (see lazy_table_layout_eof_tail).
+priv fn StreamingHtmlParser.inject_footer_group(mut p: StreamingHtmlParser) -> () {
+    let html = std.mem.replace(mut p.inject_html, "")
+    p.inject_tbody = DOM_NONE
+    let slen = p.builder.open_stack.len()
+    if slen < 3 || !p.builder.capped_stack.is_empty() {
+        return
+    }
+    let tid = p.builder.open_stack[slen - 1]
+    p.builder.open_stack.truncate(slen - 1)
+    let saved_cursor = p.cursor
+    let saved_disabled = p.stream_disabled
+    let saved_strip = p.builder.strip_next_newline
+    let saved_owned = p.builder.owned_input
+    p.stream_disabled = true
+    p.builder.strip_next_newline = false
+    p.builder.owned_input = false
+    p.cursor = 0u64
+    let _ = p.step_on_str(html, true)
+    while p.builder.open_stack.len() > slen - 1 {
+        p.builder.pop_top()
+    }
+    p.builder.clear_capped()
+    let _ = p.builder.push_open(tid, p.builder.id_tbody, false)
+    p.cursor = saved_cursor
+    p.stream_disabled = saved_disabled
+    p.builder.strip_next_newline = saved_strip
+    p.builder.owned_input = saved_owned
+}
+
+// Parse `html` (a table footer group, see TableColHint.footer_html) into the table of <tbody>
+// node `tbody_id` when that <tbody> starts to stream.
+pub fn StreamingHtmlParser.set_footer_inject(mut p: StreamingHtmlParser, tbody_id: u32, html: str) {
+    p.inject_tbody = tbody_id
+    p.inject_html = html.clone()
 }
 
 priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, is_eof: bool) -> HtmlFeedStep {
@@ -1983,6 +2032,94 @@ pub fn parse_html(input: str) -> DomTree {
         meta: move p.builder.meta
         data_urls: move p.builder.data_urls
     }
+}
+
+// HTML for the element `node_id` and its content, parsed back to the same DOM subtree (see
+// TableColHint.footer_html). "" if it cannot be: it holds <style>, <script> or <svg> (the parser
+// handles those apart), a CSS data: URI kept in DomTree.data_urls, or is more than `max_len`.
+pub fn dom_outer_html(tree: DomTree, node_id: u32, max_len: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if !dom_outer_html_into(tree, node_id, mut out, max_len, 0u32) {
+        return ""
+    }
+    out.into_str_lossy()
+}
+
+priv fn dom_push_escaped(mut out: std.bytes.Bytes, v: str, in_attr: bool) {
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' && in_attr {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+priv fn dom_outer_html_into(tree: DomTree, node_id: u32, mut out: std.bytes.Bytes, max_len: u64, depth: u32) -> bool {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() || depth > 64u32 || out.len() > max_len {
+        return false
+    }
+    let n = tree.nodes[idx]
+    if n.kind == NodeKind.Comment {
+        return true
+    }
+    if n.kind == NodeKind.Text {
+        let t = tree.node_text(node_id)
+        dom_push_escaped(mut out, t, false)
+        return out.len() <= max_len
+    }
+    if n.kind != NodeKind.Element || n.is_svg {
+        return false
+    }
+    let tag = tree.node_tag(node_id)
+    if tag.is_empty() || html_is_raw_text_element(tag) || tag == "svg" {
+        return false
+    }
+    out.push_byte('<')
+    out.push_str(tag)
+    let a0 = n.data_start.to_u64()
+    for ai in a0..a0 + n.data_len.to_u64() {
+        let name = tree.attr_name(ai)
+        if name.is_empty() {
+            continue
+        }
+        let val = tree.attr_value(ai)
+        if val.contains("bloodpdf-data:") {
+            return false
+        }
+        out.push_byte(' ')
+        out.push_str(name)
+        out.push_str("=\"")
+        dom_push_escaped(mut out, val, true)
+        out.push_byte('"')
+    }
+    out.push_byte('>')
+    if html_is_void_element(tag) {
+        return out.len() <= max_len
+    }
+    // The parser drops one newline right after these start tags.
+    if tag == "pre" || tag == "textarea" || tag == "listing" {
+        out.push_byte('\n')
+    }
+    let c = tree.first_child(node_id)
+    while c != DOM_NONE {
+        if !dom_outer_html_into(tree, c, mut out, max_len, depth + 1u32) {
+            return false
+        }
+        c = tree.next_sibling(c)
+    }
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_byte('>')
+    out.len() <= max_len
 }
 
 // ============================================================================

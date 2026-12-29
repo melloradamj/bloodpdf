@@ -3803,6 +3803,13 @@ priv fn table_break_before_advance(
     flush_ready_pages(mut p, fixed_boxes, fonts, flush_imgs, p.cur_page.to_u64())
 }
 
+// Like Blink, a table's header or footer group repeats on the pages after a table break only
+// when it is at most a quarter of the page area's height (measured in Chrome: a 259px <tfoot>
+// repeats on a 1047px page, a 262px one does not; each group on its own, not their sum).
+priv fn table_group_repeats(group_h: f64, page_h: f64) -> bool {
+    group_h > 0.0 && group_h <= page_h * 0.25 + 0.01
+}
+
 priv fn table_break_after_advance(
     mut p: Paginator,
     headers: [LayoutBox],
@@ -3825,7 +3832,7 @@ priv fn table_break_after_advance(
     if table_bdr_collapse == BorderCollapse.Collapse && table_top_border > 0.0 {
         p.cursor_y = p.cursor_y + table_top_border
     }
-    if thead_h > 0.0 && thead_h < p.page_content_h() * 0.65 {
+    if table_group_repeats(thead_h, p.page_content_h()) {
         emit_table_group_list(mut p, headers, x_offset, spacing_v, false)
     }
 }
@@ -4840,11 +4847,8 @@ priv fn Paginator.place_table(
     let table_top_inset = table_e.border.top + table_e.padding.top
     let table_bot_inset = table_e.border.bottom + table_e.padding.bottom
     let total_rows = body_rows.len()
-    let repeat_thead_h = if thead_h > 0.0 && thead_h < p.page_content_h() * 0.65 { thead_h } else { 0.0 }
-    let repeat_tfoot = !footers.is_empty()
-        && tfoot_h > 0.0
-        && tfoot_h < p.page_content_h() * 0.24
-        && (repeat_thead_h + tfoot_h) < p.page_content_h() * 0.65
+    let repeat_thead_h = if table_group_repeats(thead_h, p.page_content_h()) { thead_h } else { 0.0 }
+    let repeat_tfoot = !footers.is_empty() && table_group_repeats(tfoot_h, p.page_content_h())
     // A repeated footer row ends each page's part of the table; with collapsed borders the
     // outer half of its bottom border (the table's border-box edge) is below the row: room too.
     let collapsed_bot = if table_bdr_collapse == BorderCollapse.Collapse { table_e.border.bottom } else { 0.0 }
@@ -7837,11 +7841,7 @@ pub fn StreamingPaginatorSession.begin(
     let table_e = p.edge_pool.edges[table.edges_id.to_u64()]
     let table_top_inset = table_e.border.top + table_e.padding.top
     let table_bot_inset = table_e.border.bottom + table_e.padding.bottom
-    let repeat_thead_h = if thead_h > 0.0 && thead_h < p.page_content_h() * 0.65 { thead_h } else { 0.0 }
-    let repeat_tfoot = !footers.is_empty()
-        && tfoot_h > 0.0
-        && tfoot_h < p.page_content_h() * 0.24
-        && (repeat_thead_h + tfoot_h) < p.page_content_h() * 0.65
+    let repeat_tfoot = !footers.is_empty() && table_group_repeats(tfoot_h, p.page_content_h())
     // A repeated footer row ends each page's part of the table; with collapsed borders the
     // outer half of its bottom border (the table's border-box edge) is below the row: room too.
     let collapsed_bot = if table_bdr_collapse == BorderCollapse.Collapse { table_e.border.bottom } else { 0.0 }
@@ -8077,6 +8077,19 @@ pub fn StreamingPaginatorSession.later_bodies(sess: StreamingPaginatorSession, t
         lazy_table_later_bodies(lazy, tbody_id, sess.p.style_pool)
     } else {
         []
+    }
+}
+
+// Measuring pass: the table's footer group written after the streamed <tbody>, as HTML (see
+// TableColHint.footer_html), or "" (none, or the table has its footer group before the rows).
+pub fn StreamingPaginatorSession.trailing_footer_html(sess: StreamingPaginatorSession, tbody_id: u32, min_node_id: u32) -> str {
+    if !sess.footers.is_empty() {
+        return ""
+    }
+    if sess.p.lazy_ctx is .Some(lazy) {
+        lazy_table_trailing_footer_html(lazy, tbody_id, min_node_id, sess.p.style_pool)
+    } else {
+        ""
     }
 }
 

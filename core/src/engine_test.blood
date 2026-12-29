@@ -1609,3 +1609,67 @@ test "engine does not warn about a grid that overflows its container but not the
     assert wide.warnings.len() == 1u64
     assert wide.warnings[0].starts_with("content wider than page: shrunk to ")
 }
+
+priv fn engine_test_streamed_tfoot_table(n_rows: u64, css: str, foot: str) -> str {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<html><head><style>")
+    sb.push_str(css)
+    sb.push_str("</style></head><body><table><thead><tr><th>H</th><th>V</th></tr></thead><tbody>")
+    for i in 1..(n_rows + 1u64) {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("</td><td>V</td></tr>")
+    }
+    sb.push_str("</tbody>")
+    sb.push_str(foot)
+    sb.push_str("</table><p>TAILMARKER</p></body></html>")
+    sb.into_str_lossy()
+}
+
+test "engine repeats a tfoot written after a long streamed tbody on every page" {
+    // From 128 rows a <tbody> streams, and a <tfoot> after it in the document is only parsed
+    // at the end: it was drawn once, after the last row. The measuring pass hands it to the
+    // real pass, which lays it out before the rows, so it ends every page like Chrome's.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let css_list = ["", "table{border-collapse:collapse}td,th{border:1px solid #000}tfoot td{border-top:3px solid red}"]
+    for css in css_list {
+        for n in [128u64, 300u64] {
+            let html = engine_test_streamed_tfoot_table(n, css, "<tfoot><tr><td>FOOTA</td><td>x</td></tr><tr><td>FOOTB &amp; &lt;b&gt;</td><td>y</td></tr></tfoot>")
+            let res = render_html_to_pdf(html, opts)
+            assert res.page_count >= 3u32
+            assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTA") == res.page_count
+            assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTB") == res.page_count
+            assert engine_test_count_ascii(res.pdf_bytes.view_of(), "TAILMARKER") == 1u32
+        }
+    }
+    // Only the first footer group is the table's footer: a second <tfoot> is drawn once.
+    let html2 = engine_test_streamed_tfoot_table(300u64, "", "<tfoot><tr><td>FOOTA</td><td>x</td></tr></tfoot><tfoot><tr><td>FOOTC</td><td>z</td></tr></tfoot>")
+    let res2 = render_html_to_pdf(html2, opts)
+    assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "FOOTA") == res2.page_count
+    assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "FOOTC") == 1u32
+}
+
+test "engine repeats table header and footer groups up to a quarter of the page like Chrome" {
+    // Blink repeats a <thead>/<tfoot> after a table break only when it is at most a quarter
+    // of the page area's height, each on its own. Page area 400pt: a 98pt footer repeats
+    // (it did not: the limit was 24%), a 120pt header does not (it did: the limit was 65%).
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for n in [60u64, 200u64] {
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("<html><head><style>@page{size:400pt 400pt;margin:0}body{margin:0}table{border-collapse:collapse}td,th{padding:0}.h{height:120pt}.f{height:98pt}</style></head><body><table>")
+        sb.push_str("<thead><tr><th class=\"h\">HEADMARK</th></tr></thead><tbody>")
+        for i in 1..(n + 1u64) {
+            sb.push_str("<tr><td>R")
+            sb.push_u64(i)
+            sb.push_str("</td></tr>")
+        }
+        sb.push_str("</tbody><tfoot><tr><td class=\"f\">FOOTMARK</td></tr></tfoot></table></body></html>")
+        let html = sb.to_str()?
+        let res = render_html_to_pdf(html, opts)
+        assert res.page_count >= 3u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "HEADMARK") == 1u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTMARK") == res.page_count
+    }
+}

@@ -1574,3 +1574,23 @@ test "engine warns when multi-column content lands in the last column past the p
     let ok = render_html_to_pdf(short, RenderOptions.default())
     assert ok.warnings.is_empty()
 }
+
+// RenderOptions.quirks reaches layout, also for a long table that streams (rows laid out from
+// batches): rows holding only an inline-block are its height in quirks mode, so fewer pages.
+test "engine quirks option lays out without the line strut also in streamed tables" {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<html><head><style>body { margin: 0; } table { border-collapse: collapse; } td { padding: 0; } i { display: inline-block; width: 8pt; height: 8pt; background: #000; }</style></head><body><table><tbody>")
+    for _ in 0..400 {
+        sb.push_str("<tr><td><i></i></td></tr>")
+    }
+    sb.push_str("</tbody></table><p>end</p></body></html>")
+    let html = sb.to_str()?
+    let opts = RenderOptions.default()
+    assert !opts.quirks
+    let std_res = render_html_to_pdf(html, opts)
+    opts.quirks = true
+    let q_res = render_html_to_pdf(html, opts)
+    // 400 rows of 8pt fit on 5 A4 pages (757pt each); with the strut (about 14pt a row) they need 8
+    assert q_res.page_count == 5u32
+    assert std_res.page_count > 6u32
+}

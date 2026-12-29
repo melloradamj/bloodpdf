@@ -97,7 +97,7 @@ document.querySelector('iframe').src = url;
 - **`engine.registerImage(name, data)` / `engine.clearImages()`**: Persistently registers & pre-encodes a PNG/JPEG/BMP/GIF image on the engine handle (reference via `<img src="name">` or `<img src="bloodpdf://name">`) for ~0 ms reuse across invoice/report batches.
 - **`engine.clearFonts()` / `engine.reset()` / `engine.dispose()`**: Manage registered resources and release Wasm memory.
 - **`engine.render(html, options?) -> Uint8Array`**: Synchronous deterministic PDF 1.7 rendering (`options.compress = false` disables Flate compression for maximum raw throughput).
-- **`engine.renderDetailed(html, options?) -> { pdf, pageCount, renderMs, bytes, warnings }`**: Synchronous rendering with telemetry and warnings.
+- **`engine.renderDetailed(html, options?) -> { pdf, pageCount, renderMs, bytes, warnings }`**: Synchronous rendering with telemetry and warnings. `options.quirks = true` lays the page out in quirks mode, as Chrome does a document without `<!DOCTYPE html>` (Blink's line height quirk; quirks-mode style rules are the caller's CSS).
 - **`engine.renderAsync(html, options?)` / `engine.renderDetailedAsync(html, options?)`**: Async rendering with optional `imageDecoder` hook (for AVIF / lossy WebP transcoding without bloating Wasm).
 - **`renderPdf(html, options?) -> Promise<Uint8Array>`**: One-shot async helper using a cached default engine.
 - **`renderPdfDetailed(html, options?) -> Promise<RenderDetailedResult>`**: One-shot async helper with full metrics.

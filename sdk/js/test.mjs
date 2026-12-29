@@ -2022,6 +2022,32 @@ async function main() {
   // --------------------------------------------------------------------------
   // 12. GH #13: Table/Row/Cell explicit `height` acts as MINIMUM (CSS 2.1 §17.5.3)
   // --------------------------------------------------------------------------
+  await test('Render option: quirks: true drops the line strut of a line holding only an inline-block (Chrome without a doctype)', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const html = '<html><body style="margin:0"><div><span style="display:inline-block;width:20px;height:20px;background:#000"></span></div><p style="margin:0">Below</p></body></html>';
+      const textY = (pdf) => {
+        const stream = extractPageContentStreams(pdf).join('\n');
+        const m = /BT[\s\S]*?(-?[\d.]+)\s+(-?[\d.]+)\s+T[dm]/.exec(stream) ?? /([\d.]+)\s+([\d.]+)\s+Td/.exec(stream);
+        assert.ok(m, 'expected a text position in the page stream');
+        return Number(m[2]);
+      };
+      const std = engine.renderDetailed(html, { compress: false });
+      const off = engine.renderDetailed(html, { compress: false, quirks: false });
+      const quirks = engine.renderDetailed(html, { compress: false, quirks: true });
+      assertValidPdf(quirks.pdf, 'quirks: true');
+      assert.equal(textY(off.pdf), textY(std.pdf), 'quirks: false must equal the default');
+      // PDF y grows upwards: without the strut the 20px line is 15pt tall instead of 18pt or more,
+      // so the next line's text sits higher on the page
+      assert.ok(
+        textY(quirks.pdf) > textY(std.pdf) + 2,
+        `expected text higher with quirks (${textY(quirks.pdf)}) than without (${textY(std.pdf)})`
+      );
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('GH #13: explicit height:6pt on tr/td/th/table/rowspan expands to fit content with zero row overlap', async () => {
     const html = `<!doctype html>
 <html><head><meta charset="utf-8"><style>

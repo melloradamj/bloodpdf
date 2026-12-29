@@ -1168,6 +1168,8 @@ pub struct StreamingHtmlParser {
     // Keep a whole owned input once it is parsed (for a second pass over the same document)
     // instead of freeing it: see StreamingHtmlParser.take_kept_input.
     keep_input: bool = false
+    // Given to every DomTree this parser hands out (DomTree.quirks).
+    quirks: bool = false
     kept_input: str = ""
     pub batch_row_limit: u32
 }
@@ -1895,6 +1897,7 @@ pub fn StreamingHtmlParser.take_dom_for_batch(mut p: StreamingHtmlParser) -> Dom
         styles: move styles
         meta: move meta
         data_urls: std.mem.take(mut p.builder.data_urls)
+        quirks: p.quirks
     }
 }
 
@@ -1930,6 +1933,11 @@ pub fn StreamingHtmlParser.return_dom_and_rewind(
     }
     p.stream_base_elem_idx += p.stream_batch_rows
     p.stream_batch_rows = 0u32
+}
+
+// Marks the DomTrees this parser hands out as quirks-mode documents (DomTree.quirks).
+pub fn StreamingHtmlParser.set_quirks(mut p: StreamingHtmlParser, on: bool) {
+    p.quirks = on
 }
 
 pub fn StreamingHtmlParser.finish_dom(mut p: StreamingHtmlParser) -> DomTree {

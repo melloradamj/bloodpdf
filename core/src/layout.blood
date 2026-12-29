@@ -2678,6 +2678,10 @@ priv struct InlineAtom {
     // the source text when a Word draws other characters (synthesized small caps draw
     // capitals for lowercase letters); goes to the PDF text layer as /ActualText
     actual_text: str = ""
+    // Text (or a space) of the block itself, not of an inline box in it: in quirks mode only such
+    // text gives the line box the block's strut (Blink LogicalLineBuilder: EnsureTextMetrics on
+    // the line box state).
+    root_text: bool = false
 }
 
 priv fn inline_has_chrome(s: ComputedStyle) -> bool {
@@ -3165,6 +3169,11 @@ priv fn push_text_atoms_impl(
                 if emit_soft_hyphen { sp_sid } else { STYLE_NONE },
                 sb_fid, hw, ascent, descent, lh, link_href, emit_soft_hyphen && span_chrome, pad_t, pad_b,
             )
+        }
+    }
+    if reset_vertical_align {
+        for ai in start_atom_idx..atoms.len() {
+            atoms[ai].root_text = true
         }
     }
     if span_chrome && atoms.len() > start_atom_idx {
@@ -3749,6 +3758,27 @@ priv fn truncate_run_start_with_ellipsis(
     fonts.shape_run(run.font_id, out, run.font_size, run.color, run.x, run.y, run.letter_spacing, run.word_spacing)
 }
 
+// Whether a line of a quirks-mode block gets the block's strut (Blink LogicalLineBuilder in
+// quirks mode): text or a space of the block itself sets it, and a <br> does on a line where
+// nothing else has metrics (an empty line). Images and text of inline boxes bring only their
+// own metrics.
+priv fn quirks_line_has_strut(atoms: [InlineAtom], ls: u64, le: u64, hard_brk: bool) -> bool {
+    let any_content = false
+    for k in ls..le {
+        match atoms[k].kind {
+            InlineAtomKind.Word { .. } | InlineAtomKind.Space { .. } => {
+                if atoms[k].root_text {
+                    return true
+                }
+                any_content = true
+            }
+            InlineAtomKind.AtomicBox { .. } => { any_content = true }
+            _ => ()
+        }
+    }
+    hard_brk && !any_content
+}
+
 priv fn layout_inline_atoms(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -3841,6 +3871,10 @@ priv fn layout_inline_atoms_floats_ex(
     let block_descent = -fonts.descent_pt(block_font_id, block_style.font_size)
     let block_lh = resolve_line_height_for_font(fonts, block_font_id, block_style)
     let est_lh = std.f64.max(1.0, block_lh)
+    // The line height quirk (quirks.spec.whatwg.org §3.3, Blink LineHeightMode::kQuirk): a line
+    // box starts without the block's strut; it gets it only from text of the block itself or from
+    // a <br> on a line with nothing else. A list item keeps the strut on every line.
+    let quirks_lines = state.dom.quirks && block_style.display != Display.ListItem
     let bs_word_break_all = block_style.word_break_all
     let bs_overflow_wrap = block_style.overflow_wrap_break
     let bs_text_overflow = block_style.text_overflow
@@ -4163,7 +4197,12 @@ priv fn layout_inline_atoms_floats_ex(
         }
 
         if line_end > line_start || hard_brk {
-            let max_lh_est = std.f64.max(est_lh, hard_brk_lh)
+            // The line's height so far as the line breaker knows it: the next line starts no higher
+            let max_lh_est = if quirks_lines && !quirks_line_has_strut(atoms.view_of(), line_start, line_end, hard_brk) {
+                0.0
+            } else {
+                std.f64.max(est_lh, hard_brk_lh)
+            }
             for k in line_start..line_end {
                 max_lh_est = std.f64.max(max_lh_est, atoms[k].line_height)
             }
@@ -4275,9 +4314,12 @@ priv fn layout_inline_atoms_floats_ex(
 
         // CSS 2.1 §10.8.1 + Blink CalculateLeadingSpace & inline_box_state.cc vertical-align expansion
         let line_w = 0.0
-        let max_top = strut_top
-        let max_bot = strut_bot
-        let max_box_h = std.f64.max(block_lh, hard_brk_lh)
+        let with_strut = !quirks_lines || quirks_line_has_strut(atoms.view_of(), ls, le, hard_brk)
+        // Without the strut the line's metrics start empty (Blink FontHeight::Empty()).
+        let no_metrics: f64 = -1.0e9
+        let max_top = if with_strut { strut_top } else { no_metrics }
+        let max_bot = if with_strut { strut_bot } else { no_metrics }
+        let max_box_h = if with_strut { std.f64.max(block_lh, hard_brk_lh) } else { 0.0 }
         let space_count: u64 = 0
         let any_sub_sup = false
 
@@ -4322,6 +4364,11 @@ priv fn layout_inline_atoms_floats_ex(
             }
         }
 
+        if max_top <= no_metrics || max_bot <= no_metrics {
+            // Nothing but top- or bottom-aligned boxes: Blink uses zero metrics
+            max_top = 0.0
+            max_bot = 0.0
+        }
         let line_h = std.f64.max(max_box_h, max_top + max_bot)
         let line_has_sub_sup = any_sub_sup && (max_top > strut_top + 0.01 || max_bot > strut_bot + 0.01)
         let baseline_y = (if line_has_sub_sup { blink_snap_px_pt(cur_y) } else { cur_y }) + max_top

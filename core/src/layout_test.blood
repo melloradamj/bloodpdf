@@ -27,6 +27,24 @@ priv fn lt_run_layout(html: str, cw: f64, ch: f64) -> LayoutOutput {
     layout_document(move dom, move styled, mut fonts, cw, ch, cw, ch)
 }
 
+// lt_run_layout for a quirks-mode document (RenderOptions.quirks).
+priv fn lt_run_layout_quirks(html: str, cw: f64, ch: f64) -> LayoutOutput {
+    let dom = parse_html(html)
+    dom.quirks = true
+    let sheets: Vec<Stylesheet> = []
+    let next_order: u32 = 1000u32
+    for i in 0..dom.styles.len() {
+        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, cw, ch)
+        sheets.push(move sh)
+        next_order = ord
+    }
+    let _ = next_order
+    let sheet = merge_stylesheets(sheets)
+    let styled = compute_styles(dom, sheet, cw, ch)
+    let fonts = FontRegistry.new()
+    layout_document(move dom, move styled, mut fonts, cw, ch, cw, ch)
+}
+
 priv fn lt_paint_single_page(html: str, cw: f64, ch: f64) -> PageDisplayList {
     let dom = parse_html(html)
     let sheets: Vec<Stylesheet> = []
@@ -4442,4 +4460,77 @@ test "layout float after inline text sits on that line when it fits like Chrome"
     lt_collect_lines(p6, mut lines6)
     assert lines6.len() >= 2u64
     assert lines6[lines6.len() - 1u64].y >= f6.rect.y + f6.rect.h - 0.01
+}
+
+// Blink's line height quirk (quirks.spec.whatwg.org §3.3), measured in Chrome without a doctype:
+// a line with only an image (or inline-block) is the image's height, in a div and in a table cell
+// (20px, not 24px with Inter 16px); a doctype keeps the strut.
+test "layout quirks mode a line with only an image has no strut like Chrome" {
+    let png_uri = lt_make_rgb_png_data_uri(2u32, 2u32)
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 16px; } table { border-collapse: collapse; } td { padding: 0; }
+    </style></head><body>
+      <div id="d"><img src="$png_uri" style="width:15pt;height:15pt"></div>
+      <div id="ib"><span style="display:inline-block;width:20pt;height:12pt"></span></div>
+      <table><tr><td id="c">
+        <img src="$png_uri" style="width:15pt;height:15pt">
+      </td></tr></table>
+      <div id="sp"><img src="$png_uri" style="width:15pt;height:15pt"> <img src="$png_uri" style="width:15pt;height:15pt"></div>
+    </body></html>
+    """
+    let q = lt_run_layout_quirks(html, 400.0, 800.0)
+    let s = lt_run_layout(html, 400.0, 800.0)
+    assert lt_approx(lt_must_id(q, "d").rect.h, 15.0, 0.01)
+    assert lt_approx(lt_must_id(q, "ib").rect.h, 12.0, 0.01)
+    assert lt_approx(lt_must_id(q, "c").rect.h, 15.0, 0.01)
+    assert lt_must_id(s, "d").rect.h > 16.0
+    assert lt_must_id(s, "c").rect.h > 16.0
+    // a space between two images is text of the block: the strut is back
+    assert lt_approx(lt_must_id(q, "sp").rect.h, lt_must_id(s, "sp").rect.h, 0.01)
+}
+
+// Chrome without a doctype: a 8px span alone on a line makes a 10px line (20px with a doctype),
+// a <br> after it adds nothing, the next lines start right below it, and an empty 40px span adds
+// no strut (Blink: an empty open tag gets no text metrics in quirks mode).
+test "layout quirks mode a small span or an empty span on a line adds only its own height like Chrome" {
+    let html = """
+    <html><head><style>body { margin: 0; font-size: 16px; } p { margin: 0; }</style></head><body>
+      <div id="ref" style="font-size:8px">x</div>
+      <div id="small"><span style="font-size:8px">x</span></div>
+      <div id="small-br"><span style="font-size:8px">x</span><br><span style="font-size:8px">y</span></div>
+      <p id="after">after</p>
+      <div id="empty"><span style="display:inline-block;width:10pt;height:6pt"></span><span style="font-size:40px"></span></div>
+    </body></html>
+    """
+    let q = lt_run_layout_quirks(html, 400.0, 800.0)
+    let s = lt_run_layout(html, 400.0, 800.0)
+    let ref_h = lt_must_id(q, "ref").rect.h
+    assert lt_approx(lt_must_id(q, "small").rect.h, ref_h, 0.01)
+    assert lt_must_id(s, "small").rect.h > ref_h + 2.0
+    assert lt_approx(lt_must_id(q, "small-br").rect.h, 2.0 * ref_h, 0.01)
+    let sb = lt_must_id(q, "small-br").rect
+    assert lt_approx(lt_must_id(q, "after").rect.y, sb.y + sb.h, 0.01)
+    assert lt_approx(lt_must_id(q, "empty").rect.h, 6.0, 0.01)
+}
+
+// What keeps the strut in quirks mode (Chrome): text of the block itself, a <br> alone on a line
+// and a list item (every line); and none of it without the option.
+test "layout quirks mode keeps the strut for block text, a lone br and list items like Chrome" {
+    let png_uri = lt_make_rgb_png_data_uri(2u32, 2u32)
+    let html = """
+    <html><head><style>body { margin: 0; font-size: 16px; } ul { margin: 0; }</style></head><body>
+      <div id="t">text</div>
+      <div id="br"><br></div>
+      <div id="img-br"><img src="$png_uri" style="width:15pt;height:15pt"><br></div>
+      <ul><li id="li"><img src="$png_uri" style="width:15pt;height:15pt"></li></ul>
+    </body></html>
+    """
+    let q = lt_run_layout_quirks(html, 400.0, 800.0)
+    let s = lt_run_layout(html, 400.0, 800.0)
+    assert lt_approx(lt_must_id(q, "t").rect.h, lt_must_id(s, "t").rect.h, 0.01)
+    assert lt_approx(lt_must_id(q, "br").rect.h, lt_must_id(s, "br").rect.h, 0.01)
+    assert lt_approx(lt_must_id(q, "img-br").rect.h, 15.0, 0.01)
+    assert lt_must_id(s, "img-br").rect.h > 16.0
+    assert lt_approx(lt_must_id(q, "li").rect.h, lt_must_id(s, "li").rect.h, 0.01)
 }

@@ -19,6 +19,7 @@ priv struct CliOptions {
     page_height: f64
     landscape: bool
     compress: bool
+    quirks: bool
     margin_top: Option<f64>
     margin_right: Option<f64>
     margin_bottom: Option<f64>
@@ -39,6 +40,7 @@ priv fn CliOptions.default() -> CliOptions {
         page_height: bloodpdf.PAGE_A4_HEIGHT
         landscape: false
         compress: true
+        quirks: false
         margin_top: .None
         margin_right: .None
         margin_bottom: .None
@@ -138,6 +140,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         render_opts.page_height = opts.page_height
         render_opts.landscape = opts.landscape
         render_opts.compress = opts.compress
+        render_opts.quirks = opts.quirks
         render_opts.extra_css = move extra_css
         render_opts.fonts = move fonts
         if opts.margin_top is .Some(v) { render_opts.margin_top = v }
@@ -432,6 +435,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  --page-size <size>          Page size: A4 (default), Letter, Legal, A3, A5\n")
     text.push("  --landscape                 Use landscape page orientation\n")
     text.push("  --no-compress               Disable Flate compression on PDF page streams (faster)\n")
+    text.push("  --quirks                    Lay out in quirks mode, as Chrome does a page without <!DOCTYPE html>\n")
     text.push("  --margin <value>            Page margins (e.g. '15mm', '20mm,15mm', '10mm,15mm,20mm,15mm')\n")
     text.push("  --json                      Print JSON metrics {\"bytes\", \"pages\", \"render_ms\"}\n")
     text.push("  -V, --version               Print version and exit\n")
@@ -458,6 +462,9 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
             i += 1
         } else if a == "--no-compress" {
             opts.compress = false
+            i += 1
+        } else if a == "--quirks" {
+            opts.quirks = true
             i += 1
         } else if a == "--json" {
             opts.json_output = true

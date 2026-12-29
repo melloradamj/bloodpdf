@@ -333,6 +333,8 @@ pub struct DomTree {
     // Long data: URIs taken out of CSS (<style> and style attributes), which reads
     // `url(bloodpdf-data:N)` for `data_urls[N]` instead.
     pub data_urls: Vec<str> = []
+    // Lay the document out in quirks mode (RenderOptions.quirks): Blink's line height quirk.
+    pub quirks: bool = false
 }
 
 // N for a `bloodpdf-data:N` URL (see `DomTree.data_urls`).
@@ -3426,6 +3428,12 @@ pub struct RenderOptions {
     // page, the way Chrome shrinks such a document to fit when printing.
     pub content_scale: f64
     pub table_col_hints: Vec<TableColHint> = []
+    // Lay the document out the way Chrome does a page without <!DOCTYPE html> (quirks mode).
+    // Only the line height quirk (quirks.spec.whatwg.org §3.3) is applied here: a line box gets
+    // the block's strut only from text, a <br> on an empty line or a list item, and an inline box
+    // without text adds no strut unless it has inline padding or border. Quirks-mode style rules
+    // (tables not inheriting fonts, body and cell margins) are the caller's CSS.
+    pub quirks: bool = false
 }
 
 pub fn RenderOptions.default() -> RenderOptions {

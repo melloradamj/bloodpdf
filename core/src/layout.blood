@@ -10953,8 +10953,9 @@ priv fn layout_table_box_impl(
 
     let col_min: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
     let col_max: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let col_ink: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
 
-    measure_section_cols(state, fonts, ordered_secs.view_of(), avail_cols_w, is_collapse, mut col_pct, mut col_fixed, mut col_min, mut col_max)
+    measure_section_cols(state, fonts, ordered_secs.view_of(), avail_cols_w, is_collapse, mut col_pct, mut col_fixed, mut col_min, mut col_max, mut col_ink)
 
     let pct_accum = 0.0
     for c in 0..num_cols {
@@ -11236,6 +11237,27 @@ priv fn layout_table_box_impl(
     }
     let sections_end_idx = section_boxes.len()
 
+    // The rows of a deferred (streamed) body are laid out after the document's width is checked
+    // for shrink-to-fit, so mark how far their unbreakable content will overflow its columns:
+    // the same right edge the laid-out text runs give on the whole-document path.
+    if !tbl_is_rtl {
+        let ink_right: f64 = 0.0
+        for c in 0..num_cols {
+            if col_ink[c] > col_w[c] + 0.01 {
+                ink_right = std.f64.max(ink_right, col_x[c] + col_ink[c])
+            }
+        }
+        if ink_right > 0.0 {
+            for sbi in sections_start_idx..sections_end_idx {
+                if section_boxes[sbi].flags == BOX_FLAG_LAZY_TABLE && ink_right > section_boxes[sbi].rect.x {
+                    let mark_r = Rect { x: section_boxes[sbi].rect.x, y: section_boxes[sbi].rect.y, w: ink_right - section_boxes[sbi].rect.x, h: 0.0 }
+                    let mark_b = make_layout_box(BoxKind.Block, mark_r, section_boxes[sbi].style_id, 0u32, 0u32, 0u16, [])
+                    section_boxes[sbi].children.push(move mark_b)
+                }
+            }
+        }
+    }
+
     // CSS 2.1 §17.5.3: explicit height / min-height on <table> is a MINIMUM height;
     // when taller than natural row height, distribute extra height across rows.
     let pre_bot_ch = std.f64.max(0.0, cur_y - (eff_border_t + eff_pad.top))
@@ -11368,6 +11390,9 @@ priv struct TableCellColContrib {
     fixed: f64
     min_w: f64
     max_w: f64
+    // Right padding and border inside min_w: content reaches min_w - right_inset from the
+    // cell's left border edge.
+    right_inset: f64
 }
 
 priv fn table_cell_col_contrib(
@@ -11401,7 +11426,9 @@ priv fn table_cell_col_contrib(
     let collapse_trim = if is_collapse { 0.5 * (cell_bl + cell_br) } else { 0.0 }
     let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim)
     let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim)
-    TableCellColContrib { pct, fixed, min_w: cell_min, max_w: cell_max }
+    let pad_r = resolve_padding(cs, avail_cols_w).right
+    let right_inset = pad_r + (if is_collapse { 0.5 * cell_br } else { cell_br })
+    TableCellColContrib { pct, fixed, min_w: cell_min, max_w: cell_max, right_inset }
 }
 
 // A spanning cell's min / max widths beyond what its columns already have go to its auto columns.
@@ -11449,6 +11476,7 @@ priv fn measure_section_cols(
     mut col_fixed: Vec<Option<f64>>,
     mut col_min: Vec<f64>,
     mut col_max: Vec<f64>,
+    mut col_ink: Vec<f64>,
 ) -> () {
     let num_cols = col_min.len()
     for si in 0..sections.len() {
@@ -11475,6 +11503,7 @@ priv fn measure_section_cols(
                 }
                 col_min[c] = std.f64.max(col_min[c], k.min_w)
                 col_max[c] = std.f64.max(col_max[c], k.max_w)
+                col_ink[c] = std.f64.max(col_ink[c], k.min_w - k.right_inset)
             }
         }
         let hint_idx: Option<u64> = if sections[si].node_id is .Some(sec_nid) {
@@ -11492,6 +11521,9 @@ priv fn measure_section_cols(
             for c in 0..hn {
                 col_min[c] = std.f64.max(col_min[c], h.col_min[c])
                 col_max[c] = std.f64.max(col_max[c], h.col_max[c])
+                if c < h.col_ink.len() {
+                    col_ink[c] = std.f64.max(col_ink[c], h.col_ink[c])
+                }
                 if h.col_fixed[c] > 0.0 && col_pct[c] is .None {
                     let prev_f = col_fixed[c] ?? 0.0
                     col_fixed[c] = .Some(std.f64.max(prev_f, h.col_fixed[c]))
@@ -11547,6 +11579,12 @@ pub fn lazy_table_measure_rows(
     let num_cols = lazy.sections[sec_idx].col_w.len()
     let is_collapse = lazy.sections[sec_idx].is_collapse
     let avail_cols_w = lazy.sections[sec_idx].table_w
+    if hint.col_ink.len() < num_cols {
+        hint.col_ink.reserve(num_cols - hint.col_ink.len())
+        while hint.col_ink.len() < num_cols {
+            hint.col_ink.push(0.0)
+        }
+    }
     while hint.col_min.len() < num_cols {
         hint.col_min.push(0.0)
         hint.col_max.push(0.0)
@@ -11569,6 +11607,7 @@ pub fn lazy_table_measure_rows(
             if cell.colspan == 1u16 {
                 hint.col_min[c0] = std.f64.max(hint.col_min[c0], k.min_w)
                 hint.col_max[c0] = std.f64.max(hint.col_max[c0], k.max_w)
+                hint.col_ink[c0] = std.f64.max(hint.col_ink[c0], k.min_w - k.right_inset)
                 if k.pct > 0.0 {
                     if hint.col_pct[c0] <= 0.0 { hint.col_pct[c0] = k.pct }
                 } else if k.fixed > 0.0 {

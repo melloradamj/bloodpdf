@@ -1194,6 +1194,37 @@ priv fn effective_href(dom: DomTree, node_id: u32, inherited_href: str) -> str {
     inherited_href.clone()
 }
 
+// Removes the white space a line drops at its start and end under `ws`: spaces, tabs and
+// newlines for normal / nowrap, spaces and tabs for pre-line, nothing for the pre-* values.
+priv fn trim_collapsible_edges(s: str, ws: WhiteSpace) -> str {
+    if ws != WhiteSpace.Normal && ws != WhiteSpace.Nowrap && ws != WhiteSpace.PreLine {
+        return s.clone()
+    }
+    let keep_nl = ws == WhiteSpace.PreLine
+    let n = s.len()
+    let a: u64 = 0
+    while a < n {
+        let b = s.byte(a)
+        if !(b == 32u8 || b == 9u8 || (!keep_nl && (b == 10u8 || b == 13u8 || b == 12u8))) {
+            break
+        }
+        a = a + 1u64
+    }
+    let e = n
+    while e > a {
+        let b = s.byte(e - 1u64)
+        if !(b == 32u8 || b == 9u8 || (!keep_nl && (b == 10u8 || b == 13u8 || b == 12u8))) {
+            break
+        }
+        e = e - 1u64
+    }
+    if a == 0u64 && e == n {
+        return s.clone()
+    }
+    let v: view str = s[a..e]
+    v.to_owned()
+}
+
 priv fn is_ascii_whitespace_only(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -7059,12 +7090,15 @@ priv fn layout_flex_box_impl(
             continue
         }
         if cn.kind == NodeKind.Text {
-            let ctxt = state.dom.node_text(cid)
-            if is_ascii_whitespace_only(ctxt) {
+            let raw_txt = state.dom.node_text(cid)
+            if is_ascii_whitespace_only(raw_txt) {
                 cid = state.dom.next_sibling(cid)
                 continue
             }
             let st_now = state.styled.pool.styles[sid.to_u64()]
+            // The anonymous item is a block of its own: collapsible white space at its start
+            // and end goes away (CSS Text 3 §4.1.2), so it must not count in its width.
+            let ctxt = trim_collapsible_edges(raw_txt, st_now.white_space)
             let iw = measure_text_intrinsic(fonts, ctxt, st_now)
             let tfid = fonts.resolve(st_now.font_family, st_now.font_weight, st_now.font_style)
             let base = if is_row { iw.max_w } else { resolve_line_height_for_font(fonts, tfid, st_now) }

@@ -2752,3 +2752,9 @@ test "layout text directly in a grid container becomes anonymous grid items" {
     assert lt_approx(last.x, 0.0, 0.5)
     assert last.y > first.y + 1.0
 }
+
+test "layout anonymous flex item text drops its collapsible edge spaces" {
+    let lo_a = lt_run_layout("<html><body style=\"margin:0\"><div style=\"display:flex\">flex text <span id=\"s\">S</span></div></body></html>", 500.0, 800.0)
+    let lo_b = lt_run_layout("<html><body style=\"margin:0\"><div style=\"display:flex\">flex text<span id=\"s\">S</span></div></body></html>", 500.0, 800.0)
+    assert lt_approx(lt_must_id(lo_a, "s").rect.x, lt_must_id(lo_b, "s").rect.x, 0.01)
+}

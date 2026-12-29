@@ -587,6 +587,10 @@ async function main() {
         bloodpdf_render: () => {
           throw new WebAssembly.RuntimeError('memory access out of bounds');
         },
+        // The SDK renders through bloodpdf_render_input when the wasm has it (the low-memory path).
+        bloodpdf_render_input: () => {
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        },
       };
       engine._e = fakeExports;
 
@@ -744,13 +748,15 @@ async function main() {
   // --------------------------------------------------------------------------
   await test('Render option: pageSize A4, Letter, Legal & custom emit exact /MediaBox dimensions', async () => {
     const html = '<h1>Geometry</h1><p>MediaBox exact dimension verification.</p>';
+    // Page sizes from the render options are written like Chrome's print: whole device
+    // units at 300 dpi (A4 595.92 x 841.92, not the exact ISO 595.28 x 841.89).
     const cases = [
-      { pageSize: 'A4', w: 595.28, h: 841.89 },
+      { pageSize: 'A4', w: 595.92, h: 841.92 },
       { pageSize: 'Letter', w: 612.0, h: 792.0 },
       { pageSize: 'Legal', w: 612.0, h: 1008.0 },
-      { pageSize: 'A3', w: 841.89, h: 1190.55 },
-      { pageSize: 'A5', w: 419.53, h: 595.28 },
-      { pageSize: { width: 400, height: 600 }, w: 400.0, h: 600.0 },
+      { pageSize: 'A3', w: 841.92, h: 1191.12 },
+      { pageSize: 'A5', w: 420.0, h: 595.92 },
+      { pageSize: { width: 400, height: 600 }, w: 400.08, h: 600.0 },
     ];
 
     const engine = await createEngine(rawWasmBytes);
@@ -774,7 +780,7 @@ async function main() {
   await test('Render option: landscape: true swaps /MediaBox width & height for A4, Letter, Legal', async () => {
     const html = '<h1>Landscape</h1><p>Swapped MediaBox test.</p>';
     const cases = [
-      { pageSize: 'A4', w: 841.89, h: 595.28 },
+      { pageSize: 'A4', w: 841.92, h: 595.92 },
       { pageSize: 'Letter', w: 792.0, h: 612.0 },
       { pageSize: 'Legal', w: 1008.0, h: 612.0 },
     ];
@@ -1434,7 +1440,9 @@ async function main() {
       engine10.registerFont({ family: 'IBM Plex Mono', weight: 400, style: 'normal', data: plexMonoRegular });
       const res = engine10.renderDetailed(stress50Html, { pageSize: 'A4' });
       assertValidPdf(res.pdf, 'stress50 under 10 MiB maxMemoryBytes');
-      assert.ok(res.pageCount >= 50);
+      // 44 pages since media queries see the page area (186 mm here), which applies the
+      // preset's (max-width: 195mm) rules; this test is about the memory budget.
+      assert.ok(res.pageCount >= 40);
       assert.ok(engine10.memoryBytes <= 10 * 1024 * 1024);
 
       // 2. Per-render strict low budget (1 MiB) cleanly throws BloodPdfError & recovers cleanly!
@@ -1881,7 +1889,7 @@ async function main() {
       // Verify bit 0 (landscape) + bit 1 (no_compress) work simultaneously
       const landBoxes = extractMediaBoxes(uncompressedLandscape.pdf);
       assert.ok(landBoxes.length >= 1);
-      assert.ok(Math.abs(landBoxes[0][2] - 841.89) < 0.05 && Math.abs(landBoxes[0][3] - 595.28) < 0.05);
+      assert.ok(Math.abs(landBoxes[0][2] - 841.92) < 0.05 && Math.abs(landBoxes[0][3] - 595.92) < 0.05);
       for (const s of getPageContentObjs(uncompressedLandscape.pdf)) {
         assert.ok(!s.dict.includes('/FlateDecode'), 'landscape + compress: false page stream must NOT use /FlateDecode');
       }

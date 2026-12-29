@@ -2052,8 +2052,9 @@ pub fn parse_html(input: str) -> DomTree {
 }
 
 // HTML for the element `node_id` and its content, parsed back to the same DOM subtree (see
-// TableColHint.footer_html). "" if it cannot be: it holds <style>, <script> or <svg> (the parser
-// handles those apart), a CSS data: URI kept in DomTree.data_urls, or is more than `max_len`.
+// TableColHint.footer_html). "" if it cannot be: it holds an HTML <style>, <script> or other raw
+// text element (the parser handles those apart), a CSS data: URI kept in DomTree.data_urls, or is
+// more than `max_len`. SVG keeps its case-sensitive names (the parser keeps them inside <svg>).
 pub fn dom_outer_html(tree: DomTree, node_id: u32, max_len: u64) -> str {
     let out = std.bytes.Bytes.new()
     if !dom_outer_html_into(tree, node_id, mut out, max_len, 0u32) {
@@ -2093,11 +2094,12 @@ priv fn dom_outer_html_into(tree: DomTree, node_id: u32, mut out: std.bytes.Byte
         dom_push_escaped(mut out, t, false)
         return out.len() <= max_len
     }
-    if n.kind != NodeKind.Element || n.is_svg {
+    if n.kind != NodeKind.Element {
         return false
     }
     let tag = tree.node_tag(node_id)
-    if tag.is_empty() || html_is_raw_text_element(tag) || tag == "svg" {
+    // Inside <svg> only <style> is read as raw text (see step_on_str).
+    if tag.is_empty() || (html_is_raw_text_element(tag) && (!n.is_svg || tag == "style")) {
         return false
     }
     out.push_byte('<')
@@ -2119,7 +2121,7 @@ priv fn dom_outer_html_into(tree: DomTree, node_id: u32, mut out: std.bytes.Byte
         out.push_byte('"')
     }
     out.push_byte('>')
-    if html_is_void_element(tag) {
+    if html_is_void_element(tag) && !n.is_svg {
         return out.len() <= max_len
     }
     // The parser drops one newline right after these start tags.

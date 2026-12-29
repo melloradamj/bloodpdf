@@ -2409,3 +2409,18 @@ test "a style sheet after a streamed table's first rows applies to the whole doc
     }
     assert sr.warnings().len() == 1u64
 }
+
+test "a streamed table's tfoot with an svg repeats on every page" {
+    // The measuring pass hands a trailing <tfoot> to the real pass as HTML; one holding <svg>
+    // could not be written as HTML and was drawn once, after the last row.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let foot = "<tfoot><tr><td>FOOTA <svg viewBox=\"0 0 10 10\" width=\"12\" height=\"12\"><title>t</title><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#000\"/><stop offset=\"1\" stop-color=\"#fff\"/></linearGradient><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg></td><td>x</td></tr></tfoot>"
+    let res = render_html_to_pdf(engine_test_streamed_tfoot_table(300u64, "", foot), opts)
+    assert res.page_count >= 3u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTA") == res.page_count
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "TAILMARKER") == 1u32
+    let (missing, pages, _) = rc_check_pdf(res.pdf_bytes.view_of())
+    assert pages == res.page_count
+    assert missing.is_empty()
+}

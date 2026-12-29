@@ -109,6 +109,11 @@ priv struct IntrinsicWidths {
 priv struct PendingAbs {
     node_id: u32
     href: str
+    // An absolutely positioned ::before / ::after: its style and its content
+    // text (evaluated when it was met, so counter() values are right).
+    is_pseudo: bool
+    ps_sid: u32
+    ps_text: str
 }
 
 priv struct CounterEntry {
@@ -847,20 +852,13 @@ priv fn format_counter_num(style_type: ListStyleType, val: i32) -> str {
     }
 }
 
-priv fn counters_enter_node(mut state: LayoutState, s: ComputedStyle) -> u32 {
-    let prev_depth = state.counter_depth
-    let has_ops = !s.counter_reset.is_empty() || !s.counter_increment.is_empty()
-    if !has_ops {
-        return prev_depth
-    }
-    state.counter_depth = prev_depth + 1u32
-    let cur_d = state.counter_depth
-    for i in 0..s.counter_reset.len() {
-        let op = s.counter_reset[i]
+priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], increments: [CounterOp], cur_d: u32) -> () {
+    for i in 0..resets.len() {
+        let op = resets[i]
         state.counters.push(CounterEntry { name: op.name.clone(), value: op.value, scope_depth: cur_d })
     }
-    for i in 0..s.counter_increment.len() {
-        let op = s.counter_increment[i]
+    for i in 0..increments.len() {
+        let op = increments[i]
         let found = false
         let n = state.counters.len()
         for ri in 0..n {
@@ -875,6 +873,32 @@ priv fn counters_enter_node(mut state: LayoutState, s: ComputedStyle) -> u32 {
             state.counters.push(CounterEntry { name: op.name.clone(), value: op.value, scope_depth: cur_d })
         }
     }
+}
+
+// Enter an element for CSS counters. The element's own counter-reset and
+// counter-increment apply first, then those of its ::before pseudo-element
+// (for example `.step::before { counter-increment: step; content: counter(step) }`).
+// The ::before ops share the element's scope.
+priv fn counters_enter_node(mut state: LayoutState, s: ComputedStyle, node_id: u32) -> u32 {
+    let prev_depth = state.counter_depth
+    let ps_resets: Vec<CounterOp> = []
+    let ps_incs: Vec<CounterOp> = []
+    if !state.styled.before_styles.is_empty() && state.styled.before_style_id(node_id) is .Some(ps_sid) {
+        let ps = state.styled.pool.styles[ps_sid.to_u64()]
+        if ps.has_content && ps.display != Display.None {
+            ps_resets = ps.counter_reset.clone()
+            ps_incs = ps.counter_increment.clone()
+        }
+    }
+    let has_ops = !s.counter_reset.is_empty() || !s.counter_increment.is_empty()
+        || !ps_resets.is_empty() || !ps_incs.is_empty()
+    if !has_ops {
+        return prev_depth
+    }
+    state.counter_depth = prev_depth + 1u32
+    let cur_d = state.counter_depth
+    counters_apply_ops(mut state, s.counter_reset.view_of(), s.counter_increment.view_of(), cur_d)
+    counters_apply_ops(mut state, ps_resets.view_of(), ps_incs.view_of(), cur_d)
     prev_depth
 }
 
@@ -1314,8 +1338,10 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
     }
     if sid_opt is .Some(sid) {
         let ps = state.styled.pool.styles[sid.to_u64()]
-        if ps.has_content && ps.display != Display.None {
-            let txt = eval_pseudo_content(state.dom, ps.content.view_of(), node_id)
+        if ps.has_content && ps.display != Display.None && ps.position != Position.Absolute {
+            // Use the live counters so counter() text has a real width
+            // (an empty counter made items too narrow and wrapped early).
+            let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
             return measure_text_intrinsic(fonts, txt, ps)
         }
     }
@@ -2881,6 +2907,9 @@ priv fn push_inline_pseudo_atoms(
         get_after_style_id(state.styled, node_id)
     }
     if ps_sid_opt is .Some(ps_sid) {
+        if queue_abs_pseudo(mut state, ps_sid, node_id, href) {
+            return
+        }
         let ps = state.styled.pool.styles[ps_sid.to_u64()]
         if ps.has_content && ps.display != Display.None {
             let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
@@ -2955,7 +2984,7 @@ priv fn collect_inline_atoms_inner(
         return
     }
     if pos == Position.Absolute {
-        state.pending_abs.push(PendingAbs { node_id, href: inherited_href.clone() })
+        state.pending_abs.push(PendingAbs { node_id, href: inherited_href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
         return
     }
 
@@ -2981,7 +3010,7 @@ priv fn collect_inline_atoms_inner(
         return
     }
 
-    let prev_cdepth = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()])
+    let prev_cdepth = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id)
     let has_chrome = inline_has_chrome(state.styled.pool.styles[sid.to_u64()])
     let ub = state.styled.pool.styles[sid.to_u64()].unicode_bidi
     let bidi_close = ""
@@ -4556,6 +4585,108 @@ priv fn position_absolute_box(
     b
 }
 
+// A ::before / ::after box with its own size, chrome and (optional) text, laid
+// out on its own: used for position: absolute pseudo-elements.
+priv fn build_text_pseudo_box(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    ps_id: u32,
+    txt: str,
+    avail_w: f64,
+    avail_h: f64,
+    href: str,
+) -> LayoutBox {
+    let ps = state.styled.pool.styles[ps_id.to_u64()]
+    let pad = resolve_padding(ps, avail_w)
+    let border = resolve_border(ps)
+    let margin = resolve_margin(ps, avail_w)
+    let h_chrome = pad.left + pad.right + border.left + border.right
+    let cw = if ps.width.resolve_opt(avail_w) is .Some(w) {
+        clamp_content_width(ps, to_content_w(ps, w, pad, border), avail_w, pad, border)
+    } else {
+        // Shrink to fit the text.
+        let room = std.f64.max(0.0, avail_w - h_chrome - margin.left - margin.right)
+        let iw = if txt.is_empty() { 0.0 } else { measure_text_intrinsic(fonts, txt, ps).max_w }
+        clamp_content_width(ps, std.f64.min(iw, room), avail_w, pad, border)
+    }
+    let cx = border.left + pad.left
+    let cy = border.top + pad.top
+    let lines: Vec<LayoutBox> = []
+    let text_h = 0.0
+    if !txt.is_empty() {
+        let atoms: Vec<InlineAtom> = []
+        push_block_text_atoms(mut atoms, mut fonts, txt, state.styled.pool.styles[ps_id.to_u64()], ps_id, href, false)
+        let no_floats: Vec<FloatExclusion> = []
+        let (lb, lh) = layout_inline_atoms_with_floats(mut state, mut fonts, move atoms, cx, cy, cw, ps_id, no_floats.view_of())
+        lines = move lb
+        text_h = lh
+    }
+    let ps2 = state.styled.pool.styles[ps_id.to_u64()]
+    let ch = if ps2.height.resolve_opt(avail_h) is .Some(h) {
+        clamp_content_height(ps2, to_content_h(ps2, h, pad, border), avail_h, pad, border)
+    } else if ps2.aspect_ratio > 0.001 && cw > 0.0 {
+        clamp_content_height(ps2, std.f64.max(text_h, cw / ps2.aspect_ratio), avail_h, pad, border)
+    } else {
+        clamp_content_height(ps2, text_h, avail_h, pad, border)
+    }
+    let bw = cw + h_chrome
+    let bh = ch + pad.top + pad.bottom + border.top + border.bottom
+    let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
+    let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: bw, h: bh }, ps_id, eid, 0u32, 0u16, move lines)
+    attach_bg_image(mut state, mut b)
+    b
+}
+
+priv fn position_absolute_pseudo_box(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    ps_id: u32,
+    txt: str,
+    cb_rect: Rect,
+    href: str,
+) -> LayoutBox {
+    let s = state.styled.pool.styles[ps_id.to_u64()]
+    let margin = resolve_margin(s, cb_rect.w)
+    let left_len = s.left
+    let right_len = s.right
+    let top_len = s.top
+    let bottom_len = s.bottom
+    let avail_w = if s.width.is_auto() && !left_len.is_auto() && !right_len.is_auto() {
+        std.f64.max(0.0, cb_rect.w - left_len.resolve(cb_rect.w) - right_len.resolve(cb_rect.w))
+    } else {
+        cb_rect.w
+    }
+    let b = build_text_pseudo_box(mut state, mut fonts, ps_id, txt, avail_w, cb_rect.h, href)
+    let target_x = if !left_len.is_auto() {
+        cb_rect.x + left_len.resolve(cb_rect.w) + margin.left
+    } else if !right_len.is_auto() {
+        cb_rect.x + cb_rect.w - right_len.resolve(cb_rect.w) - margin.right - b.rect.w
+    } else {
+        cb_rect.x + margin.left
+    }
+    let target_y = if !top_len.is_auto() {
+        cb_rect.y + top_len.resolve(cb_rect.h) + margin.top
+    } else if !bottom_len.is_auto() {
+        cb_rect.y + cb_rect.h - bottom_len.resolve(cb_rect.h) - margin.bottom - b.rect.h
+    } else {
+        cb_rect.y + margin.top
+    }
+    shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
+    b
+}
+
+// If this ::before / ::after is position: absolute, queue it for the nearest
+// positioned ancestor (like an absolute element) and return true.
+priv fn queue_abs_pseudo(mut state: LayoutState, ps_sid: u32, node_id: u32, href: str) -> bool {
+    let ps = state.styled.pool.styles[ps_sid.to_u64()]
+    if ps.position != Position.Absolute || !ps.has_content || ps.display == Display.None {
+        return false
+    }
+    let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
+    state.pending_abs.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid, ps_text: move txt })
+    true
+}
+
 priv fn drain_pending_abs(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -4580,7 +4711,11 @@ priv fn drain_pending_abs(
     let n_abs = local_abs.len()
     for ai in 0..n_abs {
         let pa = local_abs[n_abs - 1u64 - ai]
-        let ab = position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href)
+        let ab = if pa.is_pseudo {
+            position_absolute_pseudo_box(mut state, mut fonts, pa.ps_sid, pa.ps_text, pad_rect, pa.href)
+        } else {
+            position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href)
+        }
         children_boxes.push(move ab)
     }
 }
@@ -4773,6 +4908,9 @@ priv fn layout_block_pseudo_elem(
     mut children_boxes: Vec<LayoutBox>,
     active_floats: [FloatExclusion],
 ) -> () {
+    if queue_abs_pseudo(mut state, ps_sid, node_id, href) {
+        return
+    }
     let ps = state.styled.pool.styles[ps_sid.to_u64()]
     if !ps.has_content || ps.display == Display.None {
         return
@@ -5754,7 +5892,7 @@ priv fn push_block_frame_or_leaf(
     }
 
     let sid = state.styled.node_style_id(node_id)
-    let prev_cdepth = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()])
+    let prev_cdepth = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id)
 
     if setup.can_fast_leaf {
         let handled = if !frames.is_empty() {
@@ -6159,7 +6297,7 @@ priv fn layout_block_handle_oof_or_float(
         return true
     }
     if cs_pos == Position.Absolute {
-        state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone() })
+        state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
         return true
     }
     if cs_float != FloatKind.None {
@@ -6190,7 +6328,7 @@ priv fn layout_split_inline_node(
 
     let sid = state.styled.node_style_id(node_id)
     let st = state.styled.pool.styles[sid.to_u64()]
-    let prev_cdepth = counters_enter_node(mut state, st)
+    let prev_cdepth = counters_enter_node(mut state, st, node_id)
     let href = effective_href(state.dom, node_id, inherited_href)
     let has_chrome = inline_has_chrome(st)
     let cur_sid = sid
@@ -6831,7 +6969,7 @@ priv fn layout_flex_box_impl(
             continue
         }
         if cs.position == Position.Absolute {
-            state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone() })
+            state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
             cid = state.dom.next_sibling(cid)
             continue
         }
@@ -6893,7 +7031,13 @@ priv fn layout_flex_box_impl(
             } else if cs_h_opt is .Some(h_v) {
                 base_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(h_v, v_ch) } else { h_v + v_ch }
             } else {
+                // Measure-only pass: restore CSS counters after it, or the real
+                // layout below counts every counter-increment a second time.
+                let saved_counters = state.counters.clone()
+                let saved_cdepth = state.counter_depth
                 let probe = layout_element(mut state, mut fonts, cid, cw, child_avail_h, href, .None)
+                state.counters = move saved_counters
+                state.counter_depth = saved_cdepth
                 base_main = probe.rect.h
             }
             if cs_min_h_opt is .Some(mn) {
@@ -7519,7 +7663,7 @@ priv fn layout_grid_box_impl(
             continue
         }
         if cs_pos == Position.Absolute {
-            state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone() })
+            state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
             cid = state.dom.next_sibling(cid)
             continue
         }

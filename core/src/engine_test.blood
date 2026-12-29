@@ -231,6 +231,30 @@ test "engine pseudo elements transforms opacity and clipping" {
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/GS")
 }
 
+test "engine counter-increment on ::before counts once per element" {
+    let html = "<html><head><style>body{counter-reset:n}.i::before{counter-increment:n;content:\"N\" counter(n) \"N \"}.col{display:flex;flex-direction:column}.g{display:grid;grid-template-columns:1fr 1fr}</style></head><body><div class=\"col\"><div class=\"i\">a</div><div class=\"i\">b</div></div><div class=\"g\"><div class=\"i\">c</div><div class=\"i\">d</div></div></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "N1N")
+    assert engine_test_bytes_contains_ascii(b, "N2N")
+    assert engine_test_bytes_contains_ascii(b, "N3N")
+    assert engine_test_bytes_contains_ascii(b, "N4N")
+    assert !engine_test_bytes_contains_ascii(b, "N0N")
+    assert !engine_test_bytes_contains_ascii(b, "N5N")
+}
+
+test "engine absolutely positioned ::before with text gets its own box" {
+    let html = "<html><head><style>.s{position:relative;padding-left:30pt}.s::before{content:\"PSX\";position:absolute;left:0;top:0;width:24px;height:24px;background:#00f;color:#fff}</style></head><body><div class=\"s\">body text</div></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, " 18 18 re")
+    assert engine_test_bytes_contains_ascii(b, "PSX")
+}
+
 test "engine 50-page table stress test" {
     let sb = std.bytes.Bytes.with_capacity(131072u64)
     sb.push_str("<!doctype html><html><head><title>50-Page Stress</title><style>")

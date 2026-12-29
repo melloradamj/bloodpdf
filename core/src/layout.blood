@@ -129,6 +129,23 @@ priv struct FloatExclusion {
     rect: Rect
 }
 
+// A float met after inline content of its block (CSS 2.1 §9.5.1 rule 6, Blink NGLineBreaker::HandleFloat):
+// laid out when met, then placed by the line breaker at the top of the line it is met on when it fits
+// beside that line's content so far, else below that line. `atom_idx` is its place in the inline atoms;
+// `x`/`y` are its margin box's top-left once `placed`.
+priv struct InlineFloat {
+    atom_idx: u64
+    fl_box: LayoutBox
+    side: FloatKind
+    clear: ClearKind
+    margin: EdgeValues
+    outer_w: f64
+    outer_h: f64
+    x: f64 = 0.0
+    y: f64 = 0.0
+    placed: bool = false
+}
+
 priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 
 priv struct LayoutState {
@@ -3662,9 +3679,58 @@ priv fn layout_inline_atoms_with_floats(
     block_sid: u32,
     floats: [FloatExclusion],
 ) -> (Vec<LayoutBox>, f64) {
+    let no_inline_floats: Vec<InlineFloat> = []
+    layout_inline_atoms_floats_ex(
+        mut state, mut fonts, move atoms_in, container_x, start_y, max_width, block_sid, floats, mut no_inline_floats,
+    )
+}
+
+// Place the line breaker's unplaced inline floats with atom index <= `upto` at or below `y`
+// (they did not fit on the line they were met on, or came after its end).
+priv fn place_inline_floats_below(
+    mut in_floats: Vec<InlineFloat>,
+    mut fl_all: Vec<FloatExclusion>,
+    upto: u64,
+    y: f64,
+    container_x: f64,
+    max_width: f64,
+) -> () {
+    for fi in 0..in_floats.len() {
+        if in_floats[fi].placed || in_floats[fi].atom_idx > upto {
+            continue
+        }
+        let ow = in_floats[fi].outer_w
+        let oh = in_floats[fi].outer_h
+        let fy = float_clear_y(fl_all.view_of(), in_floats[fi].clear, y)
+        let (py, bl, br) = float_find_band(fl_all.view_of(), container_x, max_width, fy, ow, oh)
+        let px = if in_floats[fi].side == FloatKind.Left { bl } else { br - ow }
+        in_floats[fi].x = px
+        in_floats[fi].y = py
+        in_floats[fi].placed = true
+        fl_all.push(FloatExclusion { side: in_floats[fi].side, rect: Rect { x: px, y: py, w: ow, h: oh } })
+    }
+}
+
+// layout_inline_atoms_with_floats, also placing `in_floats` (floats met among the atoms) as the line
+// breaker reaches them: on the current line when they fit beside its content so far (the line then
+// narrows), else below it. Their positions come back in `in_floats` (`placed`, `x`, `y`).
+priv fn layout_inline_atoms_floats_ex(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    move atoms_in: Vec<InlineAtom>,
+    container_x: f64,
+    start_y: f64,
+    max_width: f64,
+    block_sid: u32,
+    floats_in: [FloatExclusion],
+    mut in_floats: Vec<InlineFloat>,
+) -> (Vec<LayoutBox>, f64) {
     if atoms_in.is_empty() {
         return ([], 0.0)
     }
+    let fl_all: Vec<FloatExclusion> = []
+    for fe in floats_in { fl_all.push(fe) }
+    let n_in_floats = in_floats.len()
 
     let block_style = state.styled.pool.styles[block_sid.to_u64()]
     let allow_wrap = block_style.white_space != WhiteSpace.Nowrap && block_style.white_space != WhiteSpace.Pre
@@ -3728,23 +3794,27 @@ priv fn layout_inline_atoms_with_floats(
         }
 
         // Compute float-narrowed horizontal band for this line
-        let (band_l, band_r) = float_band_edges(floats, container_x, max_width, probe_y, probe_y + est_lh)
+        let (band_l, band_r) = float_band_edges(fl_all.view_of(), container_x, max_width, probe_y, probe_y + est_lh)
         let band_w = band_r - band_l
-        if !floats.is_empty() && band_w < 24.0 {
-            // Advance below shallowest active float
+        let adv_guard: u32 = 0u32
+        while !fl_all.is_empty() && band_w < 24.0 && adv_guard < 64u32 {
+            adv_guard = adv_guard + 1u32
+            // Advance below shallowest active float (again while floats still fill the band)
             let next_y = probe_y + est_lh
-            for fi in 0..floats.len() {
-                let fb = floats[fi].rect.y + floats[fi].rect.h
+            for fi in 0..fl_all.len() {
+                let fb = fl_all[fi].rect.y + fl_all[fi].rect.h
                 if fb > probe_y + 0.1 {
                     next_y = std.f64.min(next_y, fb)
                 }
             }
             if next_y > probe_y + 0.1 {
                 probe_y = next_y
-                let (bl2, br2) = float_band_edges(floats, container_x, max_width, probe_y, probe_y + est_lh)
+                let (bl2, br2) = float_band_edges(fl_all.view_of(), container_x, max_width, probe_y, probe_y + est_lh)
                 band_l = bl2
                 band_r = br2
                 band_w = band_r - band_l
+            } else {
+                break
             }
         }
         if band_w < 1.0 {
@@ -3761,8 +3831,42 @@ priv fn layout_inline_atoms_with_floats(
         let last_break_pos = line_start
         let last_break_src_pos = src_pos
         let last_break_hyphen_idx: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        // A float that does not fit on this line waits until the line ends (and later floats with it)
+        let line_float_wait = false
+        let line_wait_upto: u64 = 0
 
-        while pending_rem.is_some() || src_pos < n {
+        // One more pass with src_pos == n gives floats after the last atom their chance on this line
+        while pending_rem.is_some() || src_pos <= n {
+            if n_in_floats > 0 && pending_rem.is_none() {
+                for fi in 0..n_in_floats {
+                    if in_floats[fi].placed || in_floats[fi].atom_idx > src_pos {
+                        continue
+                    }
+                    let ow = in_floats[fi].outer_w
+                    let oh = in_floats[fi].outer_h
+                    let (fbl, fbr) = float_band_edges(fl_all.view_of(), container_x, max_width, probe_y, probe_y + std.f64.max(1.0, oh))
+                    let fits = !line_float_wait
+                        && float_clear_y(fl_all.view_of(), in_floats[fi].clear, probe_y) <= probe_y + 0.01
+                        && cur_w + indent + ow <= (fbr - fbl) + 0.01
+                    if fits {
+                        let px = if in_floats[fi].side == FloatKind.Left { fbl } else { fbr - ow }
+                        in_floats[fi].x = px
+                        in_floats[fi].y = probe_y
+                        in_floats[fi].placed = true
+                        fl_all.push(FloatExclusion { side: in_floats[fi].side, rect: Rect { x: px, y: probe_y, w: ow, h: oh } })
+                        let (nbl, nbr) = float_band_edges(fl_all.view_of(), container_x, max_width, probe_y, probe_y + est_lh)
+                        band_l = nbl
+                        band_w = std.f64.max(1.0, nbr - nbl)
+                        line_limit = std.f64.max(1.0, band_w - indent)
+                    } else {
+                        line_float_wait = true
+                        line_wait_upto = std.num.max(line_wait_upto, in_floats[fi].atom_idx)
+                    }
+                }
+            }
+            if pending_rem.is_none() && src_pos >= n {
+                break
+            }
             let from_rem = pending_rem.is_some()
             let a = match pending_rem {
                 .Some(rem) => rem.clone()
@@ -3973,6 +4077,12 @@ priv fn layout_inline_atoms_with_floats(
             probe_y = probe_y + max_lh_est
             line_idx = line_idx + 1u64
         }
+        if line_float_wait {
+            place_inline_floats_below(mut in_floats, mut fl_all, line_wait_upto, probe_y, container_x, max_width)
+        }
+    }
+    if n_in_floats > 0 {
+        place_inline_floats_below(mut in_floats, mut fl_all, n, probe_y, container_x, max_width)
     }
 
     if line_ranges.is_empty() {
@@ -5631,6 +5741,109 @@ priv fn layout_block_pseudo_elem(
     }
 }
 
+// Lay out a float's box at its used width (its own width, else shrink-to-fit), not yet placed.
+priv fn layout_float_box(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    cid: u32,
+    flow_w: f64,
+    child_avail_h: f64,
+    href: str,
+) -> LayoutBox {
+    let csid = state.styled.node_style_id(cid)
+    let fl_s = state.styled.pool.styles[csid.to_u64()]
+    let fl_pad = resolve_padding(fl_s, flow_w)
+    let fl_border = resolve_border(fl_s)
+    let fl_margin = resolve_margin(fl_s, flow_w)
+    let fl_w = if fl_s.width.resolve_opt(flow_w) is .Some(w) {
+        let cfw = clamp_content_width(fl_s, to_content_w(fl_s, w, fl_pad, fl_border), flow_w, fl_pad, fl_border)
+        cfw + fl_pad.left + fl_pad.right + fl_border.left + fl_border.right
+    } else {
+        let iw = measure_node_intrinsic(state, fonts, cid, 0u32)
+        let hm = std.f64.max(0.0, fl_margin.left) + std.f64.max(0.0, fl_margin.right)
+        std.f64.min(std.f64.max(0.0, iw.max_w - hm) + 0.05, std.f64.max(1.0, flow_w - hm))
+    }
+    layout_element(mut state, mut fonts, cid, flow_w, child_avail_h, href, .Some(fl_w))
+}
+
+// The lowest y at or below `fl_y` past which floats of `clear` side end.
+priv fn float_clear_y(floats: [FloatExclusion], clear: ClearKind, fl_y: f64) -> f64 {
+    let y = fl_y
+    if clear != ClearKind.None {
+        for fi in 0..floats.len() {
+            let f = floats[fi]
+            if clear == ClearKind.Both
+                || (clear == ClearKind.Left && f.side == FloatKind.Left)
+                || (clear == ClearKind.Right && f.side == FloatKind.Right)
+            {
+                y = std.f64.max(y, f.rect.y + f.rect.h)
+            }
+        }
+    }
+    y
+}
+
+// Where a float's margin box (outer_w x outer_h) goes, from `fl_y` down: the first y where the band
+// between the other floats is wide enough (or free of floats). Returns (y, band left, band right).
+priv fn float_find_band(
+    floats: [FloatExclusion],
+    content_x: f64,
+    flow_w: f64,
+    fl_y: f64,
+    outer_w: f64,
+    outer_h: f64,
+) -> (f64, f64, f64) {
+    let y = fl_y
+    let guard: u32 = 0u32
+    while guard < 32u32 {
+        let (bl, br) = float_band_edges(floats, content_x, flow_w, y, y + std.f64.max(1.0, outer_h))
+        if (br - bl) + 0.5 >= outer_w || (bl == content_x && br == content_x + flow_w) {
+            return (y, bl, br)
+        }
+        let next_y = y + 1.0e9
+        for fi in 0..floats.len() {
+            let fb = floats[fi].rect.y + floats[fi].rect.h
+            if fb > y + 0.1 {
+                next_y = std.f64.min(next_y, fb)
+            }
+        }
+        if next_y > y + 1.0e8 {
+            return (y, content_x, content_x + flow_w)
+        }
+        y = next_y
+        guard = guard + 1u32
+    }
+    (y, content_x, content_x + flow_w)
+}
+
+// Move a placed float's box (margin box top-left at x, y) into place and record it.
+priv fn push_placed_float(
+    mut state: LayoutState,
+    move fl_box: LayoutBox,
+    side: FloatKind,
+    x: f64,
+    y: f64,
+    flow_w: f64,
+    child_avail_h: f64,
+    mut active_floats: Vec<FloatExclusion>,
+    mut children_boxes: Vec<LayoutBox>,
+) -> () {
+    let b = fl_box
+    let flm = box_margin(b, state.edges)
+    shift_box_tree(mut state, mut b, (x + flm.left) - b.rect.x, (y + flm.top) - b.rect.y)
+    apply_relative_offset(mut state, mut b, flow_w, child_avail_h)
+    active_floats.push(FloatExclusion {
+        side
+        rect: Rect {
+            x: b.rect.x - flm.left
+            y: b.rect.y - flm.top
+            w: b.rect.w + flm.left + flm.right
+            h: b.rect.h + flm.top + flm.bottom
+        }
+    })
+    children_boxes.push(move b)
+}
+
 priv fn layout_block_float_child(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -5645,73 +5858,49 @@ priv fn layout_block_float_child(
     mut active_floats: Vec<FloatExclusion>,
     mut children_boxes: Vec<LayoutBox>,
 ) -> () {
-    let csid = state.styled.node_style_id(cid)
-    let fl_s = state.styled.pool.styles[csid.to_u64()]
-    let fl_pad = resolve_padding(fl_s, flow_w)
-    let fl_border = resolve_border(fl_s)
-    let fl_margin = resolve_margin(fl_s, flow_w)
-    let fl_w = if fl_s.width.resolve_opt(flow_w) is .Some(w) {
-        let cfw = clamp_content_width(fl_s, to_content_w(fl_s, w, fl_pad, fl_border), flow_w, fl_pad, fl_border)
-        cfw + fl_pad.left + fl_pad.right + fl_border.left + fl_border.right
-    } else {
-        let iw = measure_node_intrinsic(state, fonts, cid, 0u32)
-        let hm = std.f64.max(0.0, fl_margin.left) + std.f64.max(0.0, fl_margin.right)
-        std.f64.min(std.f64.max(0.0, iw.max_w - hm) + 0.05, std.f64.max(1.0, flow_w - hm))
-    }
-    let fl_box = layout_element(mut state, mut fonts, cid, flow_w, child_avail_h, href, .Some(fl_w))
+    let fl_box = layout_float_box(mut state, mut fonts, cid, flow_w, child_avail_h, href)
+    place_float_box(
+        mut state, move fl_box, cs_float, cs_clear, content_x, flow_w, child_avail_h, cursor_y,
+        mut active_floats, mut children_boxes,
+    )
+}
+
+// Place a laid-out float at or below `cursor_y` (CSS 2.1 §9.5.1) and record it.
+priv fn place_float_box(
+    mut state: LayoutState,
+    move fl_box: LayoutBox,
+    cs_float: FloatKind,
+    cs_clear: ClearKind,
+    content_x: f64,
+    flow_w: f64,
+    child_avail_h: f64,
+    cursor_y: f64,
+    mut active_floats: Vec<FloatExclusion>,
+    mut children_boxes: Vec<LayoutBox>,
+) -> () {
     let flm = box_margin(fl_box, state.edges)
     let fl_outer_w = fl_box.rect.w + flm.left + flm.right
     let fl_outer_h = fl_box.rect.h + flm.top + flm.bottom
-    let fl_y = cursor_y
-    if cs_clear != ClearKind.None {
-        for fi in 0..active_floats.len() {
-            let f = active_floats[fi]
-            if cs_clear == ClearKind.Both
-                || (cs_clear == ClearKind.Left && f.side == FloatKind.Left)
-                || (cs_clear == ClearKind.Right && f.side == FloatKind.Right)
-            {
-                fl_y = std.f64.max(fl_y, f.rect.y + f.rect.h)
-            }
-        }
+    let fl_y = float_clear_y(active_floats.view_of(), cs_clear, cursor_y)
+    let (py, bl, br) = float_find_band(active_floats.view_of(), content_x, flow_w, fl_y, fl_outer_w, fl_outer_h)
+    let px = if cs_float == FloatKind.Left { bl } else { br - fl_outer_w }
+    push_placed_float(mut state, move fl_box, cs_float, px, py, flow_w, child_avail_h, mut active_floats, mut children_boxes)
+}
+
+// Place the floats a block met after inline content that the line breaker did not place (the
+// inline content went another way): at the current position, as floats met between blocks.
+priv fn place_leftover_inline_floats(mut state: LayoutState, mut frame: BlockFrame) -> () {
+    if frame.inline_floats.is_empty() {
+        return
     }
-    let guard: u32 = 0u32
-    let placed_x = content_x
-    while guard < 32u32 {
-        let (bl, br) = float_band_edges(active_floats.view_of(), content_x, flow_w, fl_y, fl_y + std.f64.max(1.0, fl_outer_h))
-        if (br - bl) + 0.5 >= fl_outer_w || (bl == content_x && br == content_x + flow_w) {
-            placed_x = if cs_float == FloatKind.Left {
-                bl + flm.left
-            } else {
-                br - flm.right - fl_box.rect.w
-            }
-            break
-        }
-        let next_y = fl_y + 1.0e9
-        for fi in 0..active_floats.len() {
-            let fb = active_floats[fi].rect.y + active_floats[fi].rect.h
-            if fb > fl_y + 0.1 {
-                next_y = std.f64.min(next_y, fb)
-            }
-        }
-        if next_y > fl_y + 1.0e8 {
-            placed_x = if cs_float == FloatKind.Left { content_x + flm.left } else { content_x + flow_w - flm.right - fl_box.rect.w }
-            break
-        }
-        fl_y = next_y
-        guard = guard + 1u32
+    let fls = std.mem.take(mut frame.inline_floats)
+    for f in move fls {
+        place_float_box(
+            mut state, move f.fl_box, f.side, f.clear, frame.setup.content_x, frame.setup.flow_w,
+            frame.setup.child_avail_h, frame.cursor_y, mut frame.active_floats, mut frame.children_boxes,
+        )
+        frame.float_boxes = frame.float_boxes + 1u64
     }
-    shift_box_tree(mut state, mut fl_box, placed_x - fl_box.rect.x, (fl_y + flm.top) - fl_box.rect.y)
-    apply_relative_offset(mut state, mut fl_box, flow_w, child_avail_h)
-    active_floats.push(FloatExclusion {
-        side: cs_float
-        rect: Rect {
-            x: fl_box.rect.x - flm.left
-            y: fl_box.rect.y - flm.top
-            w: fl_outer_w
-            h: fl_outer_h
-        }
-    })
-    children_boxes.push(move fl_box)
 }
 
 priv fn layout_block_apply_multicol(
@@ -7373,6 +7562,8 @@ priv struct BlockFrame {
     // Float boxes in children_boxes: they do not separate a parent's top
     // margin from its first in-flow child's (CSS 2.1 §8.3.1).
     float_boxes: u64
+    // Floats met after inline content still in pending_inline
+    inline_floats: Vec<InlineFloat> = []
 }
 
 priv fn is_plain_block_element(state: LayoutState, node_id: u32) -> bool {
@@ -7803,10 +7994,12 @@ priv fn flush_block_frame_inline(
     apply_prev_mb: bool,
 ) -> () {
     if frame.pending_inline.is_empty() {
+        place_leftover_inline_floats(mut state, mut frame)
         return
     }
     if !has_meaningful_inline_atoms(frame.pending_inline.view_of()) {
         frame.pending_inline.truncate(0u64)
+        place_leftover_inline_floats(mut state, mut frame)
         return
     }
     if apply_prev_mb && frame.has_prev_block {
@@ -7815,14 +8008,28 @@ priv fn flush_block_frame_inline(
         frame.prev_margin_bottom = 0.0
     }
     let flush_atoms = std.mem.take(mut frame.pending_inline)
-    let (lines, lh) = layout_inline_atoms_with_floats(
+    let in_floats = std.mem.take(mut frame.inline_floats)
+    let (lines, lh) = layout_inline_atoms_floats_ex(
         mut state, mut fonts, move flush_atoms, frame.setup.content_x, frame.cursor_y, frame.setup.flow_w,
-        f_sid, frame.active_floats.view_of(),
+        f_sid, frame.active_floats.view_of(), mut in_floats,
     )
+    // Floats paint before the line boxes' inline content (CSS 2.1 Appendix E)
+    for f in move in_floats {
+        if f.placed {
+            push_placed_float(
+                mut state, move f.fl_box, f.side, f.x, f.y, frame.setup.flow_w, frame.setup.child_avail_h,
+                mut frame.active_floats, mut frame.children_boxes,
+            )
+            frame.float_boxes = frame.float_boxes + 1u64
+        } else {
+            frame.inline_floats.push(move f)
+        }
+    }
     for lb in move lines {
         frame.children_boxes.push(move lb)
     }
     frame.cursor_y = frame.cursor_y + lh
+    place_leftover_inline_floats(mut state, mut frame)
 }
 
 priv fn inline_contains_block(state: LayoutState, node_id: u32, depth: u32) -> bool {
@@ -8029,6 +8236,23 @@ priv fn layout_block_handle_oof_or_float(
     }
     if cs_pos == Position.Absolute {
         state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
+        return true
+    }
+    if cs_float != FloatKind.None && has_meaningful_inline_atoms(frame.pending_inline.view_of()) {
+        // After inline content: the line breaker places it on that content's last line or below it
+        let fl_box = layout_float_box(mut state, mut fonts, cid, frame.setup.flow_w, frame.setup.child_avail_h, href)
+        let flm = box_margin(fl_box, state.edges)
+        let ow = fl_box.rect.w + flm.left + flm.right
+        let oh = fl_box.rect.h + flm.top + flm.bottom
+        frame.inline_floats.push(InlineFloat {
+            atom_idx: frame.pending_inline.len()
+            fl_box: move fl_box
+            side: cs_float
+            clear: cs_clear
+            margin: flm
+            outer_w: ow
+            outer_h: oh
+        })
         return true
     }
     if cs_float != FloatKind.None {
@@ -8412,6 +8636,7 @@ priv fn layout_block_push_into(
             flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
         } else {
             frame.pending_inline.truncate(0u64)
+            place_leftover_inline_floats(mut state, mut frame)
             if frame.has_prev_block {
                 if frame.setup.has_bot_collapse_barrier {
                     frame.cursor_y = frame.cursor_y + frame.prev_margin_bottom

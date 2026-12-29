@@ -1446,6 +1446,10 @@ pub struct ComputedStyle {
     pub list_style_string: str
     // Style id (in the StylePool) of the element's ::marker, or 0 when no ::marker rule matched
     pub marker_sid: u32
+    // Style ids of the element's ::first-letter and ::first-line (0: no rule matched). The
+    // ::first-letter style inherits from the ::first-line one when both apply (CSS Pseudo 4 §3).
+    pub first_letter_sid: u32 = 0
+    pub first_line_sid: u32 = 0
     // `quotes`: pairs of open/close strings; empty with quotes_none false means `auto`
     pub quotes: Vec<str>
     pub quotes_none: bool
@@ -2056,6 +2060,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.overflow_wrap_break != b.overflow_wrap_break
         || a.list_style_type != b.list_style_type || a.list_style_inside != b.list_style_inside
         || a.list_style_string != b.list_style_string || a.marker_sid != b.marker_sid
+        || a.first_letter_sid != b.first_letter_sid || a.first_line_sid != b.first_line_sid
         || a.quotes_none != b.quotes_none || a.text_align_legacy != b.text_align_legacy
         || !str_vec_eq(a.quotes.view_of(), b.quotes.view_of())
     {

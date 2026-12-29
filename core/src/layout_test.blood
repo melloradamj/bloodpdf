@@ -4612,3 +4612,187 @@ test "layout tabular-nums text uses the font's tnum glyphs like Chrome" {
     assert wp > 5.0
     assert lt_approx(lt_runs_width(lt_must_id(lo, "lt"), lo), 2.0 * wp, 0.01)
 }
+
+// ============================================================================
+// ::first-letter and ::first-line (CSS Pseudo-Elements 4 §2)
+// ============================================================================
+
+// The run whose text is exactly `t`
+priv fn lt_run_exact(lo: LayoutOutput, t: str) -> Option<TextRun> {
+    let runs: Vec<TextRun> = []
+    lt_collect_runs(lo.root, lo, mut runs)
+    for i in 0..runs.len() {
+        if runs[i].text == t {
+            return .Some(runs[i].clone())
+        }
+    }
+    .None
+}
+
+test "layout floated ::first-letter is a drop cap the first lines wrap around" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      p { margin: 0; width: 300pt; }
+      p::first-letter { float: left; font-size: 30pt; line-height: 30pt; color: #ff0000; }
+    </style></head><body>
+    <p id="p">Hello world, this paragraph has enough words to wrap onto several lines in its box so that
+    the drop cap spans the first lines and the later lines go back to the left edge of the box. More
+    words follow here so that there are surely more lines below the floated letter than beside it.</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    assert lt_run_exact(lo, "H") is .Some(_)
+    if lt_run_exact(lo, "H") is .Some(cap) {
+        assert lt_approx(cap.font_size, 30.0, 0.01)
+        assert cap.color == Color.rgb(255u8, 0u8, 0u8)
+        assert cap.x < 2.0
+    }
+    // "ello" starts the first line beside the float; the lines below the 30pt float start at 0
+    let rest = lt_run_with(lo, "ello")
+    assert rest.x > 15.0
+    assert lt_approx(rest.font_size, 10.0, 0.01)
+    let lines: Vec<Rect> = []
+    lt_collect_lines(lt_must_id(lo, "p"), mut lines)
+    assert lines.len() >= 4u64
+    let beside: u32 = 0u32
+    for r in lines {
+        if r.y < 30.0 - 0.1 {
+            assert r.x > 15.0
+            beside = beside + 1u32
+        } else {
+            assert lt_approx(r.x, 0.0, 0.5)
+        }
+    }
+    assert beside == 3u32
+}
+
+test "layout ::first-letter takes punctuation and the style of the inline it is in" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; color: #000000; }
+      p { margin: 0; }
+      p::first-letter { font-size: 20pt; }
+      em { color: #0000ff; }
+    </style></head><body>
+    <p>  “Quoted” first word.</p>
+    <p><em>Nested</em> start.</p>
+    <p>— dash.</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    assert lt_run_exact(lo, "“Q") is .Some(_)
+    if lt_run_exact(lo, "“Q") is .Some(q) {
+        assert lt_approx(q.font_size, 20.0, 0.01)
+    }
+    assert lt_run_exact(lo, "N") is .Some(_)
+    if lt_run_exact(lo, "N") is .Some(nr) {
+        assert lt_approx(nr.font_size, 20.0, 0.01)
+        assert nr.color == Color.rgb(0u8, 0u8, 255u8)
+    }
+    assert lt_approx(lt_run_with(lo, "ested").font_size, 10.0, 0.01)
+    assert lt_run_exact(lo, "—") is .Some(_)
+}
+
+test "layout ::first-letter of generated ::before content" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      p { margin: 0; }
+      p::before { content: "Note: "; }
+      p::first-letter { font-size: 24pt; }
+    </style></head><body><p>text</p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    assert lt_run_exact(lo, "N") is .Some(_)
+    if lt_run_exact(lo, "N") is .Some(nr) {
+        assert lt_approx(nr.font_size, 24.0, 0.01)
+    }
+    assert lt_has_text(lo, "ote:")
+    assert lt_has_text(lo, "text")
+}
+
+test "layout ::first-line styles only the first line and breaks it with its own widths" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 1.4; }
+      p { margin: 0; width: 200pt; }
+      p::first-line { font-size: 20pt; color: #00ff00; }
+    </style></head><body>
+    <p id="p">aaa bbb ccc ddd eee fff ggg hhh iii jjj kkk lll mmm nnn ooo ppp qqq rrr sss ttt uuu vvv www xxx</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let p = lt_must_id(lo, "p")
+    let runs: Vec<TextRun> = []
+    lt_collect_runs(p, lo, mut runs)
+    assert runs.len() >= 2u64
+    let first = runs[0]
+    assert lt_approx(first.font_size, 20.0, 0.01)
+    assert first.color == Color.rgb(0u8, 255u8, 0u8)
+    assert first.text.starts_with("aaa")
+    let second = runs[1]
+    assert lt_approx(second.font_size, 10.0, 0.01)
+    // the first line holds about half the words of the next one (twice the font size), and
+    // it still fits its box
+    assert first.text.len() * 3u64 < second.text.len() * 2u64
+    assert first.width <= 200.5
+    // the first line box is as tall as the bigger strut
+    let lines: Vec<Rect> = []
+    lt_collect_lines(p, mut lines)
+    assert lines[0].h > lines[1].h + 4.0
+}
+
+test "layout ::first-line of a block is the first line of its first block child" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 14pt; }
+      div::first-line { color: #ff0000; }
+      p { margin: 0; width: 120pt; }
+    </style></head><body>
+    <div><p>alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu</p><p>second paragraph</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    assert lt_run_with(lo, "alpha").color == Color.rgb(255u8, 0u8, 0u8)
+    assert lt_run_with(lo, "lambda").color == Color.rgb(0u8, 0u8, 0u8)
+    assert lt_run_with(lo, "second").color == Color.rgb(0u8, 0u8, 0u8)
+}
+
+test "layout float inside an inline element is placed as a float" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      p { margin: 0; width: 300pt; }
+      .f { float: right; width: 50pt; height: 30pt; }
+    </style></head><body>
+    <p><span>Words before <span id="f" class="f"></span> and after the float in the span.</span></p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let f = lt_must_id(lo, "f")
+    assert lt_approx(f.rect.x, 250.0, 0.5)
+    assert lt_approx(f.rect.w, 50.0, 0.5)
+    assert lt_approx(f.rect.h, 30.0, 0.5)
+}
+
+test "layout shrink-to-fit width counts text-indent and floats among the inline content" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      .a { float: left; text-indent: 30pt; }
+      .b { float: left; clear: left; }
+      .c { float: left; width: 40pt; height: 10pt; }
+      .d { float: left; clear: left; }
+    </style></head><body>
+    <div id="a" class="a">Word</div>
+    <div id="b" class="b">Word</div>
+    <div id="d" class="d"><span class="c"></span>Word</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let wa = lt_must_id(lo, "a").rect.w
+    let wb = lt_must_id(lo, "b").rect.w
+    assert lt_approx(wa, wb + 30.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, wb + 40.0, 0.2)
+}

@@ -2970,6 +2970,8 @@ priv enum CssPseudoElem {
     Before
     After
     Marker
+    FirstLetter
+    FirstLine
 }
 
 priv enum CssPseudoClass {
@@ -3279,6 +3281,11 @@ priv fn css_parse_compound_depth(s: str, mut pos: u64, depth: u32) -> Option<Css
                 pseudo_elem = CssPseudoElem.After
             } else if pname == "marker" && is_double {
                 pseudo_elem = CssPseudoElem.Marker
+            } else if pname == "first-letter" {
+                // also the CSS 2 one-colon form
+                pseudo_elem = CssPseudoElem.FirstLetter
+            } else if pname == "first-line" {
+                pseudo_elem = CssPseudoElem.FirstLine
             } else if is_double {
                 // A pseudo-element we do not draw (::first-line, ::placeholder, ::selection...):
                 // the rule must not style the element itself.
@@ -6851,6 +6858,7 @@ priv fn css_collect_matching_rule_ids(
     mut before_ids: Vec<u32>,
     mut after_ids: Vec<u32>,
     mut marker_ids: Vec<u32>,
+    mut line_letter_ids: Vec<u32>,
     mut any_custom_prop: bool,
 ) {
     for bi in 0..bucket.len() {
@@ -6865,6 +6873,7 @@ priv fn css_collect_matching_rule_ids(
                 CssPseudoElem.Before => before_ids.push(ridx_u32)
                 CssPseudoElem.After => after_ids.push(ridx_u32)
                 CssPseudoElem.Marker => marker_ids.push(ridx_u32)
+                CssPseudoElem.FirstLetter | CssPseudoElem.FirstLine => line_letter_ids.push(ridx_u32)
             }
         }
     }
@@ -7121,10 +7130,12 @@ priv fn css_compute_single_element(
     mut before_ids: Vec<u32>,
     mut after_ids: Vec<u32>,
     mut marker_ids: Vec<u32>,
+    mut line_letter_ids: Vec<u32>,
     mut matched_main: Vec<CssMatchedDecl>,
     mut matched_before: Vec<CssMatchedDecl>,
     mut matched_after: Vec<CssMatchedDecl>,
     mut matched_marker: Vec<CssMatchedDecl>,
+    mut matched_line_letter: Vec<CssMatchedDecl>,
 ) -> bool {
     let idx = node_id.to_u64()
     let parent_sid = node_style[parent_id.to_u64()]
@@ -7203,6 +7214,7 @@ priv fn css_compute_single_element(
     before_ids.truncate(0)
     after_ids.truncate(0)
     marker_ids.truncate(0)
+    line_letter_ids.truncate(0)
     let any_custom_prop = false
 
     // Gather matching rule IDs from O(1) indexed buckets (zero allocations!)
@@ -7210,7 +7222,7 @@ priv fn css_compute_single_element(
         if ive > ivs {
             let id_v: view str = tree.text_buf[ivs..ive]
             if index.by_id.lookup(id_v) is .Some(bi) {
-                css_collect_matching_rule_ids(index.buckets[bi.to_u64()].view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut any_custom_prop)
+                css_collect_matching_rule_ids(index.buckets[bi.to_u64()].view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut line_letter_ids, mut any_custom_prop)
             }
         }
     }
@@ -7229,7 +7241,7 @@ priv fn css_compute_single_element(
             }
             let cls_v: view str = tree.text_buf[cs..ci]
             if index.by_class.lookup(cls_v) is .Some(bi) {
-                css_collect_matching_rule_ids(index.buckets[bi.to_u64()].view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut any_custom_prop)
+                css_collect_matching_rule_ids(index.buckets[bi.to_u64()].view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut line_letter_ids, mut any_custom_prop)
             }
         }
     }
@@ -7238,17 +7250,17 @@ priv fn css_compute_single_element(
         if tid_u < dom.tag_bucket.len() {
             let bi = dom.tag_bucket[tid_u]
             if bi != DOM_NONE {
-                css_collect_matching_rule_ids(index.buckets[bi.to_u64()].view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut any_custom_prop)
+                css_collect_matching_rule_ids(index.buckets[bi.to_u64()].view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut line_letter_ids, mut any_custom_prop)
             }
         }
     } else {
         let lt = std.text.ascii_lower_str(tree.tag_pool[node.tag_id.to_u64()])
         if index.by_tag.lookup(lt) is .Some(bi) {
-            css_collect_matching_rule_ids(index.buckets[bi.to_u64()].view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut any_custom_prop)
+            css_collect_matching_rule_ids(index.buckets[bi.to_u64()].view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut line_letter_ids, mut any_custom_prop)
         }
     }
     if !index.universal.is_empty() {
-        css_collect_matching_rule_ids(index.universal.view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut any_custom_prop)
+        css_collect_matching_rule_ids(index.universal.view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut line_letter_ids, mut any_custom_prop)
     }
 
     let style_span = css_node_find_attr_span(tree, node_id, dom.style_name_id)
@@ -7261,7 +7273,7 @@ priv fn css_compute_single_element(
     // Fast exact rule-signature cache: identical (parent_sid, cp_scope, matched_rule_ids)
     // with no inline style, no presentational hints, no pseudo-elements, no --* decls, and not <html>
     let can_cache = !has_inline_style && !has_pres && before_ids.is_empty() && after_ids.is_empty()
-        && marker_ids.is_empty() && !any_custom_prop && !is_html_elem
+        && marker_ids.is_empty() && line_letter_ids.is_empty() && !any_custom_prop && !is_html_elem
     let sig_h: u64 = if can_cache { css_sig_hash(parent_sid, cp_scope, main_ids.view_of()) } else { 0u64 }
     if can_cache {
         if sig_cache.get_view(sig_h) is .Some(eidxs) {
@@ -7398,6 +7410,37 @@ priv fn css_compute_single_element(
         computed.marker_sid = pool.intern(move pm)
     }
 
+    // ::first-line inherits from the element, ::first-letter from ::first-line when there is one
+    // (Blink computes it with the first-line style of its container as parent)
+    if !line_letter_ids.is_empty() {
+        matched_line_letter.truncate(0)
+        for i in 0..line_letter_ids.len() {
+            let r = index.rules[line_letter_ids[i].to_u64()]
+            if r.sel.pseudo_elem == CssPseudoElem.FirstLine {
+                css_push_rule_decls(mut matched_line_letter, r)
+            }
+        }
+        let letter_parent = computed.clone()
+        if !matched_line_letter.is_empty() {
+            let pl = css_inherit_from(computed)
+            let _ = css_apply_matched_list(mut pl, computed, mut matched_line_letter, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+            letter_parent = pl.clone()
+            computed.first_line_sid = pool.intern(move pl)
+        }
+        matched_line_letter.truncate(0)
+        for i in 0..line_letter_ids.len() {
+            let r = index.rules[line_letter_ids[i].to_u64()]
+            if r.sel.pseudo_elem == CssPseudoElem.FirstLetter {
+                css_push_rule_decls(mut matched_line_letter, r)
+            }
+        }
+        if !matched_line_letter.is_empty() {
+            let pf = css_inherit_from(letter_parent)
+            let _ = css_apply_matched_list(mut pf, letter_parent, mut matched_line_letter, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+            computed.first_letter_sid = pool.intern(move pf)
+        }
+    }
+
     let sid = pool.intern(move computed)
     node_style[idx] = sid
 
@@ -7465,10 +7508,12 @@ pub struct CssStyleSession {
     before_ids: Vec<u32>
     after_ids: Vec<u32>
     marker_ids: Vec<u32>
+    line_letter_ids: Vec<u32>
     matched_main: Vec<CssMatchedDecl>
     matched_before: Vec<CssMatchedDecl>
     matched_after: Vec<CssMatchedDecl>
     matched_marker: Vec<CssMatchedDecl>
+    matched_line_letter: Vec<CssMatchedDecl>
     child_tmp: Vec<u32>
     // Quote nesting depth for open-quote / close-quote, in document order
     quote_depth: i32
@@ -7494,10 +7539,12 @@ pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: 
         before_ids: []
         after_ids: []
         marker_ids: []
+        line_letter_ids: []
         matched_main: []
         matched_before: []
         matched_after: []
         matched_marker: []
+        matched_line_letter: []
         child_tmp: []
         quote_depth: 0
     }
@@ -7667,10 +7714,12 @@ priv fn css_session_walk_subtree(
             mut s.before_ids,
             mut s.after_ids,
             mut s.marker_ids,
+            mut s.line_letter_ids,
             mut s.matched_main,
             mut s.matched_before,
             mut s.matched_after,
             mut s.matched_marker,
+            mut s.matched_line_letter,
         )
         let next_cp_scope = if defined_cp { item.node_id } else { item.cp_scope }
 

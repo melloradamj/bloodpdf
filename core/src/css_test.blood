@@ -2445,3 +2445,38 @@ test "css font-variant-numeric and font-feature-settings numeric features inheri
     assert f.font_numeric == NUM_TNUM && f.font_variant == FontVariant.SmallCaps
     assert css_test_sty(st, tree, "g").font_feat_on == 0u8
 }
+
+test "css ::first-letter and ::first-line styles, also in the one-colon form, with first-letter inheriting from first-line" {
+    let html = """
+        <p id="a">Drop cap</p>
+        <p id="b">Legacy</p>
+        <p id="c">Plain</p>
+    """
+    let css = """
+        p { color: #111111; font-weight: 400; }
+        #a::first-line { font-weight: 700; color: #0000ff; }
+        #a::first-letter { float: left; font-size: 3em; color: #ff0000; }
+        #b:first-letter { font-size: 2em; }
+        #b:first-line { text-transform: uppercase; }
+    """
+    let tree = parse_html(html)
+    let sheet = parse_stylesheet(css)
+    let st = compute_styles(tree, sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    // the rules style the pseudo-elements, not the element itself
+    assert a.font_weight == 400 && a.color == Color.rgb(17, 17, 17) && a.float == FloatKind.None
+    assert a.first_line_sid != 0u32 && a.first_letter_sid != 0u32
+    let fl = st.pool.get(a.first_line_sid)
+    assert fl.font_weight == 700 && fl.color == Color.rgb(0, 0, 255)
+    let fx = st.pool.get(a.first_letter_sid)
+    assert fx.float == FloatKind.Left && fx.color == Color.rgb(255, 0, 0)
+    assert fx.font_weight == 700
+    assert css_test_approx(fx.font_size, a.font_size * 3.0)
+    let b = css_test_sty(st, tree, "b")
+    assert b.first_letter_sid != 0u32 && b.first_line_sid != 0u32
+    assert css_test_approx(st.pool.get(b.first_letter_sid).font_size, b.font_size * 2.0)
+    assert st.pool.get(b.first_line_sid).text_transform == TextTransform.Uppercase
+    assert b.text_transform == TextTransform.None
+    let c = css_test_sty(st, tree, "c")
+    assert c.first_letter_sid == 0u32 && c.first_line_sid == 0u32
+}

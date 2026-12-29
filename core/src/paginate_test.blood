@@ -14,6 +14,12 @@ priv fn pt_approx(a: f64, b: f64, eps: f64) -> bool {
 }
 
 priv fn pt_run_paginate(html: str, options: RenderOptions) -> PaginationOutput {
+    let fonts = FontRegistry.new()
+    pt_run_paginate_with_fonts(html, options, mut fonts)
+}
+
+// Like the engine: styles, root-element inheritance for margin boxes, layout, pagination.
+priv fn pt_run_paginate_with_fonts(html: str, options: RenderOptions, mut fonts: FontRegistry) -> PaginationOutput {
     let dom = parse_html(html)
     let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
     let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
@@ -37,8 +43,8 @@ priv fn pt_run_paginate(html: str, options: RenderOptions) -> PaginationOutput {
     let content_w = std.f64.max(36.0, page0.width - page0.margin_left - page0.margin_right)
     let content_h = std.f64.max(36.0, page0.height - page0.margin_top - page0.margin_bottom)
     let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
+    sheet_inherit_margin_boxes_from_root(mut sheet, dom, styled.pool, styled.node_style.view_of())
     let title = dom.meta.title.clone()
-    let fonts = FontRegistry.new()
     let lo = layout_document_with_pages(
         move dom,
         move styled,
@@ -542,6 +548,160 @@ test "paginate @page all 6 margin boxes evaluate live counter(page) and counter(
         assert tl.y < 60.0 && tc.y < 60.0 && tr.y < 60.0
         assert bl.y > PAGE_A4_HEIGHT - 60.0 && bc.y > PAGE_A4_HEIGHT - 60.0 && br.y > PAGE_A4_HEIGHT - 60.0
     }
+}
+
+// Margin box text runs on a page whose baseline lies in [y0, y1), left to right.
+priv fn pt_page_runs_in_band(page: PageDisplayList, y0: f64, y1: f64) -> Vec<TextRun> {
+    let out: Vec<TextRun> = []
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.DrawText { run } => {
+                if run.y >= y0 && run.y < y1 {
+                    out.push(run.clone())
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+// "MbSans": the synthetic Latin font (A V space ...) first, then the synthetic Arabic
+// font (U+0628 U+0644 U+0627) under the same family, as MintRender registers scripts.
+priv fn pt_mb_fonts(mut fonts: FontRegistry) -> bool {
+    let ok1 = try {
+        let _ = fonts.register_ttf_owned(FontInput { family: "MbSans", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+        true
+    } catch { PdfError { .. } => false }
+    let ok2 = try {
+        let _ = fonts.register_ttf_owned(FontInput { family: "MbSans", weight: 400, style: FontStyle.Normal, data: font_test_build_arabic_ot_ttf() })?
+        true
+    } catch { PdfError { .. } => false }
+    ok1 && ok2
+}
+
+test "paginate margin box text falls back per character and is reordered by bidi" {
+    let fonts = FontRegistry.new()
+    assert pt_mb_fonts(mut fonts)
+    let html = """
+    <html><head><style>
+      @page {
+        size: 400pt 300pt;
+        margin: 30pt;
+        @top-left { content: "بلا AV"; font-family: MbSans; font-size: 12pt; }
+        @bottom-left { content: "AV بلا"; font-family: MbSans; font-size: 12pt; }
+      }
+    </style></head><body style="font-family: MbSans"><p>AV</p></body></html>
+    """
+    let out = pt_run_paginate_with_fonts(html, RenderOptions.default(), mut fonts)
+    assert out.pages.len() == 1u64
+    let warns: Vec<str> = []
+    fonts.collect_missing_glyph_warnings(mut warns)
+    assert warns.is_empty()
+
+    // Footer "AV <arabic>": LTR run first in the Latin font, then the Arabic run in the
+    // Arabic font of the same family, drawn right after it.
+    let foot = pt_page_runs_in_band(out.pages[0], 270.0, 300.0)
+    assert foot.len() == 2u64
+    assert foot[0].text == "AV " && foot[0].font_id == 14u32
+    assert foot[1].font_id == 15u32 && text_has_rtl_chars(foot[1].text)
+    assert pt_approx(foot[0].x, 30.0, 0.01)
+    assert pt_approx(foot[1].x, foot[0].x + foot[0].width, 0.01)
+    assert foot[0].y == foot[1].y
+
+    // Header "<arabic> AV" in an LTR box: UAX #9 puts the Arabic run first (left), " AV" after it
+    let head = pt_page_runs_in_band(out.pages[0], 0.0, 30.0)
+    assert head.len() == 2u64
+    assert head[0].font_id == 15u32 && text_has_rtl_chars(head[0].text)
+    assert head[1].text == " AV" && head[1].font_id == 14u32
+    assert pt_approx(head[1].x, head[0].x + head[0].width, 0.01)
+}
+
+test "paginate margin box rtl direction right-aligns and orders runs right to left" {
+    let fonts = FontRegistry.new()
+    assert pt_mb_fonts(mut fonts)
+    let html = """
+    <html><head><style>
+      @page {
+        size: 400pt 300pt;
+        margin: 30pt;
+        @bottom-left { content: "AV بلا"; direction: rtl; text-align: start; font-family: MbSans; font-size: 12pt; }
+      }
+    </style></head><body style="font-family: MbSans"><p>AV</p></body></html>
+    """
+    let out = pt_run_paginate_with_fonts(html, RenderOptions.default(), mut fonts)
+    let foot = pt_page_runs_in_band(out.pages[0], 270.0, 300.0)
+    // RTL paragraph: "AV" (level 2) is the first logical run, so it sits at the right edge;
+    // the space (level 1, primary font) and the Arabic run follow it to the left.
+    assert foot.len() == 3u64
+    assert foot[0].font_id == 15u32 && text_has_rtl_chars(foot[0].text)
+    assert foot[1].text == " " && foot[1].font_id == 14u32
+    assert foot[2].text == "AV" && foot[2].font_id == 14u32
+    assert pt_approx(foot[1].x, foot[0].x + foot[0].width, 0.01)
+    assert pt_approx(foot[2].x, foot[1].x + foot[1].width, 0.01)
+    // right edge of the box: left margin + page area ceiled to whole px (30pt + 454px)
+    assert pt_approx(foot[2].x + foot[2].width, 370.5, 0.01)
+}
+
+test "paginate margin box wraps long text into stacked lines inside the box" {
+    let fonts = FontRegistry.new()
+    assert pt_mb_fonts(mut fonts)
+    let html = """
+    <html><head><style>
+      @page {
+        size: 200pt 300pt;
+        margin: 40pt 30pt;
+        @top-left { content: "AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV"; font-family: MbSans; font-size: 10pt; vertical-align: top; }
+      }
+    </style></head><body style="font-family: MbSans"><p>AV</p></body></html>
+    """
+    let out = pt_run_paginate_with_fonts(html, RenderOptions.default(), mut fonts)
+    let head = pt_page_runs_in_band(out.pages[0], 0.0, 40.0)
+    assert head.len() >= 2u64
+    for k in 0..head.len() {
+        assert pt_approx(head[k].x, 30.0, 0.01)
+        assert head[k].x + head[k].width <= 170.0 + 0.01
+        if k > 0u64 {
+            assert head[k].y > head[k - 1u64].y
+        }
+    }
+}
+
+test "paginate margin box inherits the root style and honours text-align and vertical-align" {
+    let fonts = FontRegistry.new()
+    assert pt_mb_fonts(mut fonts)
+    let html = """
+    <html style="font-family: MbSans; font-size: 20px; color: #ff0000"><head><style>
+      @page {
+        size: 300pt 300pt;
+        margin: 30pt;
+        @top-right { content: "AV"; text-align: left; vertical-align: top; padding-top: 15pt; }
+        @bottom-left { content: "av"; font-size: 9px; color: #000; vertical-align: bottom; padding-bottom: 15pt;
+                       text-transform: uppercase; letter-spacing: 2pt; margin-left: -20pt; }
+      }
+    </style></head><body style="font-size: 10pt; color: #000"><p>AV</p></body></html>
+    """
+    let out = pt_run_paginate_with_fonts(html, RenderOptions.default(), mut fonts)
+    let head = pt_page_runs_in_band(out.pages[0], 0.0, 30.0)
+    assert head.len() == 1u64
+    // Size, color and family come from <html> (the page context), not <body> or a fixed default
+    assert pt_approx(head[0].font_size, 15.0, 0.001)
+    assert head[0].color == Color.rgb(255, 0, 0)
+    assert head[0].font_id == 14u32
+    // text-align: left in @top-right starts at the left edge of its box (the left margin)
+    assert pt_approx(head[0].x, 30.0, 0.01)
+    // vertical-align: top + padding-top 15pt (20px): baseline 20px + ascent round(0.8 * 20px) = 36px
+    assert pt_approx(head[0].y, 27.0, 0.001)
+
+    let foot = pt_page_runs_in_band(out.pages[0], 270.0, 300.0)
+    assert foot.len() == 1u64
+    assert foot[0].text == "AV"
+    assert pt_approx(foot[0].letter_spacing, 2.0, 0.001)
+    assert foot[0].color == Color.rgb(0, 0, 0)
+    // margin-left: -20pt moves the box edge from 30pt to 10pt
+    assert pt_approx(foot[0].x, 10.0, 0.01)
+    // vertical-align: bottom + padding-bottom 20px on a 400px page: baseline 400 - 20 - round(0.2 * 9px) = 378px
+    assert pt_approx(foot[0].y, 283.5, 0.001)
 }
 
 // ============================================================================

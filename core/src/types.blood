@@ -1211,7 +1211,28 @@ pub struct PageMarginBox {
     pub border_left: BorderSide = BorderSide.none()
     pub border_right: BorderSide = BorderSide.none()
     pub background_color: Color = Color.transparent()
+    // Full font-family list (font_family holds its first name). Empty: inherited.
+    pub font_families: Vec<str> = []
+    pub letter_spacing: f64 = 0.0
+    pub text_transform: TextTransform = TextTransform.None
+    pub direction: Direction = Direction.Ltr
+    pub white_space: WhiteSpace = WhiteSpace.Normal
+    // margin-* of the box itself: moves its edges inside the page-margin area (negative grows it).
+    pub margin: EdgeValues = EdgeValues.zero()
+    // MB_SET_* bits: inherited properties the box declares. The others come from the
+    // page context, which inherits from the root element (CSS Paged Media 3 §5.3, §3.3).
+    pub set_props: u16 = 0u16
 }
+
+pub const MB_SET_FONT_FAMILY: u16 = 1u16
+pub const MB_SET_FONT_SIZE: u16 = 2u16
+pub const MB_SET_FONT_WEIGHT: u16 = 4u16
+pub const MB_SET_FONT_STYLE: u16 = 8u16
+pub const MB_SET_COLOR: u16 = 16u16
+pub const MB_SET_LETTER_SPACING: u16 = 32u16
+pub const MB_SET_TEXT_TRANSFORM: u16 = 64u16
+pub const MB_SET_DIRECTION: u16 = 128u16
+pub const MB_SET_WHITE_SPACE: u16 = 256u16
 
 @derive(Copy, Eq, Show)
 pub enum PageSelector {

@@ -190,6 +190,56 @@ priv fn tan_f64(x: f64) -> f64 {
 // Page Spec Resolution
 // ============================================================================
 
+// Margin boxes inherit from the page context, which inherits from the root element
+// (CSS Paged Media 3 §3.3, §5.3): fill what a box leaves out from the root's style,
+// as Chrome does (font, size, weight, style, color, letter-spacing, text-transform,
+// direction, white-space).
+priv fn pg_inherit_margin_box(mut mb: PageMarginBox, root: ComputedStyle) -> () {
+    let set = mb.set_props
+    if (set & MB_SET_FONT_FAMILY) == 0u16 {
+        mb.font_families = root.font_family.clone()
+        mb.font_family = if root.font_family.is_empty() { "" } else { root.font_family[0].clone() }
+    }
+    if (set & MB_SET_FONT_SIZE) == 0u16 && root.font_size > 0.0 { mb.font_size = root.font_size }
+    if (set & MB_SET_FONT_WEIGHT) == 0u16 { mb.font_weight = root.font_weight }
+    if (set & MB_SET_FONT_STYLE) == 0u16 { mb.font_style = root.font_style }
+    if (set & MB_SET_COLOR) == 0u16 { mb.color = root.color }
+    if (set & MB_SET_LETTER_SPACING) == 0u16 { mb.letter_spacing = root.letter_spacing }
+    if (set & MB_SET_TEXT_TRANSFORM) == 0u16 { mb.text_transform = root.text_transform }
+    if (set & MB_SET_DIRECTION) == 0u16 { mb.direction = root.direction }
+    if (set & MB_SET_WHITE_SPACE) == 0u16 { mb.white_space = root.white_space }
+    mb.set_props = 0x1FFu16
+}
+
+priv fn pg_sheet_inherit_margin_boxes(mut sheet: Stylesheet, root: ComputedStyle) -> () {
+    for pi in 0..sheet.page_rules.len() {
+        for bi in 0..sheet.page_rules[pi].margin_boxes.len() {
+            pg_inherit_margin_box(mut sheet.page_rules[pi].margin_boxes[bi], root)
+        }
+    }
+}
+
+// Resolves margin boxes against the computed style of <html> (the root element). Called
+// once styles are computed; Paginator.new falls back to the layout root's style.
+pub fn sheet_inherit_margin_boxes_from_root(mut sheet: Stylesheet, dom: DomTree, pool: StylePool, node_style: [u32]) -> () {
+    let has_mb = for pr in sheet.page_rules {
+        if !pr.margin_boxes.is_empty() { break true }
+    } else {
+        false
+    }
+    if !has_mb {
+        return
+    }
+    let hid = dom_find_html(dom).to_u64()
+    if hid >= node_style.len() {
+        return
+    }
+    let sid = node_style[hid].to_u64()
+    if sid < pool.styles.len() {
+        pg_sheet_inherit_margin_boxes(mut sheet, pool.styles[sid])
+    }
+}
+
 priv fn pg_merge_margin_box(mut boxes: Vec<PageMarginBox>, move incoming: PageMarginBox) -> () {
     for i in 0..boxes.len() {
         if boxes[i].kind == incoming.kind {
@@ -378,6 +428,9 @@ pub fn resolve_named_page_geometry(
         margin_right: blink_snap_px_pt(raw.margin_right)
         margin_bottom: blink_snap_px_pt(raw.margin_bottom)
         margin_left: blink_snap_px_pt(raw.margin_left)
+        raw_margin_top: raw.margin_top
+        raw_margin_bottom: raw.margin_bottom
+        raw_height: raw.height
         background: raw.background
         margin_boxes: raw.margin_boxes
         border_top: raw.border_top
@@ -442,11 +495,16 @@ priv fn Paginator.new(
     move run_pool: TextRunPool,
     move extras: Vec<LayoutExtra>,
     root_dir: Direction,
+    root_sid: u64,
 ) -> Paginator {
-    let first = new_page_builder_named(sheet, options, 0u32, "", false, root_dir)
+    let own_sheet = sheet.clone()
+    if root_sid < style_pool.styles.len() {
+        pg_sheet_inherit_margin_boxes(mut own_sheet, style_pool.styles[root_sid])
+    }
+    let first = new_page_builder_named(own_sheet, options, 0u32, "", false, root_dir)
     let orig_y = first.content_y
     Paginator {
-        sheet: sheet.clone()
+        sheet: own_sheet
         options: options.clone()
         style_pool
         edge_pool
@@ -5530,9 +5588,16 @@ priv fn paint_margin_boxes(
             continue
         }
 
-        let mrect = margin_box_region(mb.kind, spec, content_w, content_h, margin_left_lu, raw_right_x)
-        if mrect.w <= 2.0 || mrect.h <= 2.0 {
+        let area = margin_box_region(mb.kind, spec, content_w, content_h, margin_left_lu, raw_right_x)
+        if area.w <= 2.0 || area.h <= 2.0 {
             continue
+        }
+        // The box's own margins move its edges inside the page-margin area (negative grows it)
+        let mrect = Rect {
+            x: area.x + mb.margin.left
+            y: area.y + mb.margin.top
+            w: std.f64.max(1.0, area.w - mb.margin.left - mb.margin.right)
+            h: std.f64.max(1.0, area.h - mb.margin.top - mb.margin.bottom)
         }
 
         let is_top = mb.kind == MarginBoxKind.TopLeft
@@ -5555,13 +5620,6 @@ priv fn paint_margin_boxes(
             })
         }
 
-        let box_rect = Rect {
-            x: mrect.x + mb.padding.left
-            y: mrect.y + mb.padding.top
-            w: std.f64.max(1.0, mrect.w - mb.padding.left - mb.padding.right)
-            h: std.f64.max(1.0, mrect.h - mb.padding.top - mb.padding.bottom)
-        }
-
         // Draw optional margin box border rules
         let y_top = if is_top { mrect.y + mb.padding.top } else { mrect.y + 4.0 }
         let y_bot = if is_top { mrect.y + mrect.h - 4.0 } else { mrect.y + mrect.h - mb.padding.bottom }
@@ -5574,51 +5632,316 @@ priv fn paint_margin_boxes(
             continue
         }
 
-        let families: Vec<str> = if mb.font_family.is_empty() {
-            ["sans-serif"]
+        // Vertical extent of the box. Like Blink's page layout, the page height is a
+        // LayoutUnit, margins are truncated to LayoutUnits, and the page border box is the
+        // page area ceiled to whole px (resolve_page_content_area): top boxes span
+        // [0, margin-top], bottom boxes [margin-top + border box height, page height].
+        let ph_raw = if spec.raw_height > 0.0 { spec.raw_height } else { spec.height }
+        let mt_lu = blink_layout_unit_trunc_pt(if spec.raw_margin_top >= 0.0 { spec.raw_margin_top } else { spec.margin_top })
+        let mb_lu = blink_layout_unit_trunc_pt(if spec.raw_margin_bottom >= 0.0 { spec.raw_margin_bottom } else { spec.margin_bottom })
+        let ph_lu = blink_layout_unit_pt(ph_raw)
+        let (area_y0, area_y1) = if is_side {
+            (mrect.y, mrect.y + mrect.h)
+        } else if is_top {
+            (mb.margin.top, mt_lu - mb.margin.bottom)
         } else {
-            [mb.font_family.clone(), "sans-serif"]
+            let bw_v = page_bdr_w(spec.border_top) + page_bdr_w(spec.border_bottom)
+            let border_box_h = std.f64.max(36.0, blink_ceil_px_pt(ph_lu - mt_lu - mb_lu - bw_v)) + bw_v
+            (mt_lu + border_box_h + mb.margin.top, ph_lu - mb.margin.bottom)
         }
-        let font_id = fonts.resolve(families, mb.font_weight, mb.font_style)
-        let font_size = if mb.font_size > 0.0 { mb.font_size } else { 8.5 }
-        let text_w = fonts.measure_text(font_id, text, font_size, 0.0)
-        let ascent = fonts.ascent_pt(font_id, font_size)
-        let descent = -fonts.descent_pt(font_id, font_size)
-
-        let align = match mb.kind {
-            MarginBoxKind.TopLeft
-            | MarginBoxKind.BottomLeft
-            | MarginBoxKind.LeftTop
-            | MarginBoxKind.LeftMiddle
-            | MarginBoxKind.LeftBottom => TextAlign.Left
-            MarginBoxKind.TopCenter
-            | MarginBoxKind.BottomCenter
-            | MarginBoxKind.TopLeftCorner
-            | MarginBoxKind.TopRightCorner
-            | MarginBoxKind.BottomLeftCorner
-            | MarginBoxKind.BottomRightCorner => TextAlign.Center
-            MarginBoxKind.TopRight
-            | MarginBoxKind.BottomRight
-            | MarginBoxKind.RightTop
-            | MarginBoxKind.RightMiddle
-            | MarginBoxKind.RightBottom => TextAlign.Right
-        }
-        let tx = align_line_x(box_rect.x, box_rect.w, text_w, align)
-        let ty = if is_side {
+        let side_inset: f64 = if is_side { 4.0 } else { 0.0 }
+        let content_y0 = area_y0 + mb.padding.top + side_inset
+        let content_y1 = area_y1 - mb.padding.bottom - side_inset
+        let content_x = mrect.x + mb.padding.left
+        let text_w = std.f64.max(1.0, mrect.w - mb.padding.left - mb.padding.right)
+        let valign = if is_side {
             match mb.kind {
-                MarginBoxKind.LeftTop | MarginBoxKind.RightTop => box_rect.y + ascent + 4.0
-                MarginBoxKind.LeftBottom | MarginBoxKind.RightBottom => box_rect.y + box_rect.h - descent - 4.0
-                _ => box_rect.y + box_rect.h * 0.5 + (ascent - descent) * 0.5
+                MarginBoxKind.LeftTop | MarginBoxKind.RightTop => VerticalAlign.Top
+                MarginBoxKind.LeftBottom | MarginBoxKind.RightBottom => VerticalAlign.Bottom
+                _ => mb.vertical_align
             }
         } else {
-            // Blink default vertical-align: middle inside the @page margin box!
-            box_rect.y + box_rect.h * 0.5 + (ascent - descent) * 0.5
+            mb.vertical_align
         }
-        if fonts.is_truetype(font_id) {
-            ty = blink_snap_px_pt(ty)
+        paint_margin_box_text(mut cmds, mb, text, content_x, text_w, content_y0, content_y1, valign, mut fonts)
+    }
+}
+
+// One laid-out margin box line: shaped runs in visual order and its line box metrics.
+priv struct MbLine {
+    runs: Vec<TextRun>
+    width: f64
+    ascent: f64
+    descent: f64
+}
+
+// [start, end) code point ranges of `cps[from..to]` drawn with one font each: per-character
+// font fallback over the box's font-family list, as body text does (resolve_word_run_font).
+priv fn mb_font_runs(
+    fonts: FontRegistry,
+    primary: u32,
+    families: Vec<str>,
+    weight: u16,
+    style: FontStyle,
+    cps: [u32],
+    from: u64,
+    to: u64,
+) -> Vec<(u32, u64, u64)> {
+    let out: Vec<(u32, u64, u64)> = []
+    let i = from
+    while i < to {
+        let k = i
+        while k + 1u64 < to && (cps[k] == 0x200Cu32 || cps[k] == 0x200Du32) {
+            k += 1u64
         }
-        let run = fonts.shape_run(font_id, text, font_size, mb.color, tx, ty, 0.0, 0.0)
-        cmds.push(DrawCommand.DrawText { run: move run })
+        let fid = fonts.resolve_for_codepoint_with_primary(primary, families, weight, style, cps[k])
+        let start = i
+        i += 1u64
+        while i < to {
+            let c = cps[i]
+            if c == 0x200Cu32 || c == 0x200Du32 || (text_is_combining_mark(c) && fonts.has_glyph(fid, c)) {
+                i += 1u64
+                continue
+            }
+            if fonts.resolve_for_codepoint_with_primary(primary, families, weight, style, c) != fid {
+                break
+            }
+            i += 1u64
+        }
+        out.push((fid, start, i))
+    }
+    out
+}
+
+priv fn mb_cps_str(cps: [u32], from: u64, to: u64) -> str {
+    let v: Vec<u32> = Vec.with_capacity<u32>(to - from)
+    for k in from..to {
+        v.push(cps[k])
+    }
+    encode_utf8_codepoints(v)
+}
+
+priv fn mb_measure(
+    fonts: FontRegistry,
+    primary: u32,
+    mb: PageMarginBox,
+    families: Vec<str>,
+    font_size: f64,
+    cps: [u32],
+    from: u64,
+    to: u64,
+) -> f64 {
+    let w: f64 = 0.0
+    for r in mb_font_runs(fonts, primary, families, mb.font_weight, mb.font_style, cps, from, to) {
+        let (fid, s0, s1) = r
+        w += fonts.measure_text(fid, mb_cps_str(cps, s0, s1), font_size, mb.letter_spacing)
+    }
+    w
+}
+
+// Breaks one hard line of the box's text at spaces so each line fits `max_w`
+// (a block container's normal wrapping; a word wider than the box stays on its own line).
+priv fn mb_wrap_line(
+    fonts: FontRegistry,
+    primary: u32,
+    mb: PageMarginBox,
+    families: Vec<str>,
+    font_size: f64,
+    line: str,
+    max_w: f64,
+    mut out: Vec<str>,
+) -> () {
+    let cps = decode_utf8_codepoints(line)
+    let n = cps.len()
+    let can_wrap = mb.white_space != WhiteSpace.Nowrap && mb.white_space != WhiteSpace.Pre
+    if !can_wrap || mb_measure(fonts, primary, mb, families, font_size, cps.view_of(), 0u64, n) <= max_w + 0.01 {
+        out.push(line.clone())
+        return
+    }
+    let space_w = fonts.measure_text(primary, " ", font_size, mb.letter_spacing)
+    let line_s: u64 = 0
+    let line_e: u64 = 0
+    let line_w: f64 = 0.0
+    let has_word = false
+    let i: u64 = 0
+    while i < n {
+        while i < n && cps[i] == 32u32 {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let ws = i
+        while i < n && cps[i] != 32u32 {
+            i += 1u64
+        }
+        let ww = mb_measure(fonts, primary, mb, families, font_size, cps.view_of(), ws, i)
+        if has_word && line_w + space_w + ww > max_w + 0.01 {
+            out.push(mb_cps_str(cps.view_of(), line_s, line_e))
+            line_s = ws
+            line_w = ww
+        } else if has_word {
+            line_w += space_w + ww
+        } else {
+            line_s = ws
+            line_w = ww
+            has_word = true
+        }
+        line_e = i
+    }
+    if has_word {
+        out.push(mb_cps_str(cps.view_of(), line_s, line_e))
+    }
+}
+
+// Shapes one line: UAX #9 levels and visual order (Rule L2), then per-character font
+// fallback inside each level run, shaped like body text (emit_bidi_line_atoms).
+priv fn mb_shape_line(
+    mut fonts: FontRegistry,
+    primary: u32,
+    mb: PageMarginBox,
+    families: Vec<str>,
+    font_size: f64,
+    line: str,
+) -> MbLine {
+    let base_rtl = mb.direction == Direction.Rtl
+    let cps = decode_utf8_codepoints(line)
+    let n = cps.len()
+    let spans: Vec<BidiRunSpan> = if base_rtl || text_has_rtl_chars(line) || text_has_bidi_controls(line) {
+        bidi_split_visual_runs(cps.view_of(), base_rtl)
+    } else {
+        [BidiRunSpan { start: 0u64, end: n, is_rtl: false }]
+    }
+    let runs: Vec<TextRun> = []
+    let width: f64 = 0.0
+    let used: Vec<u32> = [primary]
+    for span in spans {
+        let parts = mb_font_runs(fonts, primary, families, mb.font_weight, mb.font_style, cps.view_of(), span.start, span.end)
+        let np = parts.len()
+        for pi in 0..np {
+            let (fid, s0, s1) = if span.is_rtl { parts[np - 1u64 - pi] } else { parts[pi] }
+            let txt = mb_cps_str(cps.view_of(), s0, s1)
+            if text_strip_format_ignorables(txt).is_empty() {
+                continue
+            }
+            let has_rtl = text_has_rtl_chars(txt)
+            let eff = if span.is_rtl {
+                if has_rtl || txt == " " || !fonts.is_truetype(fid) {
+                    txt.clone()
+                } else {
+                    let wrapped = "\u{202E}"
+                    wrapped.push(txt)
+                    wrapped.push("\u{200F}\u{202C}")
+                    wrapped
+                }
+            } else if has_rtl {
+                let wrapped = "\u{202D}"
+                wrapped.push(txt)
+                wrapped.push("\u{202C}")
+                wrapped
+            } else {
+                txt.clone()
+            }
+            let run = fonts.shape_run(fid, eff, font_size, mb.color, 0.0, 0.0, mb.letter_spacing, 0.0)
+            width += run.width
+            runs.push(move run)
+            let seen = for u in used { if u == fid { break true } } else { false }
+            if !seen {
+                used.push(fid)
+            }
+        }
+    }
+    // Line box of line-height: normal: the strut plus every used font, with Blink's
+    // integer-px metrics and floored half-leading (blink_leading_space).
+    let asc_max: f64 = 0.0
+    let desc_max: f64 = 0.0
+    for fid in used {
+        let a = fonts.ascent_pt(fid, font_size)
+        let d = -fonts.descent_pt(fid, font_size)
+        let lh = fonts.normal_line_height_pt(fid, font_size)
+        let (asc_lead, desc_lead) = blink_leading_space(fonts.is_truetype(fid), lh, a, d)
+        asc_max = std.f64.max(asc_max, a + asc_lead)
+        desc_max = std.f64.max(desc_max, d + desc_lead)
+    }
+    MbLine { runs, width, ascent: asc_max, descent: desc_max }
+}
+
+// Chrome draws a margin box baseline at its LayoutUnit position rounded to whole px,
+// with exact halves going up the page (measured: 1078.5px -> 1078px, 1100.52px -> 1101px).
+priv fn mb_snap_baseline_pt(pt: f64) -> f64 {
+    let lu = std.f64.floor(pt * (96.0 / 72.0) * 64.0 + 0.5)
+    std.f64.ceil((lu - 32.0) / 64.0) * 0.75
+}
+
+// Draws a margin box's text in its content box: wrapped to the box width, each line
+// bidi-reordered and font-fallback shaped, aligned by text-align and stacked by
+// vertical-align (top / middle / bottom) like a one-cell block.
+priv fn paint_margin_box_text(
+    mut cmds: Vec<DrawCommand>,
+    mb: PageMarginBox,
+    raw_text: str,
+    x: f64,
+    w: f64,
+    y0: f64,
+    y1: f64,
+    valign: VerticalAlign,
+    mut fonts: FontRegistry,
+) -> () {
+    let families: Vec<str> = if !mb.font_families.is_empty() {
+        mb.font_families.clone()
+    } else if !mb.font_family.is_empty() {
+        [mb.font_family.clone()]
+    } else {
+        []
+    }
+    let primary = fonts.resolve(families, mb.font_weight, mb.font_style)
+    let font_size = if mb.font_size > 0.0 { mb.font_size } else { 12.0 }
+    let transformed = transform_text(raw_text, mb.text_transform)
+    let collapsed = collapse_whitespace(transformed, mb.white_space)
+    let trims = mb.white_space == WhiteSpace.Normal || mb.white_space == WhiteSpace.Nowrap || mb.white_space == WhiteSpace.PreLine
+    let line_texts: Vec<str> = []
+    for hard in collapsed.split("\n") {
+        let h = if trims { hard.trim() } else { hard.clone() }
+        mb_wrap_line(fonts, primary, mb, families, font_size, h, w, mut line_texts)
+    }
+    let lines: Vec<MbLine> = []
+    let total_h: f64 = 0.0
+    for lt in line_texts {
+        let l = mb_shape_line(mut fonts, primary, mb, families, font_size, lt)
+        total_h += l.ascent + l.descent
+        lines.push(move l)
+    }
+    if lines.is_empty() {
+        return
+    }
+    let rtl = mb.direction == Direction.Rtl
+    let align = match mb.text_align {
+        TextAlign.Start | TextAlign.Justify => if rtl { TextAlign.Right } else { TextAlign.Left }
+        TextAlign.End => if rtl { TextAlign.Left } else { TextAlign.Right }
+        other => other
+    }
+    let top = match valign {
+        VerticalAlign.Top => y0
+        VerticalAlign.Bottom => y1 - total_h
+        _ => y0 + (y1 - y0 - total_h) * 0.5
+    }
+    let snap = fonts.is_truetype(primary)
+    let line_top = top
+    for l in move lines {
+        let base = line_top + l.ascent
+        let ty = if snap { mb_snap_baseline_pt(base) } else { base }
+        let pen = align_line_x(x, w, l.width, align)
+        if rtl && align == TextAlign.Right && l.width > w {
+            pen = x + w - l.width
+        }
+        line_top += l.ascent + l.descent
+        for r in move l.runs {
+            let rw = r.width
+            r.x = pen
+            r.y = ty
+            pen += rw
+            cmds.push(DrawCommand.DrawText { run: move r })
+        }
     }
 }
 
@@ -5686,7 +6009,7 @@ priv fn paginate_into_builders_impl(
     } else {
         Direction.Ltr
     }
-    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir)
+    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir, root_box.style_id.to_u64())
     // CSS Backgrounds 3 §2.11.2: propagate <body> / root canvas background to the page area on every page
     let root_sid_u = root_box.style_id.to_u64()
     if root_sid_u < p.style_pool.styles.len() && !p.style_pool.styles[root_sid_u].background_color.is_transparent() {
@@ -6159,7 +6482,7 @@ pub fn StreamingPaginatorSession.begin(
     } else {
         Direction.Ltr
     }
-    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir)
+    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir, root_box.style_id.to_u64())
     p.stream_active = true
     p.stream_compress = options.compress
     p.lazy_ctx = .Some(move lazy_ctx)

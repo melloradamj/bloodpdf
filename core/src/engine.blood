@@ -136,6 +136,7 @@ priv fn render_dom_impl(
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
 
     let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
+    sheet_inherit_margin_boxes_from_root(mut sheet, dom, styled.pool, styled.node_style.view_of())
     sheet.rules = []
     let meta = build_doc_meta(dom, options)
 
@@ -278,6 +279,7 @@ priv fn sr_process_batch(
 
         let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
         css.style_initial(dom)
+        sheet_inherit_margin_boxes_from_root(mut sheet, dom, css.pool, css.node_style.view_of())
         sheet.rules = []
 
         let styled = StyledTree {

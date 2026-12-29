@@ -4029,3 +4029,35 @@ test "layout width 100 percent table rows stay inside the table with border-spac
     assert lt_approx(lt_must_id(lo2, "t2").rect.w, 400.0, 0.01)
     assert lt_approx(lt_must_id(lo2, "t3").rect.w, 112.0, 0.01)
 }
+
+test "layout list markers use the font's tabular digits like Chrome's ::marker" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: TnumSynth; font-size: 10pt; }
+      .c li::marker { content: counter(list-item) ") "; }
+    </style></head><body>
+      <ol><li id="a">2</li><li id="b">2</li></ol>
+      <ol class="c"><li id="c">2</li><li id="d">2</li></ol>
+    </body></html>
+    """
+    let dom = parse_html(html)
+    let (sh, _ord) = parse_stylesheet_with_order_vp(dom.styles[0], 1000u32, 400.0, 600.0)
+    let sheets: Vec<Stylesheet> = [move sh]
+    let styled = compute_styles(dom, merge_stylesheets(sheets), 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: "TnumSynth", weight: 400, style: FontStyle.Normal, data: font_test_build_tnum_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let lo = layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+    // '1' is 300/1000 em wide and '2' 600/1000, but the tabular '1' is 600/1000: "1. " and "2. "
+    // (and "1) " / "2) ") are as wide, so the markers start at the same x
+    for pair in [("a", "b"), ("c", "d")] {
+        let ra = lt_runs(lt_must_id(lo, pair.0), lo)
+        let rb = lt_runs(lt_must_id(lo, pair.1), lo)
+        assert !ra.is_empty() && !rb.is_empty()
+        let ma = ra[ra.len() - 1u64]
+        let mb = rb[rb.len() - 1u64]
+        assert lt_approx(ma.width, mb.width, 0.01)
+        assert lt_approx(ma.x, mb.x, 0.01)
+    }
+}

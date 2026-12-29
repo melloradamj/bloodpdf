@@ -6959,6 +6959,15 @@ priv fn list_marker_is_symbol(t: ListStyleType) -> bool {
     t == ListStyleType.Disc || t == ListStyleType.Circle || t == ListStyleType.Square
 }
 
+// Width of list marker text. Chrome's UA style gives ::marker `font-variant-numeric: tabular-nums`,
+// so the digits of "9." and "10." use the font's 'tnum' glyphs (all as wide) when it has them.
+priv fn measure_marker_text(mut fonts: FontRegistry, font_id: u32, text: str, font_size: f64) -> f64 {
+    let sw = fonts.set_tabular_nums(font_id, true)
+    let w = fonts.measure_text(font_id, text, font_size, 0.0)
+    if sw { let _ = fonts.set_tabular_nums(font_id, false) }
+    w
+}
+
 // Inline size of an inside marker: Blink ListMarker gives an inside symbol marker box the bullet width
 // + 2px, with inline margins of -1px (start) and 1em (end); a counter marker is its "1. " text; a
 // disclosure triangle takes the width of its "▸ " text (about 1.07em); ::marker content and string
@@ -6978,7 +6987,7 @@ priv fn list_marker_inside_width(
     let m_font = fonts.resolve(ms.font_family, ms.font_weight, ms.font_style)
     if has_ms && ms.has_content {
         let mc = eval_marker_content(state, ms.content.view_of(), cid, val)
-        return if mc.is_empty() { 0.0 } else { fonts.measure_text(m_font, mc, ms.font_size, 0.0) }
+        return if mc.is_empty() { 0.0 } else { measure_marker_text(mut fonts, m_font, mc, ms.font_size) }
     }
     if lt == ListStyleType.None || (has_ms && ms.list_style_type == ListStyleType.None) {
         return 0.0
@@ -6992,7 +7001,7 @@ priv fn list_marker_inside_width(
         return (d_px + 1.0 + ms.font_size * (96.0 / 72.0)) * 0.75
     }
     let m = if lt == ListStyleType.StringMarker { cs.list_style_string.clone() } else { format_signed_list_marker(lt, val) }
-    if m.is_empty() { 0.0 } else { fonts.measure_text(m_font, m, ms.font_size, 0.0) }
+    if m.is_empty() { 0.0 } else { measure_marker_text(mut fonts, m_font, m, ms.font_size) }
 }
 
 // Visual (left to right) order of a counter marker like "12. " or "-3. " drawn in an RTL list item.
@@ -7213,7 +7222,7 @@ priv fn layout_block_apply_list_marker(
         if m_rtl { rtl_list_marker_visual(marker_logical) } else { marker_logical }
     }
     if !marker_str.is_empty() {
-        let mw = fonts.measure_text(m_font, marker_str, cs_fs, 0.0)
+        let mw = measure_marker_text(mut fonts, m_font, marker_str, cs_fs)
         let cr = box_content_rect(child_box, state.edges, state.extras.view_of())
         let m_y = cr.y + baseline
         let m_x = if cs_inside {
@@ -7232,6 +7241,7 @@ priv fn layout_block_apply_list_marker(
         } else {
             cr.x - mw
         }
+        let tnum_sw = fonts.set_tabular_nums(m_font, true)
         if child_box.run_len == 0u16 {
             let r_idx = fonts.shape_run_into(mut state.runs, m_font, marker_str, cs_fs, cs_col, m_x, m_y, 0.0, 0.0, true)
             child_box.run_start = r_idx
@@ -7247,6 +7257,7 @@ priv fn layout_block_apply_list_marker(
             child_box.run_start = new_start
             child_box.run_len = (old_l + 1u64).to_u16()
         }
+        if tnum_sw { let _ = fonts.set_tabular_nums(m_font, false) }
     }
 }
 

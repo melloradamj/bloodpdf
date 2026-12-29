@@ -2176,3 +2176,89 @@ test "resource check finds a name the page does not define" {
     assert missing.len() == 1u64
     assert missing[0].ends_with("/XObject /Fm9")
 }
+
+priv fn engine_test_stream_whole(html: str, chunk: u64) -> (Vec<u8>, u32, bool) {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(opts)
+    let out = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(html)
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let end = std.num.min(raw.len(), pos + chunk)
+        sr.push_html_chunk(raw.view_of()[pos..end])
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+        pos = end
+    }
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let c = sr.take_output_chunk()
+    out.push_bytes(c.view_of())
+    (std.bytes.Bytes.into_vec(move out), sr.page_count(), sr.streamed_table())
+}
+
+priv fn engine_test_body_table(n_rows: u64, css: str, before: str) -> str {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<!DOCTYPE html><html><head><style>")
+    sb.push_str(css)
+    sb.push_str("</style></head><body>")
+    sb.push_str(before)
+    sb.push_str("<table><thead><tr><th>HEAD</th><th>V</th></tr></thead><tbody>")
+    for i in 1..(n_rows + 1u64) {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("X</td><td>V</td></tr>")
+    }
+    sb.push_str("</tbody><tfoot><tr><td>FOOTMARK</td><td>F</td></tr></tfoot></table></body></html>")
+    sb.into_str_lossy()
+}
+
+test "a long table that cannot stream is rendered whole instead of trapping" {
+    // The parser hands its DOM to the first batch's layout. When the table then could not
+    // stream (no deferred <tbody>, or a body that draws itself or has an absolute child), the
+    // DOM was dropped and the next tag trapped. It now goes back to the parser and the
+    // document is rendered whole at the end, also through the chunked renderer (CLI).
+    let cases = [
+        ("tr{break-after:avoid}", ""),
+        ("body{columns:2}", ""),
+        ("", "<div style=\"float:right;width:40px;height:30px\">FL</div>"),
+        ("body{border:2px solid red}", ""),
+        ("body{background:linear-gradient(#fff,#eee)}", ""),
+        ("body{opacity:.9}", ""),
+        ("", "<div style=\"position:absolute;top:0;right:0\">ABS</div>"),
+    ]
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for case in cases {
+        let html = engine_test_body_table(300u64, case.0, case.1)
+        let res = render_html_to_pdf(html, opts)
+        assert res.page_count >= 3u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "R1X") == 1u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "R300X") == 1u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTMARK") >= res.page_count
+        let (missing, pages, _) = rc_check_pdf(res.pdf_bytes.view_of())
+        assert pages == res.page_count
+        assert missing.is_empty()
+        let (cli_pdf, cli_pages, streamed) = engine_test_stream_whole(html, 4096u64)
+        assert !streamed
+        assert cli_pages == res.page_count
+        assert engine_test_count_ascii(cli_pdf.view_of(), "R300X") == 1u32
+    }
+}
+
+test "a long table streams under a body with a background color and fills each page with it" {
+    // The body's background color is the page canvas (as on the whole-document path), so it
+    // no longer stops the table from streaming (it trapped).
+    let html = engine_test_body_table(300u64, "body{background:#e0e0e0}", "")
+    let (pdf, pages, streamed) = engine_test_stream_whole(html, 4096u64)
+    assert streamed
+    assert pages >= 3u32
+    assert engine_test_count_ascii(pdf.view_of(), "R300X") == 1u32
+    assert engine_test_count_ascii(pdf.view_of(), "0.878 0.878 0.878 rg") >= pages
+    let (missing, n, _) = rc_check_pdf(pdf.view_of())
+    assert n == pages
+    assert missing.is_empty()
+}

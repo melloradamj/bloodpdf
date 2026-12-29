@@ -7702,6 +7702,38 @@ pub struct StreamingPaginatorSession {
     priv running_strings: Vec<(str, str)>
 }
 
+// Whether a streamed table can start on this layout (begin returns .None otherwise), and the
+// page canvas color: the root's background color fills every page's area, as in
+// paginate_document, and is cleared from the root box's style here.
+pub fn StreamingPaginatorSession.prepare_root(
+    mut root_box: LayoutBox,
+    mut style_pool: StylePool,
+    edge_pool: EdgePool,
+    extras: [LayoutExtra],
+) -> Option<Color> {
+    let canvas_bg = Color.transparent()
+    let rs = root_box.style_id.to_u64()
+    if rs < style_pool.styles.len() && !style_pool.styles[rs].background_color.is_transparent() {
+        canvas_bg = style_pool.styles[rs].background_color
+        let cleared = style_pool.get(root_box.style_id)
+        cleared.background_color = Color.transparent()
+        root_box.style_id = style_pool.intern(move cleared)
+    }
+    if has_visible_chrome(root_box, style_pool, edge_pool, extras) || root_box.run_len > 0u16 {
+        return .None
+    }
+    let has_table = false
+    for ci in 0..root_box.children.len() {
+        if style_pool.styles[root_box.children[ci].style_id.to_u64()].position == Position.Absolute {
+            return .None
+        }
+        if table_has_lazy_section(root_box.children[ci]) {
+            has_table = true
+        }
+    }
+    if has_table { .Some(canvas_bg) } else { .None }
+}
+
 pub fn StreamingPaginatorSession.begin(
     move root_box: LayoutBox,
     move fixed_boxes: Vec<LayoutBox>,
@@ -7712,6 +7744,7 @@ pub fn StreamingPaginatorSession.begin(
     move lazy_ctx: LazyTableContext,
     sheet: Stylesheet,
     options: RenderOptions,
+    canvas_bg: Color,
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> Option<StreamingPaginatorSession> {
@@ -7730,6 +7763,7 @@ pub fn StreamingPaginatorSession.begin(
         Direction.Ltr
     }
     let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir, root_box.style_id.to_u64())
+    p.canvas_bg = canvas_bg
     p.stream_active = true
     p.stream_compress = options.compress
     p.lazy_ctx = .Some(move lazy_ctx)

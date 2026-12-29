@@ -13960,6 +13960,11 @@ pub fn lazy_table_prepare_streaming_batch0(
 }
 
 // Zero-copy extract DomTree + style arrays from LazyTableContext for parser/css rewind!
+// Whether the layout deferred a long <tbody> (see layout_table_section).
+pub fn lazy_table_has_sections(lazy: LazyTableContext) -> bool {
+    !lazy.sections.is_empty()
+}
+
 pub fn lazy_table_take_dom_and_styles(
     mut lazy: LazyTableContext,
 ) -> (DomTree, Vec<u32>, Map<u32, u32>, Map<u32, u32>) {
@@ -15776,7 +15781,9 @@ priv fn layout_state_finish(move state: LayoutState, move root_box: LayoutBox, m
     let viewport_w = state.viewport_w
     let viewport_h = state.viewport_h
 
-    let lazy_ctx: Option<LazyTableContext> = if !state.lazy_sections.is_empty() {
+    // Streaming layouts always hand the DOM back (with no section the streamed table cannot
+    // start, and the renderer lays the whole document out at the end instead).
+    let lazy_ctx: Option<LazyTableContext> = if !state.lazy_sections.is_empty() || state.lazy_tables_enabled {
         .Some(LazyTableContext {
             dom: move state.dom
             node_style: move state.styled.node_style

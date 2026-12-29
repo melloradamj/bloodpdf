@@ -651,6 +651,30 @@ test "layout flexbox align-items and align-self overrides" {
     assert lt_approx(sr.rect.h, 120.0, 0.1)
 }
 
+test "layout flexbox stretched items re-align content and min-height stretches the line" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; }
+      #row { display: flex; height: 200pt; }
+      #stub { width: 100pt; display: flex; flex-direction: column; justify-content: center; align-items: center; }
+      #end { width: 100pt; display: flex; flex-direction: column; justify-content: flex-end; }
+      #mrow { display: flex; min-height: 150pt; }
+      .q { width: 40pt; height: 40pt; }
+      #side { width: 50pt; }
+    </style></head><body>
+      <div id="row"><div id="stub"><div id="q1" class="q"></div></div><div id="end"><div id="q2" class="q"></div></div></div>
+      <div id="mrow"><div id="side">a</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let stub = lt_must_id(lo, "stub")
+    assert lt_approx(stub.rect.h, 200.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "q1").rect.y - stub.rect.y, 80.0, 0.1)
+    let endb = lt_must_id(lo, "end")
+    assert lt_approx(lt_must_id(lo, "q2").rect.y - endb.rect.y, 160.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "side").rect.h, 150.0, 0.1)
+}
+
 test "layout flexbox flex-grow flex-shrink flex-basis gap and order" {
     let html = """
     <html><head><style>

@@ -6801,6 +6801,72 @@ priv fn stretch_box_height(mut state: LayoutState, mut b: LayoutBox, target_h: f
     let dh = target_h - b.rect.h
     b.rect.h = target_h
     box_set_content_rect(mut b, Rect { x: cur_cr.x, y: cur_cr.y, w: cur_cr.w, h: cur_cr.h + dh }, state.edges, mut state.extras)
+    realign_stretched_flex(mut state, mut b, dh)
+}
+
+// A flex container that a parent stretched (align-items: stretch) was laid out
+// at its content height. Re-place its items for the new height, as a browser
+// would: a column applies justify-content to the extra space, a row applies
+// align-items / align-self (stretch, center, flex-end) to each item.
+priv fn realign_stretched_flex(mut state: LayoutState, mut b: LayoutBox, dh: f64) -> () {
+    if dh <= 0.01 || b.kind != BoxKind.Flex || b.style_id.to_u64() >= state.styled.pool.styles.len() {
+        return
+    }
+    let st = state.styled.pool.styles[b.style_id.to_u64()]
+    let n = b.children.len()
+    if n == 0u64 {
+        return
+    }
+    let is_col = st.flex_direction == FlexDirection.Column || st.flex_direction == FlexDirection.ColumnReverse
+    if is_col {
+        // Items that grow take the space themselves: leave the layout as it is.
+        for ci in 0..n {
+            let csid = b.children[ci].style_id.to_u64()
+            if csid < state.styled.pool.styles.len() && state.styled.pool.styles[csid].flex_grow > 0.0 {
+                return
+            }
+        }
+        let is_rev = st.flex_direction == FlexDirection.ColumnReverse
+        let nf = n.to_f64()
+        let i: u64 = 0u64
+        for child in mut b.children {
+            let fi = i.to_f64()
+            let dy = match st.justify_content {
+                JustifyContent.FlexStart => if is_rev { dh } else { 0.0 }
+                JustifyContent.FlexEnd => if is_rev { 0.0 } else { dh }
+                JustifyContent.Center => dh * 0.5
+                JustifyContent.SpaceBetween => if n > 1u64 { dh * fi / (nf - 1.0) } else { 0.0 }
+                JustifyContent.SpaceAround => dh / nf * (fi + 0.5)
+                JustifyContent.SpaceEvenly => dh / (nf + 1.0) * (fi + 1.0)
+            }
+            if dy > 0.0 {
+                shift_box_tree(mut state, mut child, 0.0, dy)
+            }
+            i = i + 1u64
+        }
+    } else {
+        for child in mut b.children {
+            let csid = child.style_id.to_u64()
+            if csid >= state.styled.pool.styles.len() {
+                continue
+            }
+            let cs = state.styled.pool.styles[csid]
+            if cs.margin_top.is_auto() || cs.margin_bottom.is_auto() {
+                continue
+            }
+            match resolve_item_align(st.align_items, cs.align_self) {
+                AlignItems.Stretch => {
+                    if cs.height.is_auto() {
+                        let nh = child.rect.h + dh
+                        stretch_box_height(mut state, mut child, nh)
+                    }
+                }
+                AlignItems.Center => shift_box_tree(mut state, mut child, 0.0, dh * 0.5)
+                AlignItems.FlexEnd => shift_box_tree(mut state, mut child, 0.0, dh)
+                _ => ()
+            }
+        }
+    }
 }
 
 priv fn build_final_container_box(
@@ -7338,7 +7404,16 @@ priv fn layout_flex_box_impl(
         sum_lines_cross = sum_lines_cross + line_cross_sizes[li]
     }
     let container_cross_avail: Option<f64> = if is_row {
-        if definite_ch is .Some(dch) { .Some(to_content_h(state.styled.pool.styles[sid.to_u64()], dch, pad, border)) } else { .None }
+        if definite_ch is .Some(dch) {
+            .Some(to_content_h(state.styled.pool.styles[sid.to_u64()], dch, pad, border))
+        } else if state.styled.pool.styles[sid.to_u64()].min_height.resolve_opt(avail_h) is .Some(mn) {
+            // No definite height: min-height still sets the lines' cross size,
+            // so items stretch to it (CSS Flexbox 9.4 step 8).
+            let min_c = to_content_h(state.styled.pool.styles[sid.to_u64()], mn, pad, border)
+            if min_c > sum_lines_cross { .Some(min_c) } else { .None }
+        } else {
+            .None
+        }
     } else {
         .Some(cw)
     }

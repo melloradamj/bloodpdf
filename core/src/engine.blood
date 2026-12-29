@@ -431,6 +431,16 @@ pub fn StreamingRenderer.push_html_chunk_with_registries(
 
 // Feeds a whole in-memory document without copying it into the parser's buffer (a large data:
 // URI is then never re-copied while the parser waits for the end of its attribute).
+// Measuring pass input: the whole document, owned by the parser while it is read and handed back
+// afterwards by sr_take_kept_input, so the real pass reuses it instead of a copy.
+priv fn sr_push_html_owned_kept(mut r: StreamingRenderer, move html: str, mut fonts: FontRegistry, mut ext_images: ImageCache) -> () {
+    if html.is_empty() || r.finish_stage != 0u8 {
+        return
+    }
+    r.parser.feed_owned_str_kept(move html)
+    sr_drain_parser(mut r, mut fonts, mut ext_images)
+}
+
 pub fn StreamingRenderer.push_html_owned_with_registries(
     mut r: StreamingRenderer,
     move html: str,
@@ -675,23 +685,30 @@ pub fn StreamingRenderer.warnings(r: StreamingRenderer) -> [str] {
     r.warnings.view_of()
 }
 
-// Measuring pass input: the document in 64 KiB chunks (the caller keeps `html` for the real pass).
-priv fn feed_html_chunks(mut r: StreamingRenderer, html: str, mut fonts: FontRegistry, mut ext_images: ImageCache) -> () {
+// Whether the document has at least one streaming batch of table rows (`<tr` start tags,
+// HTML case-insensitive): fewer cannot make the parser stream a <tbody>.
+priv fn html_may_stream_table(html: str) -> bool {
     let n = html.len()
-    let pos: u64 = 0
-    while pos < n {
-        let end = std.num.min(n, pos + 65536u64)
-        while end < n && (html.byte(end) & 0xC0u8) == 0x80u8 {
-            end = end + 1u64
+    let need: u64 = 128u64
+    let found: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if html.byte(i) == '<' {
+            let b1 = html.byte(i + 1u64) | 0x20u8
+            let b2 = html.byte(i + 2u64) | 0x20u8
+            if b1 == 't' && b2 == 'r' {
+                let b3 = html.byte(i + 3u64)
+                if b3 == '>' || b3 == '/' || b3 == ' ' || b3 == '\t' || b3 == '\n' || b3 == '\r' || b3 == 0x0Cu8 {
+                    found += 1u64
+                    if found >= need {
+                        return true
+                    }
+                }
+            }
         }
-        let sub: view str = html[pos..end]
-        let chunk = std.bytes.of_str(sub)
-        r.push_html_chunk_with_registries(chunk.view_of(), mut fonts, mut ext_images)
-        if r.active {
-            r.clear_output()
-        }
-        pos = end
+        i += 1u64
     }
+    false
 }
 
 priv fn render_html_impl(
@@ -708,17 +725,23 @@ priv fn render_html_impl(
     // but the automatic table layout sizes columns from every row. So the first pass only measures
     // the later rows' cells (styling and text measuring, no layout or output) and the second pass
     // renders with those widths. A document without a streamed table is rendered by pass 1.
-    let pass2_options: Option<RenderOptions> = if options.table_col_hints.is_empty() { .Some(options.clone()) } else { .None }
+    //
+    // Only a document with at least a batch of table rows can stream a <tbody>, so any other
+    // (most documents, picture pages) is rendered in one pass from the owned input, with no copy.
+    // The measuring pass owns the input while it parses it and hands it back for the real pass.
+    let may_stream = options.table_col_hints.is_empty() && html_may_stream_table(html)
+    let pass2_options: Option<RenderOptions> = if may_stream { .Some(options.clone()) } else { .None }
     let r = streaming_renderer_new_impl(move options, register_option_fonts)
     if pass2_options.is_some() {
         r.set_measure_only()
-        feed_html_chunks(mut r, html, mut fonts, mut ext_images)
+        sr_push_html_owned_kept(mut r, move html, mut fonts, mut ext_images)
         while r.finish_step_with_registries(mut fonts, mut ext_images) {
             if r.active {
                 r.clear_output()
             }
         }
         if r.active {
+            let input = r.parser.take_kept_input()
             let hints = r.take_table_col_hints()
             if std.mem.take(mut pass2_options) is .Some(o2) {
                 o2.table_col_hints = move hints
@@ -729,7 +752,7 @@ priv fn render_html_impl(
             } else {
                 fonts.reset_render_state()
             }
-            r.push_html_owned_with_registries(move html, mut fonts, mut ext_images)
+            r.push_html_owned_with_registries(move input, mut fonts, mut ext_images)
             while r.finish_step_with_registries(mut fonts, mut ext_images) {}
         }
     } else {

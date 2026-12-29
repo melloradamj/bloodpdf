@@ -1024,7 +1024,9 @@ test "css3 rem root font size scaling and html presentational attributes" {
 
     assert css_test_approx(tbl.width.resolve(0.0), 300.0) // 400px = 300pt
     assert tbl.background_color == Color.rgb(238, 238, 238)
-    assert tbl.text_align == TextAlign.Center
+    // Chromium: align=center on a table centres the table (auto margins), not its text
+    assert tbl.margin_left.is_auto() && tbl.margin_right.is_auto()
+    assert tbl.text_align == TextAlign.Start
     assert cell.width.kind == LengthKind.Percent && css_test_approx(cell.width.pct, 50.0)
     assert css_test_approx(remp.font_size, 15.0)
     assert css_test_approx(remp.padding_left.resolve(0.0), 25.0)
@@ -1051,19 +1053,21 @@ test "css3 ua stylesheet semantic elements hidden details form controls and head
     let tree = parse_html(html)
     let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
 
-    assert st.style_of(css_find_id(tree, "h1")).break_after == BreakValue.Avoid
+    // Chromium's html.css sets no break-after on headings
+    assert st.style_of(css_find_id(tree, "h1")).break_after == BreakValue.Auto
     assert st.style_of(css_find_id(tree, "hid")).display == Display.None
     assert st.style_of(css_find_id(tree, "inhid")).display == Display.None
     assert st.style_of(css_find_id(tree, "intxt")).display == Display.InlineBlock
     assert st.style_of(css_find_id(tree, "s1")).display == Display.Block
     assert st.style_of(css_find_id(tree, "dbody")).display == Display.None
     assert st.style_of(css_find_id(tree, "dobody")).display == Display.Block
-    assert st.style_of(css_find_id(tree, "mk")).background_color == Color.rgb(254, 240, 138)
+    assert st.style_of(css_find_id(tree, "mk")).background_color == Color.rgb(255, 255, 0)
     assert st.style_of(css_find_id(tree, "ab")).text_underline
     assert st.style_of(css_find_id(tree, "ab")).text_decoration_style == TextDecorationStyle.Dotted
     assert st.before_style_id(css_find_id(tree, "qt")) is .Some(_)
     assert st.after_style_id(css_find_id(tree, "qt")) is .Some(_)
-    assert st.style_of(css_find_id(tree, "fs")).border_top.style == BorderStyle.Solid
+    // Chromium html.css: fieldset { border: 2px groove ThreeDFace }
+    assert st.style_of(css_find_id(tree, "fs")).border_top.style == BorderStyle.Groove
     assert st.style_of(css_find_id(tree, "lg")).display == Display.Block
     assert st.style_of(css_find_id(tree, "ol1")).list_style_type == ListStyleType.LowerRoman
     assert st.style_of(css_find_id(tree, "ol1")).direction == Direction.Rtl
@@ -1941,4 +1945,112 @@ test "goldmine css hyphens keep-all unicode-bidi border color ch logical sizing 
     assert css_test_approx(ps.width, 300.0) && css_test_approx(ps.height, 225.0)
     assert css_test_approx(ps.margin_top, 22.5) && css_test_approx(ps.margin_right, 15.0)
     assert ps.border_top.style == BorderStyle.Solid && css_test_approx(ps.border_top.width, 3.0)
+}
+
+priv fn css_test_sty(st: StyledTree, tree: DomTree, id: str) -> ComputedStyle {
+    st.style_of(css_find_id(tree, id))
+}
+
+test "ua stylesheet matches chromium html.css defaults" {
+    let html = """
+        <html><head></head>
+        <body id="body">
+            <a id="ahref" href="#x">link</a><a id="anchor">name</a>
+            <address id="addr">Street</address><big id="big">B</big><mark id="mk">M</mark><nobr id="nb">n</nobr>
+            <center id="ctr">c</center><noscript id="ns">x</noscript><legend id="lg">L</legend>
+            <h1 id="h1">T</h1><hr id="hr">
+            <menu id="menu"><li>m</li></menu><dir id="dir"><li>d</li></dir>
+            <ul><li><dl id="uldl"><dt>t</dt></dl><menu id="ulmenu"><li>x</li></menu></li></ul>
+            <p id="w600" style="font-weight:600"><b id="b600">b</b></p>
+            <table id="t"><tr id="tr" style="vertical-align:top"><th id="th">h</th><td id="td">d</td></tr></table>
+            <table style="text-align:left"><tr><th id="thl">h</th></tr></table>
+            <q id="q1">a<q id="q2">b</q></q>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet("html { font-size: 20px; color: #ff0000; }"), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+
+    // body sets only its margin: font-size and color come from <html>
+    assert css_test_approx(css_test_sty(st, tree, "body").font_size, 15.0)
+    assert css_test_sty(st, tree, "body").color == Color.rgb(255, 0, 0)
+    // only links with href are blue and underlined
+    assert css_test_sty(st, tree, "ahref").color == Color.rgb(0, 0, 238) && css_test_sty(st, tree, "ahref").text_underline
+    assert css_test_sty(st, tree, "anchor").color == Color.rgb(255, 0, 0) && !css_test_sty(st, tree, "anchor").text_underline
+    assert css_test_sty(st, tree, "addr").font_style == FontStyle.Italic
+    assert css_test_approx(css_test_sty(st, tree, "big").font_size, 18.0)
+    assert css_test_sty(st, tree, "mk").background_color == Color.rgb(255, 255, 0)
+    assert css_test_sty(st, tree, "nb").white_space == WhiteSpace.Nowrap
+    assert css_test_sty(st, tree, "ctr").display == Display.Block && css_test_sty(st, tree, "ctr").text_align == TextAlign.Center && css_test_sty(st, tree, "ctr").text_align_webkit_center
+    assert css_test_sty(st, tree, "ns").display == Display.None
+    assert css_test_sty(st, tree, "lg").font_weight == 400
+    assert css_test_sty(st, tree, "h1").break_after == BreakValue.Auto
+    assert css_test_sty(st, tree, "hr").margin_left.is_auto() && css_test_sty(st, tree, "hr").margin_right.is_auto()
+    assert css_test_sty(st, tree, "menu").display == Display.Block && css_test_approx(css_test_sty(st, tree, "menu").padding_left.resolve(0.0), 30.0)
+    assert css_test_sty(st, tree, "menu").list_style_type == ListStyleType.Disc && css_test_approx(css_test_sty(st, tree, "dir").margin_top.resolve(0.0), 15.0)
+    assert css_test_approx(css_test_sty(st, tree, "uldl").margin_top.resolve(0.0), 0.0)
+    assert css_test_sty(st, tree, "ulmenu").list_style_type == ListStyleType.Circle
+    // b is `bolder`: 600 -> 900
+    assert css_test_sty(st, tree, "b600").font_weight == 900
+    // tables: 2px spacing, 1px cell padding, cells inherit vertical-align from the row
+    assert css_test_approx(css_test_sty(st, tree, "t").border_spacing_h, 1.5) && css_test_approx(css_test_sty(st, tree, "t").border_spacing_v, 1.5)
+    assert css_test_approx(css_test_sty(st, tree, "td").padding_left.resolve(0.0), 0.75) && css_test_approx(css_test_sty(st, tree, "th").padding_top.resolve(0.0), 0.75)
+    assert css_test_sty(st, tree, "td").vertical_align == VerticalAlign.Top && css_test_sty(st, tree, "th").vertical_align == VerticalAlign.Top
+    assert css_test_sty(st, tree, "th").text_align == TextAlign.Center
+    assert css_test_sty(st, tree, "thl").text_align == TextAlign.Left
+    // nested <q> uses single quotes
+    assert st.before_style_id(css_find_id(tree, "q2")) is .Some(_)
+}
+
+test "generic monospace gets chromium default 13px size" {
+    let html = """
+        <html><body>
+            <code id="c1">a</code><code id="c2" style="font-size:.875em">a</code>
+            <code id="c3" style="font-family:monospace,monospace">a</code>
+            <div style="font-size:14px"><code id="c4">a</code></div>
+            <div style="font-size:1.25em"><code id="c5">a</code></div>
+            <h1><code id="c6">a</code></h1>
+            <code><span id="c7" style="font-family:serif">a</span><span id="c8" style="font-size:2em">a</span></code>
+            <pre id="pre">x</pre>
+            <code id="c9" style="font-size:small">a</code><span id="s10" style="font-size:xxx-large">a</span>
+            <small><code id="c11">a</code></small>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_approx(css_test_sty(st, tree, "c1").font_size, 9.75)          // 13px
+    assert css_test_approx(css_test_sty(st, tree, "c2").font_size, 9.75 * 0.875)  // 11.375px
+    assert css_test_approx(css_test_sty(st, tree, "c3").font_size, 12.0)          // `monospace, monospace` is not the generic alone
+    assert css_test_approx(css_test_sty(st, tree, "c4").font_size, 10.5)          // a px parent size stays
+    assert css_test_approx(css_test_sty(st, tree, "c5").font_size, 9.75 * 1.25)   // em keeps the keyword
+    assert css_test_approx(css_test_sty(st, tree, "c6").font_size, 19.5)          // 2em of 13px
+    assert css_test_approx(css_test_sty(st, tree, "c7").font_size, 12.0)          // back to a proportional family
+    assert css_test_approx(css_test_sty(st, tree, "c8").font_size, 19.5)
+    assert css_test_approx(css_test_sty(st, tree, "pre").font_size, 9.75)
+    assert css_test_approx(st.style_of(css_find_id(tree, "pre")).margin_top.resolve(0.0), 9.75)
+    assert css_test_approx(css_test_sty(st, tree, "c9").font_size, 9.0)           // small for monospace is 12px
+    assert css_test_approx(css_test_sty(st, tree, "s10").font_size, 36.0)         // xxx-large 48px
+    assert css_test_approx(css_test_sty(st, tree, "c11").font_size, 9.75 / 1.2)
+}
+
+test "html presentational table border nowrap and align hints" {
+    let html = """
+        <html><body>
+            <table id="tb" border="1"><tr><td id="tbd" nowrap>x</td></tr></table>
+            <table id="tb0" border="0"><tr><td id="tbd0">x</td></tr></table>
+            <table id="tbe" border><tr><td>x</td></tr></table>
+            <div id="dc" align="center"><table id="tc"><tr><td>x</td></tr></table></div>
+            <table id="tr" align="right"><tr><td>x</td></tr></table>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_sty(st, tree, "tb").border_top.style == BorderStyle.Outset && css_test_approx(css_test_sty(st, tree, "tb").border_top.width, 0.75)
+    assert css_test_sty(st, tree, "tbd").border_left.style == BorderStyle.Inset && css_test_approx(css_test_sty(st, tree, "tbd").border_left.width, 0.75)
+    assert css_test_sty(st, tree, "tbd").white_space == WhiteSpace.Nowrap
+    assert css_test_sty(st, tree, "tb0").border_top.style == BorderStyle.None && css_test_sty(st, tree, "tbd0").border_top.style == BorderStyle.None
+    assert css_test_sty(st, tree, "tbe").border_top.style == BorderStyle.Outset
+    assert css_test_sty(st, tree, "dc").text_align == TextAlign.Center && css_test_sty(st, tree, "dc").text_align_webkit_center
+    // tables reset the -webkit-center they inherit, but are centred by it
+    assert css_test_sty(st, tree, "tc").text_align == TextAlign.Start && !css_test_sty(st, tree, "tc").text_align_webkit_center && css_test_sty(st, tree, "tc").parent_webkit_center
+    assert css_test_sty(st, tree, "tr").float == FloatKind.Right
 }

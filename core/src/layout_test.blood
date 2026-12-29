@@ -3002,3 +3002,77 @@ test "layout inline grid and column flex shrink to their content" {
     assert lt_approx(lt_must_id(lo, "h").rect.w, wide.width + 6.0 + qz.width, 1.0)
     assert lt_approx(lt_must_id(lo, "f").rect.w, lt_run_with(lo, "bottomword").width, 1.0)
 }
+
+test "webkit-center centres narrow blocks and tables like chromium" {
+    let html = """
+        <html><head><style>body { margin: 0 }</style></head><body>
+        <center><div id="d" style="width:100pt">x</div></center>
+        <div align="center"><table id="t" style="width:200pt"><tr><td id="cell">y</td></tr></table></div>
+        <div align="center"><div id="m" style="width:100pt;margin-left:20pt">z</div></div>
+        <div style="text-align:center"><div id="plain" style="width:100pt">w</div></div>
+        </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "d").rect.x, 150.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "t").rect.x, 100.0, 0.1)
+    // the free space after the margins is split
+    assert lt_approx(lt_must_id(lo, "m").rect.x, 160.0, 0.1)
+    // plain text-align: center does not move blocks
+    assert lt_approx(lt_must_id(lo, "plain").rect.x, 0.0, 0.1)
+}
+
+test "table caption sits above the first border-spacing gap" {
+    let html = """
+        <html><head><style>body { margin: 0 } td { padding: 0 } caption { height: 20pt }</style></head><body>
+        <table id="t" style="border-spacing:6pt"><caption id="cap">c</caption><tr><td id="cell" style="height:10pt">x</td></tr></table>
+        </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let t = lt_must_id(lo, "t")
+    assert lt_approx(lt_must_id(lo, "cap").rect.y, t.rect.y, 0.1)
+    assert lt_approx(lt_must_id(lo, "cell").rect.y, t.rect.y + 26.0, 0.1)
+}
+
+test "fieldset content starts below the rendered legend" {
+    let html = """
+        <html><head><style>body { margin: 0 } legend { height: 30pt; padding: 0 } fieldset { border: 3pt solid #000; padding: 5pt; margin: 0 }</style></head><body>
+        <fieldset id="fs"><legend id="lg">L</legend><div id="body">content</div></fieldset>
+        </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let fs = lt_must_id(lo, "fs")
+    let lg = lt_must_id(lo, "lg")
+    assert lt_approx(lg.rect.y, fs.rect.y, 0.1)
+    assert lt_approx(lg.rect.x, fs.rect.x + 8.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "body").rect.y, fs.rect.y + 30.0 + 5.0, 0.1)
+}
+
+test "inset and outset borders use blink bevel shades per side" {
+    let html = """
+        <html><head><style>body { margin: 0 }</style></head><body>
+        <div style="width:50pt;height:20pt;border:6pt inset #808080"></div>
+        <div style="width:50pt;height:20pt;border:6pt outset #000"></div>
+        </body></html>
+    """
+    let page = lt_paint_single_page(html, 400.0, 600.0)
+    let fills: Vec<Color> = []
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { color, .. } => fills.push(color)
+            _ => ()
+        }
+    }
+    let saw_dark_gray = false
+    let saw_light_gray = false
+    let saw_84 = false
+    let saw_168 = false
+    for c in fills {
+        if c == Color.rgb(44u8, 44u8, 44u8) { saw_dark_gray = true }
+        if c == Color.rgb(212u8, 212u8, 212u8) { saw_light_gray = true }
+        if c == Color.rgb(84u8, 84u8, 84u8) { saw_84 = true }
+        if c == Color.rgb(168u8, 168u8, 168u8) { saw_168 = true }
+    }
+    assert saw_dark_gray && saw_light_gray
+    assert saw_84 && saw_168
+}
+

@@ -1774,6 +1774,19 @@ priv fn resolve_auto_h_margins(ml_auto: bool, mr_auto: bool, avail_w: f64, box_w
     }
 }
 
+// Blink ResolveInlineAutoMargins: a block-level box with no auto margin inside a
+// `text-align: -webkit-center` container (<center>, align=center) is centred in the space left.
+priv fn resolve_webkit_center_margins(s: ComputedStyle, any_auto: bool, avail_w: f64, box_w: f64, mut margin: EdgeValues) -> () {
+    if any_auto || !s.parent_webkit_center || is_inline_level_display(s.display) || s.float != FloatKind.None {
+        return
+    }
+    let free = avail_w - box_w - margin.left - margin.right
+    if free > 0.0 {
+        margin.left = margin.left + free * 0.5
+        margin.right = margin.right + free * 0.5
+    }
+}
+
 // CSS 2.1 §10.3.8: Block-level replaced elements resolve horizontal margin: auto.
 priv fn resolve_replaced_auto_margins(
     s: ComputedStyle,
@@ -5788,16 +5801,8 @@ priv fn layout_block_push_legend(
         ls.background_color = Color.white()
         leg_b.style_id = state.styled.pool.intern(move ls)
     }
-    let leg_pad = box_padding(leg_b, state.edges)
-    if leg_pad.left == 0.0 && leg_pad.right == 0.0 {
-        leg_b.rect.w = leg_b.rect.w + 8.0
-        let rs = leg_b.run_start.to_u64()
-        for ri in 0..leg_b.run_len.to_u64() {
-            state.runs.shift_run(rs + ri, 4.0, 0.0)
-        }
-        for ch in mut leg_b.children { shift_box_tree(mut state, mut ch, 4.0, 0.0) }
-    }
-    let leg_x = content_x + 4.0
+    // Chromium places the rendered legend at the fieldset's content edge (its UA padding is 0 2px).
+    let leg_x = content_x
     let leg_y = std.f64.max(0.0, border_top * 0.5 - leg_b.rect.h * 0.5)
     shift_box_tree(mut state, mut leg_b, leg_x - leg_b.rect.x, leg_y - leg_b.rect.y)
     legend_boxes.push(move leg_b)
@@ -6746,6 +6751,12 @@ priv fn layout_block_step_children(
                 mut state, mut fonts, cid, frame.setup.flow_w, frame.setup.child_avail_h,
                 frame.setup.content_x, frame.setup.border.top, frame.href, mut frame.legend_boxes,
             )
+            // The legend takes the place of the top border: the content starts below it, like Chromium
+            // (the fieldset's block-start border area grows to the legend's height).
+            if !frame.legend_boxes.is_empty() {
+                let leg_h = frame.legend_boxes[0].rect.h
+                frame.cursor_y = frame.cursor_y + std.f64.max(0.0, leg_h - frame.setup.border.top)
+            }
             state.layout_depth = saved_d
             continue
         }
@@ -7023,6 +7034,7 @@ priv fn resolve_container_cw_and_margins(
     let box_w = cw + h_chrome
     if forced_outer_w is .None {
         resolve_auto_h_margins(ml_auto, mr_auto, avail_w, box_w, mut margin)
+        resolve_webkit_center_margins(s, ml_auto || mr_auto, avail_w, box_w, mut margin)
     }
     (cw, box_w)
 }
@@ -9542,6 +9554,7 @@ priv fn layout_table_box_impl(
 
     if forced_outer_w is .None {
         resolve_auto_h_margins(ml_auto, mr_auto, avail_w, box_w, mut margin)
+        resolve_webkit_center_margins(s, ml_auto || mr_auto, avail_w, box_w, mut margin)
     }
 
     let tbl_is_rtl = state.styled.pool.styles[sid.to_u64()].direction == Direction.Rtl
@@ -9603,9 +9616,12 @@ priv fn layout_table_box_impl(
     }
 
     let section_boxes: Vec<LayoutBox> = []
-    let cur_y = eff_border_t + eff_pad.top + spacing_v
+    let cur_y = eff_border_t + eff_pad.top
 
+    // A top caption sits above the grid's first border-spacing gap (CSS 2.1 §17.4: captions are
+    // outside the table grid box).
     layout_table_captions(mut state, mut fonts, caption_ids.view_of(), tbl_cap_side, false, final_cw, avail_h, href, mut cur_y, mut section_boxes)
+    cur_y = cur_y + spacing_v
 
     let sections_start_idx = section_boxes.len()
     let empty_sides: Vec<BorderSide> = Vec.filled<BorderSide>(num_cols, BorderSide.none())

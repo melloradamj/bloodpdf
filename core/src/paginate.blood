@@ -4103,6 +4103,17 @@ priv fn clamp_border_side(b: BorderSide) -> BorderSide {
     }
 }
 
+// One side of an inset / outset border is a solid border in its own shade (Blink paints the top
+// and left of inset darker, the bottom and right lighter; outset the other way round). Groove and
+// ridge stay as they are: their two halves are shaded by the side's inward normal when drawn.
+priv fn bevel_border_side(b: BorderSide, top_or_left: bool) -> BorderSide {
+    if b.style == BorderStyle.Inset || b.style == BorderStyle.Outset {
+        let darken = top_or_left == (b.style == BorderStyle.Inset)
+        return BorderSide { width: b.width, style: BorderStyle.Solid, color: blink_bevel_color(b.color, darken) }
+    }
+    b
+}
+
 // Blink ToPixelSnappedRect: snap outer box corners to integer CSS pixels (round(px) * 0.75pt).
 priv fn snap_rect_px(r: Rect) -> Rect {
     let x0 = blink_snap_px_pt(r.x)
@@ -4204,10 +4215,10 @@ priv fn paint_borders_sides(
     border_bottom_in: BorderSide,
     border_left_in: BorderSide,
 ) -> () {
-    let border_top = clamp_border_side(border_top_in)
-    let border_right = clamp_border_side(border_right_in)
-    let border_bottom = clamp_border_side(border_bottom_in)
-    let border_left = clamp_border_side(border_left_in)
+    let border_top = bevel_border_side(clamp_border_side(border_top_in), true)
+    let border_right = bevel_border_side(clamp_border_side(border_right_in), false)
+    let border_bottom = bevel_border_side(clamp_border_side(border_bottom_in), false)
+    let border_left = bevel_border_side(clamp_border_side(border_left_in), true)
     if borders_sides_are_uniform(border_top, border_right, border_bottom, border_left) {
         let bw = border_top.width
         let inset = bw * 0.5

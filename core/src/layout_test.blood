@@ -1764,7 +1764,8 @@ test "layout wave2 ol reversed start negative value type and list-style-position
 
     // list-style-position: inside places vector disc marker inside content_rect and shifts text right
     let in_li = lt_must_id(lo, "in-li")
-    let in_li_r = lt_runs(in_li, lo)
+    // The marker width is reserved at the start of the first line, whose runs sit in a TextLine child
+    let in_li_r = if in_li.run_len > 0u16 || in_li.children.is_empty() { lt_runs(in_li, lo) } else { lt_runs(in_li.children[0], lo) }
     assert lt_svg_len(in_li, lo) > 0u64
     assert !in_li_r.is_empty()
     assert in_li_r[0].x > box_content_rect(in_li, lo.edge_pool, lo.extras.view_of()).x + 2.0
@@ -2637,3 +2638,140 @@ test "gh15 block-in-inline splitting exact repro, nesting, links, tables, chrome
 
 
 
+
+// First MoveTo point of a box's first vector marker path (a disc bullet starts at (cx + r, cy))
+priv fn lt_first_svg_move(b: LayoutBox, lo: LayoutOutput) -> Option<(f64, f64)> {
+    if b.extra_id == BOX_EXTRA_NONE || b.extra_id.to_u64() >= lo.extras.len() {
+        return .None
+    }
+    let cmds = lo.extras[b.extra_id.to_u64()].svg_commands
+    for i in 0..cmds.len() {
+        if cmds[i] is DrawCommand.DrawPath { path } {
+            if !path.ops.is_empty() {
+                if path.ops[0] is PathOp.MoveTo { x, y } {
+                    return .Some((x, y))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lt_all_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_all_runs(b.children[i], lo, mut out)
+    }
+}
+
+test "layout rtl list indents on the right and puts outside markers right of the text" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      #wrap { width: 300pt; }
+    </style></head><body><div id="wrap" dir="rtl">
+      <ul id="ul"><li id="u1">Alef</li></ul>
+      <ol id="ol"><li id="o1">Bet</li><li id="o2">Gimel</li></ol>
+      <dl><dt>T</dt><dd id="dd">Def</dd></dl>
+    </div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // UA `padding-inline-start: 40px` is on the right in RTL: the item spans 0..270pt
+    let u1 = lt_must_id(lo, "u1")
+    let u1_cr = box_content_rect(u1, lo.edge_pool, lo.extras.view_of())
+    assert lt_approx(u1_cr.x, 0.0, 0.2)
+    assert lt_approx(u1_cr.x + u1_cr.w, 270.0, 0.2)
+    // The disc sits right of the content box (svg coordinates are relative to the content box)
+    let .Some((bx, _by)) = lt_first_svg_move(u1, lo) else {
+        assert false
+        return
+    }
+    assert bx > u1_cr.w + 4.0
+    assert bx < u1_cr.w + 15.0
+    // The text is right-aligned against the content edge
+    let u1_runs: Vec<TextRun> = []
+    lt_all_runs(u1, lo, mut u1_runs)
+    assert !u1_runs.is_empty()
+    assert u1_runs[0].x > 200.0
+    // A counter marker reads " .1" (RTL order) and starts at the content's right edge
+    let o2 = lt_must_id(lo, "o2")
+    let o2_cr = box_content_rect(o2, lo.edge_pool, lo.extras.view_of())
+    // The marker is the last run of the item box itself
+    let o2_own = lt_runs(o2, lo)
+    assert !o2_own.is_empty()
+    let o2_mk = o2_own[o2_own.len() - 1u64]
+    assert lo.run_pool.run_text_at(o2.run_start.to_u64() + o2_own.len() - 1u64).trim() == ".2"
+    assert lt_approx(o2_mk.x, o2_cr.x + o2_cr.w, 0.2)
+    // UA `dd { margin-inline-start: 40px }` is on the right too
+    let dd = lt_must_id(lo, "dd")
+    assert lt_approx(dd.rect.x, 0.0, 0.2)
+    assert lt_approx(dd.rect.x + dd.rect.w, 270.0, 0.2)
+}
+
+test "layout list inside marker reserves first line space in ltr and rtl" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      ul, ol { list-style-position: inside; padding: 0; margin: 0; width: 150pt; }
+    </style></head><body>
+      <ul><li id="l1">one two three four five six seven eight nine ten eleven twelve</li></ul>
+      <ol dir="rtl"><li id="r1">one two three four five six seven eight nine ten eleven twelve</li></ol>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // LTR: the first line starts after the marker box (bullet + 2px - 1px + 1em = 17px), wrapped lines at 0
+    let l1 = lt_must_id(lo, "l1")
+    assert l1.children.len() >= 2u64
+    let l1_a = lt_runs(l1.children[0], lo)
+    let l1_b = lt_runs(l1.children[1], lo)
+    assert !l1_a.is_empty() && !l1_b.is_empty()
+    assert l1_a[0].x > 10.0
+    assert lt_approx(l1_b[0].x, 0.0, 0.2)
+    // Every line fits the 150pt content box (the marker width was taken from the first line)
+    for li in 0..l1.children.len() {
+        let rr = lt_runs(l1.children[li], lo)
+        for k in 0..rr.len() { assert rr[k].x + rr[k].width <= 150.5 }
+    }
+    // The bullet is drawn at the start of the line, left of the text
+    let .Some((lbx, _lby)) = lt_first_svg_move(l1, lo) else {
+        assert false
+        return
+    }
+    assert lbx < l1_a[0].x
+    // RTL: the first line ends before the marker on the right; the marker " .1" sits right of it
+    let r1 = lt_must_id(lo, "r1")
+    assert r1.children.len() >= 2u64
+    let r1_a = lt_runs(r1.children[0], lo)
+    assert !r1_a.is_empty()
+    let r1_end = 0.0
+    for k in 0..r1_a.len() { r1_end = std.f64.max(r1_end, r1_a[k].x + r1_a[k].width) }
+    assert r1_end < 140.0
+    let r1_own = lt_runs(r1, lo)
+    assert !r1_own.is_empty()
+    assert lo.run_pool.run_text_at(r1.run_start.to_u64() + r1_own.len() - 1u64).trim() == ".1"
+    let mk = r1_own[r1_own.len() - 1u64]
+    assert mk.x >= r1_end - 0.2
+    assert mk.x + mk.width <= 150.5
+}
+
+test "layout list marker sits on the first line baseline when the line is taller" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+    </style></head><body>
+      <ol><li id="t1">small <span style="font-size:36px">BIG</span></li></ol>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let t1 = lt_must_id(lo, "t1")
+    let own = lt_runs(t1, lo)
+    assert !own.is_empty() && !t1.children.is_empty()
+    let line = lt_runs(t1.children[0], lo)
+    assert !line.is_empty()
+    // The marker run (the item's own last run) shares the baseline of the line's text runs
+    let mk = own[own.len() - 1u64]
+    assert lt_approx(mk.y, line[0].y, 0.05)
+}

@@ -742,11 +742,16 @@ test "png predictor 15 raw idat passthrough for rgb gray and indexed" {
     let fast_idx = try { decode_png_fast(2, png_idx.view_of())? } catch { PdfError { .. } => { assert false; return } }
     assert fast_idx.data_is_flate && fast_idx.png_predictor == 15u8 && fast_idx.png_colors == 1u8 && fast_idx.palette.len() == 6
 
-    // 3. RGBA PNG -> must NOT passthrough (needs RGB + SMask split)
+    // 3. RGBA PNG -> no passthrough (needs RGB + SMask split): decoded row by row into Flate
+    // streams of PNG-predicted rows (colour and SMask), not raw pixels
     let raw_rgba: Vec<u8> = [0, 10, 20, 30, 128]
     let png_rgba = img_test_make_png(1, 1, 8, 6, empty.view_of(), empty.view_of(), raw_rgba.view_of())
     let fast_rgba = try { decode_png_fast(3, png_rgba.view_of())? } catch { PdfError { .. } => { assert false; return } }
-    assert !fast_rgba.data_is_flate && fast_rgba.png_predictor == 0u8 && fast_rgba.alpha.len() == 1
+    assert fast_rgba.data_is_flate && fast_rgba.png_predictor == 15u8 && fast_rgba.png_colors == 3u8
+    assert fast_rgba.alpha_is_flate && fast_rgba.alpha_predictor == 15u8
+    let rgb_rows = try { zlib_decompress(fast_rgba.data.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    let a_rows = try { zlib_decompress(fast_rgba.alpha.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    assert rgb_rows.len() == 4 && a_rows.len() == 2 && a_rows[0] == 0u8 && a_rows[1] == 128u8
 }
 
 test "bmp 24-bit bottom-up and 32-bit top-down with alpha" {
@@ -853,4 +858,237 @@ test "png critical chunk crc32 rejects corrupt ihdr and idat" {
     let r3 = try { let _ = decode_png(2, bad_idat.view_of())?; false } catch { PdfError { .. } => true }
     let r4 = try { let _ = decode_png_fast(2, bad_idat.view_of())?; false } catch { PdfError { .. } => true }
     assert r3 && r4
+}
+
+// ============================================================================
+// Low-memory PNG path: IDAT passthrough and row-by-row decoding into Flate streams
+// ============================================================================
+
+@overflow(wrap)
+priv fn img_test_lcg(mut seed: u32) -> u8 {
+    seed = seed * 1103515245u32 + 12345u32
+    ((seed >> 16) & 0xFFu32).to_u8()
+}
+
+// Unfiltered scanlines (filter byte 0) of `height` rows of `row_bytes` pseudo-random bytes. When
+// `alpha_every` > 0, every pixel whose index is a multiple of it gets all-zero bytes, so RGBA
+// images have fully transparent black pixels (the edge bleed then has work to do).
+priv fn img_test_noise_rows(height: u64, row_bytes: u64, px_bytes: u64, alpha_every: u64, seed0: u32) -> Vec<u8> {
+    let seed: u32 = seed0
+    let out: Vec<u8> = Vec.with_capacity<u8>(height * (row_bytes + 1))
+    for y in 0..height {
+        out.push(0u8)
+        for x in 0..row_bytes {
+            let v = img_test_lcg(mut seed)
+            let px = (y * row_bytes + x) / px_bytes
+            if alpha_every > 0 && px % alpha_every == 0 {
+                out.push(0u8)
+            } else {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn img_test_join_parts(first: [u8], rest: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(first)
+    for p in rest {
+        out.push_bytes(p.view_of())
+    }
+    out
+}
+
+// Undoes /Predictor 15 (PNG row filters) on inflated rows of `stride` bytes plus a filter byte.
+priv fn img_test_unpredict(rows: [u8], stride: u64, bpp: u64) -> Vec<u8> fails { PdfError } {
+    let out: Vec<u8> = []
+    let prior = Vec.filled<u8>(stride, 0)
+    let curr = Vec.filled<u8>(stride, 0)
+    let n = rows.len() / (stride + 1)
+    for y in 0..n {
+        let off = y * (stride + 1)
+        png_unfilter_scanline(rows[off], rows, off + 1, prior.view_of(), y > 0, stride, bpp, mut curr)?
+        out.push_bytes(curr.view_of())
+        for k in 0..stride {
+            prior[k] = curr[k]
+        }
+    }
+    out
+}
+
+priv fn img_test_same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// The low-memory decode gives the same pixels and alpha as the raw decode, as Flate streams of
+// PNG-predicted rows (and no raw buffer).
+priv fn img_test_fast_matches_raw(png: [u8]) -> bool fails { PdfError } {
+    let raw = decode_png(1, png)?
+    let fast = decode_png_fast(1, png)?
+    if !fast.data_is_flate || fast.png_predictor != 15u8 || fast.bits_per_component != 8u8 || !fast.palette.is_empty() {
+        return false
+    }
+    let ch: u64 = if fast.color_space == ImageColorSpace.DeviceGray { 1 } else { 3 }
+    if fast.png_colors.to_u64() != ch {
+        return false
+    }
+    let w = fast.width.to_u64()
+    let rows = zlib_decompress(img_test_join_parts(fast.data.view_of(), fast.data_parts.view_of()).view_of())?
+    let px = img_test_unpredict(rows.view_of(), w * ch, ch)?
+    if !img_test_same_bytes(px.view_of(), raw.data.view_of()) {
+        return false
+    }
+    if raw.alpha.is_empty() {
+        return fast.alpha.is_empty() && fast.alpha_parts.is_empty() && !fast.alpha_is_flate
+    }
+    if !fast.alpha_is_flate || fast.alpha_predictor != 15u8 {
+        return false
+    }
+    let arows = zlib_decompress(img_test_join_parts(fast.alpha.view_of(), fast.alpha_parts.view_of()).view_of())?
+    let apx = img_test_unpredict(arows.view_of(), w, 1u64)?
+    img_test_same_bytes(apx.view_of(), raw.alpha.view_of())
+}
+
+test "png low-memory decode streams equal the raw decode for every colour type and depth" {
+    let empty: Vec<u8> = []
+    let w: u32 = 37
+    let h: u32 = 23
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    // Grayscale 1/2/4/8/16-bit with a tRNS key (no passthrough: needs an SMask)
+    let gray_trns: Vec<u8> = [0, 0]
+    for bd in [1u8, 2u8, 4u8, 8u8, 16u8] {
+        let row_bytes = (w64 * bd.to_u64() + 7) / 8
+        let rows = img_test_noise_rows(h64, row_bytes, 1, 0, 7u32 + bd.to_u32())
+        let png = img_test_make_png_ex(w, h, bd, 0, 0, empty.view_of(), gray_trns.view_of(), rows.view_of(), 3)
+        assert try { img_test_fast_matches_raw(png.view_of())? } catch { PdfError { .. } => false }
+    }
+    // RGB 8/16-bit with a tRNS colour key
+    let rgb_trns: Vec<u8> = [0, 0, 0, 0, 0, 0]
+    for bd in [8u8, 16u8] {
+        let px_bytes = 3u64 * bd.to_u64() / 8u64
+        let rows = img_test_noise_rows(h64, w64 * px_bytes, px_bytes, 5, 11u32 + bd.to_u32())
+        let png = img_test_make_png_ex(w, h, bd, 2, 0, empty.view_of(), rgb_trns.view_of(), rows.view_of(), 2)
+        assert try { img_test_fast_matches_raw(png.view_of())? } catch { PdfError { .. } => false }
+    }
+    // Indexed 1/2/4/8-bit with partial tRNS alpha
+    let plte: Vec<u8> = []
+    for i in 0u64..256u64 {
+        plte.push((i * 7 % 256).to_u8())
+        plte.push((255 - i).to_u8())
+        plte.push((i * 13 % 256).to_u8())
+    }
+    let ptrns: Vec<u8> = [0, 60, 255, 128, 7]
+    for bd in [1u8, 2u8, 4u8, 8u8] {
+        let row_bytes = (w64 * bd.to_u64() + 7) / 8
+        let rows = img_test_noise_rows(h64, row_bytes, 1, 0, 23u32 + bd.to_u32())
+        let png = img_test_make_png_ex(w, h, bd, 3, 0, plte.view_of(), ptrns.view_of(), rows.view_of(), 2)
+        assert try { img_test_fast_matches_raw(png.view_of())? } catch { PdfError { .. } => false }
+    }
+    // Gray+alpha and RGBA, 8/16-bit (RGBA has transparent black pixels: the edge bleed runs)
+    for bd in [8u8, 16u8] {
+        let ga_px = 2u64 * bd.to_u64() / 8u64
+        let ga = img_test_noise_rows(h64, w64 * ga_px, ga_px, 4, 31u32 + bd.to_u32())
+        let png_ga = img_test_make_png_ex(w, h, bd, 4, 0, empty.view_of(), empty.view_of(), ga.view_of(), 2)
+        assert try { img_test_fast_matches_raw(png_ga.view_of())? } catch { PdfError { .. } => false }
+        let rgba_px = 4u64 * bd.to_u64() / 8u64
+        let rgba = img_test_noise_rows(h64, w64 * rgba_px, rgba_px, 3, 37u32 + bd.to_u32())
+        let png_rgba = img_test_make_png_ex(w, h, bd, 6, 0, empty.view_of(), empty.view_of(), rgba.view_of(), 4)
+        assert try { img_test_fast_matches_raw(png_rgba.view_of())? } catch { PdfError { .. } => false }
+    }
+}
+
+test "png low-memory decode of adam7 interlaced rgb and rgba equals the raw decode" {
+    let empty: Vec<u8> = []
+    // 2x2 RGB Adam7 (passes 0, 5 and 6), as in the interlaced raw-decode test
+    let raw: Vec<u8> = [
+        0, 10, 20, 30,
+        0, 40, 50, 60,
+        0, 70, 80, 90, 100, 110, 120,
+    ]
+    let png = img_test_make_png_ex(2, 2, 8, 2, 1, empty.view_of(), empty.view_of(), raw.view_of(), 2)
+    assert try { img_test_fast_matches_raw(png.view_of())? } catch { PdfError { .. } => false }
+    // 3x3 RGBA Adam7: passes 0 (1x1), 3 (1x1 at x=2), 4 (2x1 at y=2), 5 (1x2 at x=1), 6 (3x1 at y=1)
+    let raw2: Vec<u8> = [
+        0, 1, 2, 3, 255,
+        0, 4, 5, 6, 0,
+        0, 7, 8, 9, 128, 10, 11, 12, 255,
+        0, 13, 14, 15, 64,
+        0, 16, 17, 18, 32,
+        0, 19, 20, 21, 255, 0, 0, 0, 0, 22, 23, 24, 16,
+    ]
+    let png2 = img_test_make_png_ex(3, 3, 8, 6, 1, empty.view_of(), empty.view_of(), raw2.view_of(), 1)
+    let img2 = try { decode_png(2, png2.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    assert img2.width == 3 && img2.alpha.len() == 9 && img2.alpha[1] == 64u8 && img2.alpha[2] == 0u8 && img2.alpha[4] == 0u8 && img2.alpha[7] == 32u8
+    assert try { img_test_fast_matches_raw(png2.view_of())? } catch { PdfError { .. } => false }
+}
+
+test "png low-memory decode of a large rgba image splits its flate streams into parts" {
+    let empty: Vec<u8> = []
+    // 700x600 noisy RGBA: about 1.26 MB of colour, which does not compress, so more than one part
+    let rows = img_test_noise_rows(600, 700 * 4, 4, 9, 99u32)
+    let png = img_test_make_png_ex(700, 600, 8, 6, 0, empty.view_of(), empty.view_of(), rows.view_of(), 5)
+    let fast = try { decode_png_fast(1, png.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    assert !fast.data_parts.is_empty()
+    assert decoded_image_byte_cost(fast) > 1048576u64
+    assert try { img_test_fast_matches_raw(png.view_of())? } catch { PdfError { .. } => false }
+}
+
+test "png passthrough keeps the idat stream for gray rgb and palette at every bit depth" {
+    let empty: Vec<u8> = []
+    let w: u32 = 19
+    let h: u32 = 7
+    let plte: Vec<u8> = [255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9]
+    // (colour type, bit depth, channels)
+    let cases: Vec<(u8, u8, u64)> = [
+        (0u8, 1u8, 1u64), (0u8, 2u8, 1u64), (0u8, 4u8, 1u64), (0u8, 8u8, 1u64), (0u8, 16u8, 1u64),
+        (2u8, 8u8, 3u64), (2u8, 16u8, 3u64),
+        (3u8, 1u8, 1u64), (3u8, 2u8, 1u64), (3u8, 4u8, 1u64), (3u8, 8u8, 1u64),
+    ]
+    for c in cases {
+        let (ct, bd, ch) = c
+        let row_bytes = (w.to_u64() * ch * bd.to_u64() + 7) / 8
+        // Palette indices must stay below 4: use all-zero rows for indexed images
+        let rows = if ct == 3u8 { img_test_noise_rows(h.to_u64(), row_bytes, 1, 1, 1u32) } else { img_test_noise_rows(h.to_u64(), row_bytes, 1, 0, 3u32) }
+        let p = if ct == 3u8 { plte.view_of() } else { empty.view_of() }
+        let png = img_test_make_png_ex(w, h, bd, ct, 0, p, empty.view_of(), rows.view_of(), 3)
+        let fast = try { decode_png_fast(1, png.view_of())? } catch { PdfError { .. } => { assert false; return } }
+        assert fast.data_is_flate && fast.png_predictor == 15u8 && fast.bits_per_component == bd
+        assert fast.png_colors.to_u64() == (if ct == 2u8 { 3u64 } else { 1u64 })
+        assert fast.alpha.is_empty() && fast.data_parts.is_empty()
+        assert (ct == 3u8) == !fast.palette.is_empty()
+        // The data is the IDAT payloads joined (the zlib stream of the original rows)
+        let z = zlib_compress(rows.view_of())
+        assert img_test_same_bytes(fast.data.view_of(), z.view_of())
+        // The same, decoding from bytes the decoder may reuse (the data: URI path)
+        let owned = try { decode_image_owned(1, png.clone(), true)? } catch { PdfError { .. } => { assert false; return } }
+        assert img_test_same_bytes(owned.data.view_of(), z.view_of())
+    }
+}
+
+test "png data uri with tRNS or alpha decodes to flate streams with an smask" {
+    let empty: Vec<u8> = []
+    let raw: Vec<u8> = [0, 10, 20, 30, 0, 200, 100, 50]
+    let trns: Vec<u8> = [0, 10, 0, 20, 0, 30]
+    let png = img_test_make_png(2, 1, 8, 2, empty.view_of(), trns.view_of(), raw.view_of())
+    let b64 = img_test_encode_base64(png.view_of())
+    let payload = try { decode_data_uri_fast(4, "data:image/png;base64,$b64")? } catch { PdfError { .. } => { assert false; return } }
+    match payload {
+        DataUriPayload.Image { image } => {
+            assert image.data_is_flate && image.alpha_is_flate && image.alpha_predictor == 15u8
+            let arows = try { zlib_decompress(image.alpha.view_of())? } catch { PdfError { .. } => { assert false; return } }
+            let a = try { img_test_unpredict(arows.view_of(), 2u64, 1u64)? } catch { PdfError { .. } => { assert false; return } }
+            assert a.len() == 2 && a[0] == 0u8 && a[1] == 255u8
+        }
+        _ => assert false
+    }
 }

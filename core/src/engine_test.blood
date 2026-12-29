@@ -1007,3 +1007,74 @@ test "engine gh6 soft hyphen pdf output unbroken vs narrow broken" {
 
 
 
+
+priv fn engine_test_png_uri_of(width: u32, height: u32, bit_depth: u8, color_type: u8, raw_rows: [u8]) -> str {
+    let png = std.bytes.Bytes.new()
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0u64..8u64 { png.push_byte(sig[i]) }
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    engine_test_push_png_chunk(mut png, "IHDR", ihdr.view_of())
+    let zdata = zlib_compress(raw_rows)
+    engine_test_push_png_chunk(mut png, "IDAT", zdata.view_of())
+    let empty: Vec<u8> = []
+    engine_test_push_png_chunk(mut png, "IEND", empty.view_of())
+    let b64 = engine_test_base64_encode(png.view_of())
+    "data:image/png;base64,$b64"
+}
+
+test "engine writes 16-bit png idat as is and alpha png as predicted flate with smask" {
+    // 2x1 RGB 16-bit and 2x1 gray 16-bit: IDAT passthrough at 16 bits per component
+    let rgb16: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 200, 201, 202, 203, 204, 205]
+    let gray16: Vec<u8> = [0, 9, 9, 250, 250]
+    // 2x2 RGBA 8-bit: decoded row by row into colour + alpha Flate streams with /Predictor 15
+    let rgba_uri = engine_test_make_png_uri()
+    let rgb_uri = engine_test_png_uri_of(2u32, 1u32, 16u8, 2u8, rgb16.view_of())
+    let gray_uri = engine_test_png_uri_of(2u32, 1u32, 16u8, 0u8, gray16.view_of())
+    let html = """
+    <!doctype html><html><body>
+      <img src="$rgb_uri" style="width: 40pt"><img src="$gray_uri" style="width: 40pt">
+      <img src="$rgba_uri" style="width: 40pt">
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "/ColorSpace /DeviceRGB /BitsPerComponent 16 /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 16 /Columns 2 >>")
+    assert engine_test_bytes_contains_ascii(pdf, "/ColorSpace /DeviceGray /BitsPerComponent 16 /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 16 /Columns 2 >>")
+    assert engine_test_bytes_contains_ascii(pdf, "/Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns 2 >> /Filter /FlateDecode")
+    assert engine_test_bytes_contains_ascii(pdf, "/Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 2 >> /SMask ")
+    assert engine_test_count_ascii(pdf, "/Subtype /Image") == 4u32
+}
+
+test "engine draws one xobject for a long data uri used twice" {
+    // 40x30 gray: a data URI longer than the 256 bytes kept as a cache key
+    let rows: Vec<u8> = []
+    for y in 0u64..30u64 {
+        rows.push(0u8)
+        for x in 0u64..40u64 {
+            rows.push(((x * 7u64 + y * 13u64) % 251u64).to_u8())
+        }
+    }
+    let uri = engine_test_png_uri_of(40u32, 30u32, 8u8, 0u8, rows.view_of())
+    assert uri.len() > 256u64
+    let html = """
+    <!doctype html><html><body>
+      <img src="$uri" style="width: 40pt"><img src="$uri" style="width: 80pt">
+      <div style="width: 60pt; height: 30pt; background-image: url('$uri')"></div>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Subtype /Image") == 1u32
+}

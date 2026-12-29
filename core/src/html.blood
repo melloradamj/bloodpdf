@@ -486,10 +486,26 @@ priv fn HtmlBuilder.append_node(
     id
 }
 
+// Before appending a large value (e.g. a data: URI of megabytes) to `text_buf`, move it to a
+// buffer of exactly the size needed plus some room. `Bytes` grows to the next power of two, so
+// appending 1.1 MiB would take 2 MiB, and the first small push after a value that filled the
+// buffer would double it again, the old block staying allocated in Wasm linear memory.
+priv fn HtmlBuilder.reserve_text(mut b: HtmlBuilder, add: u64) {
+    if add < 131072u64 {
+        return
+    }
+    let total = b.text_buf.len() + add
+    let slack = if total / 8u64 > 65536u64 { total / 8u64 } else { 65536u64 }
+    let grown = std.bytes.Bytes.with_capacity(total + slack)
+    grown.push_bytes(b.text_buf.view_of())
+    b.text_buf = move grown
+}
+
 priv fn HtmlBuilder.push_text_bytes_range(mut b: HtmlBuilder, input: str, start: u64, end: u64, decode_entities: bool) {
     if end <= start {
         return
     }
+    b.reserve_text(end - start)
     let parent_id = b.current_parent()
     let prev_last = b.last_child[parent_id.to_u64()]
     if prev_last != DOM_NONE && b.nodes[prev_last.to_u64()].kind == NodeKind.Text {
@@ -547,6 +563,7 @@ priv fn HtmlBuilder.push_text_str(mut b: HtmlBuilder, text: str) {
 priv fn HtmlBuilder.push_comment_range(mut b: HtmlBuilder, input: str, start: u64, end: u64) {
     let t_start = b.text_buf.len()
     if end > start {
+        b.reserve_text(end - start)
         let v: view str = input[start..end]
         b.text_buf.push_str(v)
     }
@@ -912,6 +929,7 @@ priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u6
                         }
                         pos += 1
                     }
+                    b.reserve_text(pos - vs)
                     if !has_amp {
                         if pos > vs {
                             let av: view str = input[vs..pos]
@@ -991,6 +1009,10 @@ pub struct StreamingHtmlParser {
     buf_str: str
     cursor: u64
     tail_bytes: Vec<u8>
+    // Bytes fed while the parser waits for a long token (e.g. a data: URI attribute) to complete.
+    // They are joined to `buf_str` only once they are at least as long as the waiting part, so
+    // the waiting token is copied O(log n) times instead of once per 64 KiB chunk.
+    held: Vec<u8> = []
     bom_checked: bool
     stream_tbody_id: u32
     stream_mark: HtmlBatchMark
@@ -1177,32 +1199,79 @@ pub fn StreamingHtmlParser.feed_bytes(mut p: StreamingHtmlParser, chunk: [u8]) {
         return
     }
     let rem = if p.cursor < p.buf_str.len() { p.buf_str.len() - p.cursor } else { 0u64 }
-    let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len() + chunk.len())
+    // The parser stopped at an incomplete token of `rem` bytes: hold new bytes back until there
+    // are as many as it has, then join (geometric growth instead of a full copy per chunk).
+    if rem >= 65536u64 && p.held.len() + chunk.len() < rem {
+        p.held.push_bytes(chunk)
+        return
+    }
+    let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len() + p.held.len() + chunk.len())
     if rem > 0 {
         let v: view str = p.buf_str[p.cursor..p.buf_str.len()]
         combined.push_str(v)
     }
+    p.buf_str = ""
     if !p.tail_bytes.is_empty() {
         combined.push_bytes(p.tail_bytes.view_of())
         p.tail_bytes.truncate(0)
     }
+    if !p.held.is_empty() {
+        combined.push_bytes(p.held.view_of())
+        p.held = []
+    }
     combined.push_bytes(chunk)
+    p.set_buffer_from_bytes(move combined)
+}
+
+priv fn StreamingHtmlParser.set_buffer_from_bytes(mut p: StreamingHtmlParser, move combined: std.bytes.Bytes) {
     let raw_v = combined.view_of()
     let safe_n = html_utf8_safe_len(raw_v)
     if safe_n < raw_v.len() {
         for ti in safe_n..raw_v.len() {
             p.tail_bytes.push(raw_v[ti])
         }
-        let trimmed = std.bytes.Bytes.with_capacity(safe_n)
-        trimmed.push_bytes(raw_v[0..safe_n])
-        p.buf_str = trimmed.into_str_lossy()
-    } else {
-        p.buf_str = combined.into_str_lossy()
+        combined.truncate(safe_n)
     }
+    p.buf_str = combined.into_str_lossy()
     p.cursor = 0u64
 }
 
+// Hands a whole owned document to the parser without copying it (the in-memory render path).
+// Same result as feeding it in chunks: the parser holds back incomplete trailing input until EOF.
+pub fn StreamingHtmlParser.feed_owned_str(mut p: StreamingHtmlParser, move s: str) {
+    if s.is_empty() {
+        return
+    }
+    let rem = if p.cursor < p.buf_str.len() { p.buf_str.len() - p.cursor } else { 0u64 }
+    if rem == 0 && p.tail_bytes.is_empty() && p.held.is_empty() {
+        p.buf_str = move s
+        p.cursor = 0u64
+        return
+    }
+    let sv: view str = s[0..s.len()]
+    p.feed_bytes(std.bytes.of_str(sv).view_of())
+}
+
 pub fn StreamingHtmlParser.step(mut p: StreamingHtmlParser, is_eof: bool) -> HtmlFeedStep {
+    if !p.held.is_empty() {
+        if !is_eof {
+            return HtmlFeedStep.NeedMore
+        }
+        let rem = if p.cursor < p.buf_str.len() { p.buf_str.len() - p.cursor } else { 0u64 }
+        let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len() + p.held.len())
+        if rem > 0 {
+            let v: view str = p.buf_str[p.cursor..p.buf_str.len()]
+            combined.push_str(v)
+        }
+        p.buf_str = ""
+        if !p.tail_bytes.is_empty() {
+            combined.push_bytes(p.tail_bytes.view_of())
+            p.tail_bytes.truncate(0)
+        }
+        combined.push_bytes(p.held.view_of())
+        p.held = []
+        p.set_buffer_from_bytes(move combined)
+    }
     if is_eof && !p.tail_bytes.is_empty() {
         let rem = if p.cursor < p.buf_str.len() { p.buf_str.len() - p.cursor } else { 0u64 }
         let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len())

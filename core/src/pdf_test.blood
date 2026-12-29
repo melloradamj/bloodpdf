@@ -1822,7 +1822,7 @@ test "streaming pdf writer flushes chunks incrementally with exact xref offsets 
     let empty_fonts: Vec<PdfFontResource> = []
     let empty_imgs: Vec<DecodedImage> = []
     let empty_outlines: Vec<OutlineEntry> = []
-    sw.write_trailer_and_eof(DocumentMeta.default(), empty_fonts.view_of(), empty_imgs.view_of(), empty_outlines.view_of())
+    sw.write_trailer_and_eof(DocumentMeta.default(), empty_fonts.view_of(), mut empty_imgs, empty_outlines.view_of())
     assembled.push_bytes(sw.output_view())
     sw.clear_output()
 

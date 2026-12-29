@@ -410,6 +410,32 @@ pub fn DomTree.attr_value(tree: DomTree, attr_idx: u64) -> str {
     }
 }
 
+// Byte range of an attribute's value in `text_buf` ((0, 0) when absent or empty), to read it
+// without the copy `node_get_attr` makes: an <img src> can be a data: URI of many megabytes.
+pub fn DomTree.node_attr_range(tree: DomTree, node_id: u32, name: str) -> (u64, u64) {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() || tree.nodes[idx].kind != NodeKind.Element || tree.nodes[idx].data_len == 0 {
+        return (0u64, 0u64)
+    }
+    let start = tree.nodes[idx].data_start.to_u64()
+    let end = start + tree.nodes[idx].data_len.to_u64()
+    let i = start
+    while i < end && i < tree.attrs.len() {
+        let a = tree.attrs[i]
+        let nid = a.name_id.to_u64()
+        if nid < tree.tag_pool.len() && tree.tag_pool[nid] == name {
+            let vs = a.val_start.to_u64()
+            let ve = vs + a.val_len.to_u64()
+            if a.val_len == 0 || ve > tree.text_buf.len() {
+                return (0u64, 0u64)
+            }
+            return (vs, ve)
+        }
+        i += 1
+    }
+    (0u64, 0u64)
+}
+
 pub fn DomTree.node_get_attr(tree: DomTree, node_id: u32, name: str) -> Option<str> {
     let idx = node_id.to_u64()
     if idx >= tree.nodes.len() || tree.nodes[idx].kind != NodeKind.Element || tree.nodes[idx].data_len == 0 {
@@ -2174,6 +2200,11 @@ pub struct DecodedImage {
     pub png_predictor: u8 = 0u8
     pub png_colors: u8 = 0u8
     pub palette: Vec<u8> = []
+    // A large Flate stream comes in parts: `data` is the first, these follow it in order.
+    pub data_parts: Vec<Vec<u8>> = []
+    pub alpha_parts: Vec<Vec<u8>> = []
+    // 15 when the Flate `alpha` (SMask) stream holds PNG-predicted rows, like `png_predictor`.
+    pub alpha_predictor: u8 = 0u8
 }
 
 pub struct NamedImageEntry {

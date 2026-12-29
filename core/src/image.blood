@@ -117,6 +117,20 @@ priv fn img_ascii_lower_str(s: str) -> str {
     out.into_str_lossy()
 }
 
+// Bounds of `s` without leading/trailing ASCII whitespace. Slicing with them gives a view:
+// `str.trim()` returns a copy, a full extra copy of a multi-megabyte data: URI.
+priv fn img_trim_bounds(s: str) -> (u64, u64) {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && (s.byte(a) == 32 || (s.byte(a) >= 9 && s.byte(a) <= 13)) {
+        a += 1
+    }
+    while b > a && (s.byte(b - 1) == 32 || (s.byte(b - 1) >= 9 && s.byte(b - 1) <= 13)) {
+        b -= 1
+    }
+    (a, b)
+}
+
 // ============================================================================
 // Data-URI Parser
 // ============================================================================
@@ -130,7 +144,8 @@ pub fn decode_data_uri_fast(id: u32, uri: str) -> DataUriPayload fails { PdfErro
 }
 
 priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> DataUriPayload fails { PdfError } {
-    let trimmed = uri.trim()
+    let (ta, tb) = img_trim_bounds(uri)
+    let trimmed: view str = uri[ta..tb]
     if trimmed.len() < 5 {
         fail PdfError { message: "invalid data URI: too short" }
     }
@@ -152,7 +167,7 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
     }
 
     let meta_raw = img_ascii_lower_str(trimmed[5..comma_idx])
-    let payload_str = trimmed[comma_idx + 1..trimmed.len()]
+    let payload_str: view str = trimmed[comma_idx + 1..trimmed.len()]
 
     let is_base64 = false
     let mime = "text/plain"
@@ -173,7 +188,7 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
     }
 
     match packed_str_idx(";image/png;image/jpeg;image/jpg;image/bmp;image/x-ms-bmp;image/gif;image/svg+xml;image/svg;font/ttf;font/truetype;font/sfnt;font/opentype;application/x-font-ttf;application/x-font-truetype;application/font-sfnt;application/octet-stream;", mime) {
-        0 => return DataUriPayload.Image { image: decode_png_impl(id, raw_bytes.view_of(), allow_passthrough)? }
+        0 => return DataUriPayload.Image { image: decode_png_owned(id, move raw_bytes, allow_passthrough)? }
         1 | 2 => return DataUriPayload.Image { image: decode_jpeg(id, raw_bytes.view_of())? }
         3 | 4 => return DataUriPayload.Image { image: decode_bmp(id, raw_bytes.view_of())? }
         5 => return DataUriPayload.Image { image: decode_gif(id, raw_bytes.view_of())? }
@@ -184,7 +199,7 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
 
     // Fallback magic-byte sniffing if MIME was omitted or generic
     if img_sniff_is_raster(raw_bytes.view_of()) {
-        return DataUriPayload.Image { image: decode_image_bytes(id, raw_bytes.view_of(), allow_passthrough)? }
+        return DataUriPayload.Image { image: decode_image_owned(id, move raw_bytes, allow_passthrough)? }
     }
 
     DataUriPayload.Raw { mime, bytes: raw_bytes }
@@ -211,6 +226,15 @@ pub fn decode_image_bytes(id: u32, bytes: [u8], allow_passthrough: bool) -> Deco
         return decode_gif(id, bytes)?
     }
     fail PdfError { message: "unsupported image format" }
+}
+
+// `decode_image_bytes` for bytes the caller gives up: a PNG then reuses their buffer.
+priv fn decode_image_owned(id: u32, move bytes: Vec<u8>, allow_passthrough: bool) -> DecodedImage fails { PdfError } {
+    let b = bytes.view_of()
+    if b.len() >= 8 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 {
+        return decode_png_owned(id, move bytes, allow_passthrough)?
+    }
+    decode_image_bytes(id, bytes.view_of(), allow_passthrough)?
 }
 
 pub fn decode_image_data_uri(id: u32, uri: str) -> DecodedImage fails { PdfError } {
@@ -420,6 +444,11 @@ priv fn png_write_pixel(
             color_out[pidx * 3] = meta.palette[p_off]
             color_out[pidx * 3 + 1] = meta.palette[p_off + 1]
             color_out[pidx * 3 + 2] = meta.palette[p_off + 2]
+        } else {
+            // An index past the palette shows black (rows are reused, so write it).
+            color_out[pidx * 3] = 0
+            color_out[pidx * 3 + 1] = 0
+            color_out[pidx * 3 + 2] = 0
         }
         if has_alpha {
             alpha_out[pidx] = if idx < meta.trns.len() { meta.trns[idx] } else { 255 }
@@ -527,15 +556,24 @@ priv fn img_build_gama_to_srgb_lut(gama_val: u32) -> Vec<u8> {
     lut
 }
 
-pub fn decode_png(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
-    decode_png_impl(id, bytes, false)?
+// What the chunk pass of a PNG finds. IDAT payloads are located, not copied.
+priv struct PngInfo {
+    width: u32
+    height: u32
+    bit_depth: u8
+    color_type: u8
+    interlace: u8
+    gama_val: u32
+    has_srgb: bool
+    has_iccp: bool
+    palette: Vec<u8>
+    trns: Vec<u8>
+    idat_starts: Vec<u64>
+    idat_lens: Vec<u64>
+    idat_total: u64
 }
 
-pub fn decode_png_fast(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
-    decode_png_impl(id, bytes, true)?
-}
-
-priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> DecodedImage fails { PdfError } {
+priv fn png_parse_chunks(bytes: [u8]) -> PngInfo fails { PdfError } {
     if bytes.len() < 33 {
         fail PdfError { message: "PNG data too short" }
     }
@@ -545,18 +583,22 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
         fail PdfError { message: "invalid PNG signature" }
     }
 
-    let width: u32 = 0
-    let height: u32 = 0
-    let bit_depth: u8 = 0
-    let color_type: u8 = 0
-    let interlace: u8 = 0
+    let info = PngInfo {
+        width: 0
+        height: 0
+        bit_depth: 0
+        color_type: 0
+        interlace: 0
+        gama_val: 0
+        has_srgb: false
+        has_iccp: false
+        palette: []
+        trns: []
+        idat_starts: []
+        idat_lens: []
+        idat_total: 0
+    }
     let saw_ihdr = false
-    let gama_val: u32 = 0
-    let has_srgb = false
-    let has_iccp = false
-    let palette: Vec<u8> = []
-    let trns: Vec<u8> = []
-    let idat = std.bytes.Bytes.new()
 
     let pos: u64 = 8
     while pos + 12 <= bytes.len() {
@@ -580,13 +622,13 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
             if chunk_len < 13 {
                 fail PdfError { message: "invalid PNG IHDR chunk length" }
             }
-            width = png_u32_be(bytes, data_start)
-            height = png_u32_be(bytes, data_start + 4)
-            bit_depth = bytes[data_start + 8]
-            color_type = bytes[data_start + 9]
+            let width = png_u32_be(bytes, data_start)
+            let height = png_u32_be(bytes, data_start + 4)
+            let bit_depth = bytes[data_start + 8]
+            let color_type = bytes[data_start + 9]
             let compression = bytes[data_start + 10]
             let filter_method = bytes[data_start + 11]
-            interlace = bytes[data_start + 12]
+            let interlace = bytes[data_start + 12]
             if width == 0 || height == 0 || width > IMG_MAX_DIM || height > IMG_MAX_DIM {
                 fail PdfError { message: "invalid PNG dimensions" }
             }
@@ -605,25 +647,30 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
             if color_type == 3 && bit_depth == 16 {
                 fail PdfError { message: "invalid 16-bit indexed PNG" }
             }
+            info.width = width
+            info.height = height
+            info.bit_depth = bit_depth
+            info.color_type = color_type
+            info.interlace = interlace
             saw_ihdr = true
         } else if c0 == 80 && c1 == 76 && c2 == 84 && c3 == 69 { // PLTE
-            for k in 0..chunk_len {
-                palette.push(bytes[data_start + k])
-            }
+            info.palette.push_bytes(bytes[data_start..data_start + chunk_len])
         } else if c0 == 116 && c1 == 82 && c2 == 78 && c3 == 83 { // tRNS
-            for k in 0..chunk_len {
-                trns.push(bytes[data_start + k])
-            }
+            info.trns.push_bytes(bytes[data_start..data_start + chunk_len])
         } else if c0 == 103 && c1 == 65 && c2 == 77 && c3 == 65 { // gAMA
             if chunk_len >= 4 {
-                gama_val = png_u32_be(bytes, data_start)
+                info.gama_val = png_u32_be(bytes, data_start)
             }
         } else if c0 == 115 && c1 == 82 && c2 == 71 && c3 == 66 { // sRGB
-            has_srgb = true
+            info.has_srgb = true
         } else if c0 == 105 && c1 == 67 && c2 == 67 && c3 == 80 { // iCCP
-            has_iccp = true
+            info.has_iccp = true
         } else if c0 == 73 && c1 == 68 && c2 == 65 && c3 == 84 { // IDAT
-            idat.push_bytes(bytes[data_start..data_start + chunk_len])
+            if chunk_len > 0 {
+                info.idat_starts.push(data_start)
+                info.idat_lens.push(chunk_len)
+                info.idat_total += chunk_len
+            }
         } else if c0 == 73 && c1 == 69 && c2 == 78 && c3 == 68 { // IEND
             break
         }
@@ -633,25 +680,82 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
     if !saw_ihdr {
         fail PdfError { message: "PNG missing IHDR chunk" }
     }
-    if color_type == 3 && palette.len() < 3 {
+    if info.color_type == 3 && info.palette.len() < 3 {
         fail PdfError { message: "indexed PNG missing PLTE chunk" }
     }
-    if idat.is_empty() {
+    if info.idat_total == 0 {
         fail PdfError { message: "PNG missing IDAT chunk" }
     }
+    info
+}
 
-    let idat_vec = idat.into_vec()
-    let need_gama = gama_val >= 1000 && gama_val <= 1000000 && !has_srgb && !has_iccp
-    // Zero-inflate / zero-deflate PDF /Predictor 15 raw IDAT pass-through for non-interlaced
-    // RGB (2, 8-bit), Grayscale (0, 1/2/4/8-bit), and Indexed (3, 1/2/4/8-bit) PNGs without tRNS/gAMA!
-    if allow_passthrough && interlace == 0 && trns.is_empty() && !need_gama
-        && idat_vec.len() >= 6
-        && (idat_vec[0] & 0x0Fu8) == 8u8 && (idat_vec[0] >> 4) <= 7u8
-        && (((idat_vec[0].to_u16() << 8) | idat_vec[1].to_u16()) % 31u16) == 0u16
+// The zlib stream: the IDAT payloads joined, in a buffer of exactly their size.
+priv fn png_join_idat(info: PngInfo, bytes: [u8]) -> Vec<u8> {
+    let idat: Vec<u8> = Vec.with_capacity<u8>(info.idat_total)
+    for i in 0..info.idat_starts.len() {
+        let s = info.idat_starts[i]
+        idat.push_bytes(bytes[s..s + info.idat_lens[i]])
+    }
+    idat
+}
+
+// Same, reusing the file's own buffer: each IDAT payload moves down over the chunk headers before
+// it (never forward, so nothing is overwritten before it is read). No second copy of the image.
+priv fn png_join_idat_in_place(info: PngInfo, move bytes: Vec<u8>) -> Vec<u8> {
+    let wp: u64 = 0
+    for i in 0..info.idat_starts.len() {
+        let s = info.idat_starts[i]
+        let n = info.idat_lens[i]
+        if s != wp {
+            bytes.copy_within(wp, s, n)
+        }
+        wp += n
+    }
+    bytes.truncate(wp)
+    bytes
+}
+
+pub fn decode_png(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
+    decode_png_impl(id, bytes, false)?
+}
+
+pub fn decode_png_fast(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
+    decode_png_impl(id, bytes, true)?
+}
+
+priv fn decode_png_impl(id: u32, bytes: [u8], low_memory: bool) -> DecodedImage fails { PdfError } {
+    let info = png_parse_chunks(bytes)?
+    let idat = png_join_idat(info, bytes)
+    png_decode_idat(id, move info, move idat, low_memory)?
+}
+
+// Decodes a PNG whose file bytes the caller gives up (a decoded data: URI or registered image).
+priv fn decode_png_owned(id: u32, move bytes: Vec<u8>, low_memory: bool) -> DecodedImage fails { PdfError } {
+    let info = png_parse_chunks(bytes.view_of())?
+    let idat = png_join_idat_in_place(info, move bytes)
+    png_decode_idat(id, move info, move idat, low_memory)?
+}
+
+// `low_memory` (the renderer's path): a PNG the PDF can show as it is (no alpha, no tRNS, not
+// interlaced, no gamma to apply) keeps its IDAT stream, written as the XObject's data with
+// /DecodeParms << /Predictor 15 ... >> (no inflate, no deflate). Any other PNG is decoded one
+// scanline at a time straight into compressed colour and alpha streams. Without `low_memory`
+// the result is the raw 8-bit pixels (the decoder's API, used by tests).
+priv fn png_decode_idat(id: u32, move info: PngInfo, move idat: Vec<u8>, low_memory: bool) -> DecodedImage fails { PdfError } {
+    let width = info.width
+    let height = info.height
+    let bit_depth = info.bit_depth
+    let color_type = info.color_type
+    let need_gama = info.gama_val >= 1000 && info.gama_val <= 1000000 && !info.has_srgb && !info.has_iccp
+
+    if low_memory && info.interlace == 0 && info.trns.is_empty() && !need_gama
+        && idat.len() >= 6
+        && (idat[0] & 0x0Fu8) == 8u8 && (idat[0] >> 4) <= 7u8
+        && (((idat[0].to_u16() << 8) | idat[1].to_u16()) % 31u16) == 0u16
     {
-        let ok_rgb = color_type == 2 && bit_depth == 8
-        let ok_gray = color_type == 0 && bit_depth <= 8
-        let ok_idx = color_type == 3 && bit_depth <= 8 && palette.len() >= 3 && palette.len() <= 768 && (palette.len() % 3) == 0
+        let ok_rgb = color_type == 2
+        let ok_gray = color_type == 0
+        let ok_idx = color_type == 3 && info.palette.len() >= 3 && info.palette.len() <= 768 && (info.palette.len() % 3) == 0
         if ok_rgb || ok_gray || ok_idx {
             return DecodedImage {
                 id
@@ -660,82 +764,68 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
                 height
                 bits_per_component: bit_depth
                 color_space: if ok_rgb { ImageColorSpace.DeviceRGB } else { ImageColorSpace.DeviceGray }
-                data: move idat_vec
+                data: move idat
                 alpha: []
                 data_is_flate: true
                 alpha_is_flate: false
                 png_predictor: 15u8
                 png_colors: if ok_rgb { 3u8 } else { 1u8 }
-                palette: if ok_idx { move palette } else { [] }
+                palette: if ok_idx { move info.palette } else { [] }
             }
         }
     }
 
-    let raw = zlib_decompress(idat_vec.view_of())?
     let channels = png_channels(color_type)?
     let bits_per_pixel = channels * bit_depth.to_u64()
     let bpp = if bits_per_pixel >= 8 { bits_per_pixel / 8 } else { 1 }
-
     let is_gray = color_type == 0 || color_type == 4
-    let has_trns_alpha = (color_type == 0 && trns.len() >= 2)
-        || (color_type == 2 && trns.len() >= 6)
-        || (color_type == 3 && trns.len() > 0)
+    let has_trns_alpha = (color_type == 0 && info.trns.len() >= 2)
+        || (color_type == 2 && info.trns.len() >= 6)
+        || (color_type == 3 && info.trns.len() > 0)
     let has_alpha = color_type == 4 || color_type == 6 || has_trns_alpha
-
-    let total_pixels = width.to_u64() * height.to_u64()
     let out_channels: u64 = if is_gray { 1 } else { 3 }
-    let color_out = Vec.filled<u8>(total_pixels * out_channels, 0)
-    let alpha_out: Vec<u8> = if has_alpha {
-        Vec.filled<u8>(total_pixels, 255)
-    } else {
-        []
-    }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
 
+    let lut: Vec<u8> = if need_gama { img_build_gama_to_srgb_lut(info.gama_val) } else { [] }
+    let sink = PngRowSink.new(w64, h64, out_channels, has_alpha, color_type == 6 && !is_gray, move lut, low_memory)
+    let interlace = info.interlace
     let meta = PngMeta {
         width
         height
         bit_depth
         color_type
-        palette
-        trns
+        palette: move info.palette
+        trns: move info.trns
     }
+    let src = idat.view_of()
 
     if interlace == 0 {
-        let stride = (width.to_u64() * bits_per_pixel + 7) / 8
-        let expected_raw = height.to_u64() * (1 + stride)
-        if raw.len() < expected_raw {
-            fail PdfError { message: "PNG IDAT stream truncated" }
-        }
+        let stride = (w64 * bits_per_pixel + 7) / 8
+        let z = ZlibInflater.new(src, 1 + stride)?
         let prior = Vec.filled<u8>(stride, 0)
         let curr = Vec.filled<u8>(stride, 0)
-        let raw_view = raw.view_of()
-        for y in 0..height.to_u64() {
-            let row_start = y * (1 + stride)
-            let filter_type = raw_view[row_start]
-            png_unfilter_scanline(
-                filter_type,
-                raw_view,
-                row_start + 1,
-                prior.view_of(),
-                y > 0,
-                stride,
-                bpp,
-                mut curr,
-            )?
+        let crow = Vec.filled<u8>(w64 * out_channels, 0)
+        let arow = Vec.filled<u8>(if has_alpha { w64 } else { 0u64 }, 255)
+        for y in 0..h64 {
+            let off = png_inflate_row(mut z, src, 1 + stride)?
+            png_unfilter_scanline(z.window()[off], z.window(), off + 1, prior.view_of(), y > 0, stride, bpp, mut curr)?
+            z.consume(1 + stride)
             let curr_view = curr.view_of()
-            for x in 0..width.to_u64() {
-                png_write_pixel(meta, curr_view, x, x, y, is_gray, has_alpha, mut color_out, mut alpha_out)
+            for x in 0..w64 {
+                png_write_pixel(meta, curr_view, x, x, 0, is_gray, has_alpha, mut crow, mut arow)
             }
-            for k in 0..stride {
-                prior[k] = curr[k]
-            }
+            sink.push_row(crow.view_of(), arow.view_of())
+            let t = std.mem.replace(mut prior, move curr)
+            curr = move t
         }
+        z.finish(src)?
     } else {
-        // Adam7 interlaced PNG
-        let raw_pos: u64 = 0
-        let raw_view = raw.view_of()
-        let w64 = width.to_u64()
-        let h64 = height.to_u64()
+        // Adam7: passes arrive out of row order, so the 8-bit image is assembled first (the
+        // inflated passes are still read one row at a time), then sent in row order.
+        let color_full = Vec.filled<u8>(w64 * h64 * out_channels, 0)
+        let alpha_full: Vec<u8> = if has_alpha { Vec.filled<u8>(w64 * h64, 255) } else { [] }
+        let z = ZlibInflater.new(src, 1 + (w64 * bits_per_pixel + 7) / 8)?
         for pass in 0u64..7u64 {
             let x0 = adam7_x_start(pass)
             let y0 = adam7_y_start(pass)
@@ -747,111 +837,60 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
             let pass_w = (w64 - x0 + xs - 1) / xs
             let pass_h = (h64 - y0 + ys - 1) / ys
             let stride = (pass_w * bits_per_pixel + 7) / 8
-            if raw_pos + pass_h * (1 + stride) > raw.len() {
-                fail PdfError { message: "interlaced PNG IDAT stream truncated" }
-            }
             let prior = Vec.filled<u8>(stride, 0)
             let curr = Vec.filled<u8>(stride, 0)
             for py in 0..pass_h {
-                let filter_type = raw_view[raw_pos]
-                png_unfilter_scanline(
-                    filter_type,
-                    raw_view,
-                    raw_pos + 1,
-                    prior.view_of(),
-                    py > 0,
-                    stride,
-                    bpp,
-                    mut curr,
-                )?
-                raw_pos += 1 + stride
+                let off = png_inflate_row(mut z, src, 1 + stride)?
+                png_unfilter_scanline(z.window()[off], z.window(), off + 1, prior.view_of(), py > 0, stride, bpp, mut curr)?
+                z.consume(1 + stride)
                 let curr_view = curr.view_of()
                 let dst_y = y0 + py * ys
                 for px in 0..pass_w {
-                    let dst_x = x0 + px * xs
-                    png_write_pixel(meta, curr_view, px, dst_x, dst_y, is_gray, has_alpha, mut color_out, mut alpha_out)
+                    png_write_pixel(meta, curr_view, px, x0 + px * xs, dst_y, is_gray, has_alpha, mut color_full, mut alpha_full)
                 }
-                for k in 0..stride {
-                    prior[k] = curr[k]
-                }
+                let t = std.mem.replace(mut prior, move curr)
+                curr = move t
             }
         }
-    }
-
-    // Omit SMask alpha channel if every pixel is completely opaque (255)
-    let final_alpha: Vec<u8> = if has_alpha {
-        let any_transparent = for i in 0..alpha_out.len() {
-            if alpha_out[i] != 255 {
-                break true
-            }
-        } else {
-            false
-        }
-        if any_transparent { alpha_out } else { [] }
-    } else {
-        []
-    }
-
-    // Convert pure power-law gAMA PNGs (without sRGB or iCCP override) to sRGB DeviceRGB,
-    // matching Chromium/Skia PNG color management (e.g. gAMA=45455 gamma 2.2 -> sRGB).
-    if gama_val >= 1000 && gama_val <= 1000000 && !has_srgb && !has_iccp {
-        let lut = img_build_gama_to_srgb_lut(gama_val)
-        for c in mut color_out {
-            c = lut[c.to_u64()]
-        }
-    }
-
-    // Skia SkPDFBitmap 1:1 transparent-edge RGB bleed for RGBA PNGs:
-    // Fill zero-RGB alpha==0 border pixels with the average RGB of their 8-connected alpha>0
-    // neighbors so PDF viewers' bilinear interpolation of RGB + separate SMask never creates
-    // dark black fringes around anti-aliased transparent edges.
-    if color_type == 6 && !is_gray && !final_alpha.is_empty() {
-        let w64 = width.to_u64()
-        let h64 = height.to_u64()
-        let src_rgb = color_out.clone()
+        z.finish(src)?
+        let crow_len = w64 * out_channels
+        let empty: Vec<u8> = []
         for y in 0..h64 {
-            for x in 0..w64 {
-                let p = y * w64 + x
-                if final_alpha[p] != 0 {
-                    continue
-                }
-                let p3 = p * 3
-                if src_rgb[p3] != 0 || src_rgb[p3 + 1] != 0 || src_rgb[p3 + 2] != 0 {
-                    continue
-                }
-                let sr: u32 = 0
-                let sg: u32 = 0
-                let sb: u32 = 0
-                let cnt: u32 = 0
-                let y_lo = if y > 0 { y - 1 } else { 0 }
-                let y_hi = if y + 1 < h64 { y + 1 } else { h64 - 1 }
-                let x_lo = if x > 0 { x - 1 } else { 0 }
-                let x_hi = if x + 1 < w64 { x + 1 } else { w64 - 1 }
-                let ny = y_lo
-                while ny <= y_hi {
-                    let nx = x_lo
-                    while nx <= x_hi {
-                        let np = ny * w64 + nx
-                        if final_alpha[np] > 0 {
-                            let np3 = np * 3
-                            sr += src_rgb[np3].to_u32()
-                            sg += src_rgb[np3 + 1].to_u32()
-                            sb += src_rgb[np3 + 2].to_u32()
-                            cnt += 1
-                        }
-                        nx += 1
-                    }
-                    ny += 1
-                }
-                if cnt > 0 {
-                    color_out[p3] = ((sr + (cnt >> 1)) / cnt).to_u8()
-                    color_out[p3 + 1] = ((sg + (cnt >> 1)) / cnt).to_u8()
-                    color_out[p3 + 2] = ((sb + (cnt >> 1)) / cnt).to_u8()
-                }
+            let cv = color_full.view_of()[y * crow_len..(y + 1) * crow_len]
+            if has_alpha {
+                sink.push_row(cv, alpha_full.view_of()[y * w64..(y + 1) * w64])
+            } else {
+                sink.push_row(cv, empty.view_of())
             }
         }
     }
+    idat = []
 
+    let out = sink.finish()
+    if low_memory {
+        let data_parts = move out.color_parts
+        let data: Vec<u8> = if data_parts.is_empty() { [] } else { data_parts.remove(0) ?? [] }
+        let alpha_parts = move out.alpha_parts
+        let alpha: Vec<u8> = if alpha_parts.is_empty() { [] } else { alpha_parts.remove(0) ?? [] }
+        let has_smask = !alpha.is_empty()
+        return DecodedImage {
+            id
+            format: ImageFormat.Png
+            width
+            height
+            bits_per_component: 8
+            color_space: if is_gray { ImageColorSpace.DeviceGray } else { ImageColorSpace.DeviceRGB }
+            data: move data
+            alpha: move alpha
+            data_is_flate: true
+            alpha_is_flate: has_smask
+            png_predictor: 15u8
+            png_colors: out_channels.to_u8()
+            data_parts: move data_parts
+            alpha_parts: move alpha_parts
+            alpha_predictor: if has_smask { 15u8 } else { 0u8 }
+        }
+    }
     DecodedImage {
         id
         format: ImageFormat.Png
@@ -859,9 +898,286 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
         height
         bits_per_component: 8
         color_space: if is_gray { ImageColorSpace.DeviceGray } else { ImageColorSpace.DeviceRGB }
-        data: color_out
-        alpha: final_alpha
+        data: move out.raw_color
+        alpha: move out.raw_alpha
     }
+}
+
+priv fn png_inflate_row(mut z: ZlibInflater, src: [u8], n: u64) -> u64 fails { PdfError } {
+    let off = try {
+        z.read(src, n)?
+    } catch {
+        PdfError { message } => {
+            if message == "zlib stream ended early" {
+                fail PdfError { message: "PNG IDAT stream truncated" }
+            }
+            fail PdfError { message }
+        }
+    }
+    off
+}
+
+priv struct PngSinkOutput {
+    raw_color: Vec<u8>
+    raw_alpha: Vec<u8>
+    color_parts: Vec<Vec<u8>>
+    alpha_parts: Vec<Vec<u8>>
+}
+
+// Receives decoded 8-bit rows in order: applies the gamma table and the transparent-edge colour
+// bleed (which needs the rows above and below), then writes each row out, either raw or
+// compressed with a PNG row filter. It keeps three rows, never the whole image.
+priv struct PngRowSink {
+    width: u64
+    out_ch: u64
+    has_alpha: bool
+    bleed: bool
+    lut: Vec<u8>
+    flate: bool
+    raw_color: Vec<u8>
+    raw_alpha: Vec<u8>
+    zc: ZlibPartsWriter
+    za: ZlibPartsWriter
+    prev_c: Vec<u8>
+    prev_a: Vec<u8>
+    filt: Vec<u8>
+    // Bleed window (original rows): y-1 in slot 0, y in slot 1, y+1 in slot 2.
+    win_c0: Vec<u8>
+    win_a0: Vec<u8>
+    win_c1: Vec<u8>
+    win_a1: Vec<u8>
+    win_c2: Vec<u8>
+    win_a2: Vec<u8>
+    bleed_out: Vec<u8>
+    tmp_c: Vec<u8>
+    rows_in: u64
+    rows_out: u64
+    any_transparent: bool
+}
+
+priv fn PngRowSink.new(width: u64, height: u64, out_ch: u64, has_alpha: bool, bleed: bool, move lut: Vec<u8>, flate: bool) -> PngRowSink {
+    let row_c = width * out_ch
+    let row_a = if has_alpha { width } else { 0u64 }
+    let wrow_c = if bleed { row_c } else { 0u64 }
+    let wrow_a = if bleed { row_a } else { 0u64 }
+    PngRowSink {
+        width
+        out_ch
+        has_alpha
+        bleed
+        lut
+        flate
+        raw_color: if flate { [] } else { Vec.with_capacity<u8>(row_c * height) }
+        raw_alpha: if flate || !has_alpha { [] } else { Vec.with_capacity<u8>(row_a * height) }
+        zc: ZlibPartsWriter.new(if flate { (row_c + 1) * height } else { 0u64 })
+        za: ZlibPartsWriter.new(if flate && has_alpha { (row_a + 1) * height } else { 0u64 })
+        prev_c: if flate { Vec.filled<u8>(row_c, 0) } else { [] }
+        prev_a: if flate { Vec.filled<u8>(row_a, 0) } else { [] }
+        filt: if flate { Vec.filled<u8>(row_c + 1, 0) } else { [] }
+        win_c0: Vec.filled<u8>(wrow_c, 0)
+        win_a0: Vec.filled<u8>(wrow_a, 0)
+        win_c1: Vec.filled<u8>(wrow_c, 0)
+        win_a1: Vec.filled<u8>(wrow_a, 0)
+        win_c2: Vec.filled<u8>(wrow_c, 0)
+        win_a2: Vec.filled<u8>(wrow_a, 0)
+        bleed_out: Vec.filled<u8>(wrow_c, 0)
+        tmp_c: Vec.filled<u8>(row_c, 0)
+        rows_in: 0
+        rows_out: 0
+        any_transparent: false
+    }
+}
+
+priv fn PngRowSink.push_row(mut s: PngRowSink, crow: [u8], arow: [u8]) {
+    let n = s.width * s.out_ch
+    if s.lut.is_empty() {
+        for i in 0..n {
+            s.tmp_c[i] = crow[i]
+        }
+    } else {
+        for i in 0..n {
+            s.tmp_c[i] = s.lut[crow[i].to_u64()]
+        }
+    }
+    if s.has_alpha && !s.any_transparent {
+        for i in 0..s.width {
+            if arow[i] != 255u8 {
+                s.any_transparent = true
+                break
+            }
+        }
+    }
+    if !s.bleed {
+        let c = std.mem.take(mut s.tmp_c)
+        s.emit_row(c.view_of(), arow)
+        s.tmp_c = move c
+        s.rows_in += 1
+        return
+    }
+    for i in 0..n {
+        s.win_c2[i] = s.tmp_c[i]
+    }
+    for i in 0..s.width {
+        s.win_a2[i] = arow[i]
+    }
+    if s.rows_in > 0 {
+        s.bleed_emit(true)
+    }
+    let old_c0 = std.mem.replace(mut s.win_c0, std.mem.take(mut s.win_c1))
+    s.win_c1 = std.mem.replace(mut s.win_c2, move old_c0)
+    let old_a0 = std.mem.replace(mut s.win_a0, std.mem.take(mut s.win_a1))
+    s.win_a1 = std.mem.replace(mut s.win_a2, move old_a0)
+    s.rows_in += 1
+}
+
+// Skia's SkPDFBitmap transparent-edge bleed for RGBA PNGs: a fully transparent pixel whose RGB is
+// 0 takes the average RGB of its 8-connected neighbours with alpha > 0, so PDF viewers'
+// interpolation of RGB with a separate SMask makes no dark fringe. Emits row y (slot 1).
+priv fn PngRowSink.bleed_emit(mut s: PngRowSink, has_next: bool) {
+    let w = s.width
+    let has_prev = s.rows_out > 0
+    for i in 0..w * 3 {
+        s.bleed_out[i] = s.win_c1[i]
+    }
+    for x in 0..w {
+        if s.win_a1[x] != 0 {
+            continue
+        }
+        let p3 = x * 3
+        if s.win_c1[p3] != 0 || s.win_c1[p3 + 1] != 0 || s.win_c1[p3 + 2] != 0 {
+            continue
+        }
+        let sr: u32 = 0
+        let sg: u32 = 0
+        let sb: u32 = 0
+        let cnt: u32 = 0
+        let x_lo = if x > 0 { x - 1 } else { 0 }
+        let x_hi = if x + 1 < w { x + 1 } else { w - 1 }
+        let nx = x_lo
+        while nx <= x_hi {
+            let n3 = nx * 3
+            if has_prev && s.win_a0[nx] > 0 {
+                sr += s.win_c0[n3].to_u32()
+                sg += s.win_c0[n3 + 1].to_u32()
+                sb += s.win_c0[n3 + 2].to_u32()
+                cnt += 1
+            }
+            if s.win_a1[nx] > 0 {
+                sr += s.win_c1[n3].to_u32()
+                sg += s.win_c1[n3 + 1].to_u32()
+                sb += s.win_c1[n3 + 2].to_u32()
+                cnt += 1
+            }
+            if has_next && s.win_a2[nx] > 0 {
+                sr += s.win_c2[n3].to_u32()
+                sg += s.win_c2[n3 + 1].to_u32()
+                sb += s.win_c2[n3 + 2].to_u32()
+                cnt += 1
+            }
+            nx += 1
+        }
+        if cnt > 0 {
+            s.bleed_out[p3] = ((sr + (cnt >> 1)) / cnt).to_u8()
+            s.bleed_out[p3 + 1] = ((sg + (cnt >> 1)) / cnt).to_u8()
+            s.bleed_out[p3 + 2] = ((sb + (cnt >> 1)) / cnt).to_u8()
+        }
+    }
+    let c = std.mem.take(mut s.bleed_out)
+    let a = std.mem.take(mut s.win_a1)
+    s.emit_row(c.view_of(), a.view_of())
+    s.bleed_out = move c
+    s.win_a1 = move a
+}
+
+priv fn PngRowSink.emit_row(mut s: PngRowSink, c: [u8], a: [u8]) {
+    s.rows_out += 1
+    if !s.flate {
+        s.raw_color.push_bytes(c)
+        if s.has_alpha {
+            s.raw_alpha.push_bytes(a)
+        }
+        return
+    }
+    let has_prev = s.rows_out > 1
+    png_write_filtered_row(mut s.zc, c, mut s.prev_c, has_prev, s.out_ch, mut s.filt)
+    if s.has_alpha {
+        png_write_filtered_row(mut s.za, a, mut s.prev_a, has_prev, 1u64, mut s.filt)
+    }
+}
+
+priv fn PngRowSink.finish(move s: PngRowSink) -> PngSinkOutput {
+    if s.bleed && s.rows_in > 0 {
+        s.bleed_emit(false)
+    }
+    if !s.flate {
+        let keep_alpha = s.has_alpha && s.any_transparent
+        return PngSinkOutput {
+            raw_color: move s.raw_color
+            raw_alpha: if keep_alpha { move s.raw_alpha } else { [] }
+            color_parts: []
+            alpha_parts: []
+        }
+    }
+    let za = std.mem.replace(mut s.za, ZlibPartsWriter.new(0u64))
+    let alpha_parts: Vec<Vec<u8>> = if s.has_alpha && s.any_transparent { za.finish() } else { [] }
+    let zc = std.mem.replace(mut s.zc, ZlibPartsWriter.new(0u64))
+    PngSinkOutput {
+        raw_color: []
+        raw_alpha: []
+        color_parts: zc.finish()
+        alpha_parts: move alpha_parts
+    }
+}
+
+// Writes `row` with the PNG filter (None, Sub, Up or Paeth) that gives the smallest sum of
+// absolute residuals, the usual encoder heuristic; the PDF reads it back with /Predictor 15.
+// `prev` holds the previous unfiltered row and becomes `row`.
+@overflow(wrap)
+priv fn png_write_filtered_row(mut z: ZlibPartsWriter, row: [u8], mut prev: Vec<u8>, has_prev: bool, bpp: u64, mut filt: Vec<u8>) {
+    let n = row.len()
+    let s_none: u64 = 0
+    let s_sub: u64 = 0
+    let s_up: u64 = 0
+    let s_paeth: u64 = 0
+    for x in 0..n {
+        let cur = row[x]
+        let left: u8 = if x >= bpp { row[x - bpp] } else { 0u8 }
+        let up: u8 = if has_prev { prev[x] } else { 0u8 }
+        let ul: u8 = if has_prev && x >= bpp { prev[x - bpp] } else { 0u8 }
+        s_none += png_abs_residual(cur)
+        s_sub += png_abs_residual(cur - left)
+        s_up += png_abs_residual(cur - up)
+        s_paeth += png_abs_residual(cur - img_paeth_predictor(left, up, ul))
+    }
+    let ft: u8 = 0u8
+    let best = s_none
+    if s_sub < best { best = s_sub; ft = 1u8 }
+    if s_up < best { best = s_up; ft = 2u8 }
+    if s_paeth < best { ft = 4u8 }
+    filt[0] = ft
+    for x in 0..n {
+        let cur = row[x]
+        let left: u8 = if x >= bpp { row[x - bpp] } else { 0u8 }
+        let up: u8 = if has_prev { prev[x] } else { 0u8 }
+        filt[x + 1] = if ft == 0u8 {
+            cur
+        } else if ft == 1u8 {
+            cur - left
+        } else if ft == 2u8 {
+            cur - up
+        } else {
+            let ul: u8 = if has_prev && x >= bpp { prev[x - bpp] } else { 0u8 }
+            cur - img_paeth_predictor(left, up, ul)
+        }
+    }
+    z.write(filt.view_of()[0..n + 1])
+    for x in 0..n {
+        prev[x] = row[x]
+    }
+}
+
+priv fn png_abs_residual(v: u8) -> u64 {
+    if v < 128u8 { v.to_u64() } else { 256u64 - v.to_u64() }
 }
 
 // ============================================================================
@@ -1259,7 +1575,22 @@ priv fn img_clone_with_id(src: DecodedImage, id: u32) -> DecodedImage {
         png_predictor: src.png_predictor
         png_colors: src.png_colors
         palette: src.palette.clone()
+        data_parts: src.data_parts.clone()
+        alpha_parts: src.alpha_parts.clone()
+        alpha_predictor: src.alpha_predictor
     }
+}
+
+// Bytes an image holds (its streams and palette).
+pub fn decoded_image_byte_cost(img: DecodedImage) -> u64 {
+    let n = img.data.len() + img.alpha.len() + img.palette.len()
+    for p in img.data_parts {
+        n += p.len()
+    }
+    for p in img.alpha_parts {
+        n += p.len()
+    }
+    n
 }
 
 priv fn img_preencode_for_cache(mut img: DecodedImage) {
@@ -1309,15 +1640,14 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
     if trimmed.is_empty() || bytes.is_empty() {
         return -1
     }
-    let bv = bytes.view_of()
+    let h = img_fnv1a_bytes(bytes.view_of())
+    let rl = bytes.len()
     let img = try {
-        decode_image_bytes(0, bv, true)?
+        decode_image_owned(0, move bytes, true)?
     } catch {
         PdfError { .. } => return -1
     }
     img_preencode_for_cache(mut img)
-    let h = img_fnv1a_bytes(bv)
-    let rl = bytes.len()
     for i in 0..c.named.len() {
         if c.named[i].name == trimmed {
             c.named[i] = NamedImageEntry { name: trimmed.clone(), hash: h, raw_len: rl, image: move img }
@@ -1329,7 +1659,11 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
 }
 
 pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<DecodedImage> {
-    let t = src.trim()
+    if c.named.is_empty() {
+        return .None
+    }
+    let (ta, tb) = img_trim_bounds(src)
+    let t: view str = src[ta..tb]
     let has_pfx = t.starts_with("bloodpdf://")
     let key: view str = if has_pfx { t[11..t.len()] } else { t[0..t.len()] }
     for i in 0..c.named.len() {
@@ -1355,7 +1689,7 @@ priv fn img_cache_lookup_hash(c: ImageCache, h: u64, raw_len: u64, id: u32) -> O
 }
 
 priv fn img_cache_store(mut c: ImageCache, h: u64, raw_len: u64, move img: DecodedImage) {
-    let cost = img.data.len() + img.alpha.len() + img.palette.len()
+    let cost = decoded_image_byte_cost(img)
     if cost > c.max_bytes { return }
     for i in 0..c.cached.len() {
         if c.cached[i].hash == h && c.cached[i].raw_len == raw_len { return }
@@ -1388,7 +1722,8 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
     if c.lookup_named(src, assigned_id) is .Some(img) {
         return .Some(DataUriPayload.Image { image: img })
     }
-    let trimmed = src.trim()
+    let (ta, tb) = img_trim_bounds(src)
+    let trimmed: view str = src[ta..tb]
     if trimmed.len() < 5 { return .None }
     if img_ascii_lower_str(trimmed[0..5]) != "data:" { return .None }
 
@@ -1403,8 +1738,11 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
         DataUriPayload.Image { image } => {
             let img = image
             img_preencode_for_cache(mut img)
-            let cached_copy = img_clone_with_id(img, 0)
-            img_cache_store(mut c, uri_h, uri_len, move cached_copy)
+            // Copy into the cache only what it would keep (a large image is not cached).
+            if decoded_image_byte_cost(img) <= c.max_bytes {
+                let cached_copy = img_clone_with_id(img, 0)
+                img_cache_store(mut c, uri_h, uri_len, move cached_copy)
+            }
             .Some(DataUriPayload.Image { image: img })
         }
         other => .Some(other)

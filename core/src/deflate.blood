@@ -829,3 +829,400 @@ pub fn zlib_compress(src: [u8]) -> Vec<u8> {
     let scratch = DeflateScratch.new()
     zlib_compress_with_scratch(src, mut scratch)
 }
+
+// ============================================================================
+// Incremental zlib inflater: decodes on demand and keeps only the 32 KiB window plus the bytes
+// not yet read, so a PNG can be unfiltered one scanline at a time without inflating the whole
+// image into memory.
+// ============================================================================
+
+priv const INFLATE_WINDOW: u64 = 32768
+
+pub struct ZlibInflater {
+    priv r: LsbReader
+    priv data_end: u64
+    priv in_block: bool
+    priv last_block: bool
+    priv done: bool
+    priv btype: u32
+    priv stored_left: u64
+    priv lit_tbl: DeflateTable
+    priv dist_tbl: DeflateTable
+    // Output history (at least the last 32 KiB) followed by the bytes not yet consumed.
+    priv win: Vec<u8>
+    priv rd: u64
+    priv hashed: u64
+    priv s1: u32
+    priv s2: u32
+    priv total_out: u64
+}
+
+pub fn ZlibInflater.new(src: [u8], row_hint: u64) -> ZlibInflater fails { PdfError } {
+    if src.len() < 6 {
+        fail PdfError { message: "Truncated zlib stream" }
+    }
+    let cmf = src[0].to_u32()
+    let flg = src[1].to_u32()
+    if (cmf & 0x0F) != 8 {
+        fail PdfError { message: "Unsupported zlib compression method" }
+    }
+    if ((cmf << 8) | flg) % 31 != 0 {
+        fail PdfError { message: "Invalid zlib header checksum" }
+    }
+    let data_start: u64 = if (flg & 0x20) != 0 { 6 } else { 2 }
+    if src.len() < data_start + 4 {
+        fail PdfError { message: "Truncated zlib payload" }
+    }
+    let data_end = src.len() - 4
+    ZlibInflater {
+        r: LsbReader { pos: data_start, end: data_end, bit_buf: 0, bits: 0, eof_hit: false }
+        data_end
+        in_block: false
+        last_block: false
+        done: false
+        btype: 0
+        stored_left: 0
+        lit_tbl: DeflateTable { max_bits: 1, table: [] }
+        dist_tbl: DeflateTable { max_bits: 1, table: [] }
+        win: Vec.with_capacity<u8>(INFLATE_WINDOW * 3 + row_hint * 2 + 1024)
+        rd: 0
+        hashed: 0
+        s1: 1
+        s2: 0
+        total_out: 0
+    }
+}
+
+// The decoded bytes; `ZlibInflater.read` returns where the requested ones start.
+pub fn ZlibInflater.window(z: ZlibInflater) -> [u8] {
+    z.win.view_of()
+}
+
+// Makes `n` unread bytes available and returns their offset in `window()`; `consume` them after.
+pub fn ZlibInflater.read(mut z: ZlibInflater, src: [u8], n: u64) -> u64 fails { PdfError } {
+    z.compact()
+    if z.win.len() - z.rd < n {
+        z.fill(src, z.rd + n)?
+        if z.win.len() - z.rd < n {
+            fail PdfError { message: "zlib stream ended early" }
+        }
+    }
+    z.rd
+}
+
+pub fn ZlibInflater.consume(mut z: ZlibInflater, n: u64) {
+    z.rd = if z.rd + n < z.win.len() { z.rd + n } else { z.win.len() }
+}
+
+// Decodes the rest of the stream and checks the Adler-32 trailer, as `zlib_decompress` does.
+pub fn ZlibInflater.finish(mut z: ZlibInflater, src: [u8]) fails { PdfError } {
+    while !z.done {
+        z.rd = z.win.len()
+        z.compact()
+        let want = z.win.len() + 65536u64
+        z.fill(src, want)?
+    }
+    z.hash_upto(z.win.len())
+    let expected = (src[z.data_end].to_u32() << 24)
+        | (src[z.data_end + 1].to_u32() << 16)
+        | (src[z.data_end + 2].to_u32() << 8)
+        | src[z.data_end + 3].to_u32()
+    if ((z.s2 << 16) | z.s1) != expected {
+        fail PdfError { message: "zlib Adler-32 checksum mismatch" }
+    }
+}
+
+priv fn ZlibInflater.hash_upto(mut z: ZlibInflater, end: u64) {
+    if end > z.hashed {
+        let (a, b) = adler32_update(z.s1, z.s2, z.win.view_of()[z.hashed..end])
+        z.s1 = a
+        z.s2 = b
+        z.hashed = end
+    }
+}
+
+// Drops consumed output older than the 32 KiB window (in large steps, so the copy is amortized).
+priv fn ZlibInflater.compact(mut z: ZlibInflater) {
+    let len = z.win.len()
+    if len <= INFLATE_WINDOW {
+        return
+    }
+    let keep_from = if z.rd < len - INFLATE_WINDOW { z.rd } else { len - INFLATE_WINDOW }
+    let rest = len - keep_from
+    // Amortized: move the kept tail only once the dropped part is at least as long as it.
+    if keep_from < INFLATE_WINDOW * 2u64 || keep_from < rest {
+        return
+    }
+    z.hash_upto(keep_from)
+    z.win.copy_within(0, keep_from, rest)
+    z.win.truncate(rest)
+    z.rd -= keep_from
+    z.hashed -= keep_from
+}
+
+priv fn ZlibInflater.fill(mut z: ZlibInflater, src: [u8], target: u64) fails { PdfError } {
+    while z.win.len() < target && !z.done {
+        if !z.in_block {
+            if z.last_block {
+                z.done = true
+                break
+            }
+            z.start_block(src)?
+            continue
+        }
+        if z.btype == 0 {
+            let k = z.stored_left
+            if z.r.pos + k > z.r.end {
+                fail PdfError { message: "DEFLATE stored block exceeds input" }
+            }
+            if z.total_out + k > MAX_INFLATE_BYTES {
+                fail PdfError { message: "DEFLATE output exceeds maximum size" }
+            }
+            z.win.push_bytes(src[z.r.pos..z.r.pos + k])
+            z.r.pos += k
+            z.total_out += k
+            z.stored_left = 0
+            z.in_block = false
+            continue
+        }
+        while z.win.len() < target {
+            let sym = lsb_decode_sym(mut z.r, src, z.lit_tbl)?
+            if sym < 256 {
+                z.win.push(sym.to_u8())
+                z.total_out += 1
+            } else if sym == 256 {
+                z.in_block = false
+                break
+            } else {
+                let len_idx = sym - 257
+                if len_idx >= 29 {
+                    fail PdfError { message: "Invalid DEFLATE length symbol" }
+                }
+                let extra_l = lsb_read(mut z.r, src, deflate_len_extra(len_idx))?
+                let length = (deflate_len_base(len_idx) + extra_l).to_u64()
+                let dist_sym = lsb_decode_sym(mut z.r, src, z.dist_tbl)?
+                if dist_sym >= 30 {
+                    fail PdfError { message: "Invalid DEFLATE distance symbol" }
+                }
+                let extra_d = lsb_read(mut z.r, src, deflate_dist_extra(dist_sym))?
+                let dist = (deflate_dist_base(dist_sym) + extra_d).to_u64()
+                if dist == 0 || dist > z.win.len() {
+                    fail PdfError { message: "DEFLATE back-reference out of bounds" }
+                }
+                if z.total_out + length > MAX_INFLATE_BYTES {
+                    fail PdfError { message: "DEFLATE output exceeds maximum size" }
+                }
+                let cp = z.win.len() - dist
+                for _ in 0..length {
+                    let b = z.win[cp]
+                    z.win.push(b)
+                    cp += 1
+                }
+                z.total_out += length
+            }
+        }
+    }
+}
+
+priv fn ZlibInflater.start_block(mut z: ZlibInflater, src: [u8]) fails { PdfError } {
+    let bfinal = lsb_read(mut z.r, src, 1)?
+    let btype = lsb_read(mut z.r, src, 2)?
+    z.last_block = bfinal == 1
+    z.btype = btype
+    if btype == 0 {
+        let drop = z.r.bits & 7
+        if drop > 0 {
+            z.r.bit_buf = z.r.bit_buf >> drop
+            z.r.bits -= drop
+        }
+        while z.r.bits >= 8 {
+            z.r.pos -= 1
+            z.r.bits -= 8
+        }
+        z.r.bit_buf = 0
+        z.r.bits = 0
+        if z.r.pos + 4 > z.r.end {
+            fail PdfError { message: "Truncated DEFLATE stored block" }
+        }
+        let len: u64 = src[z.r.pos].to_u64() | (src[z.r.pos + 1].to_u64() << 8)
+        let nlen: u64 = src[z.r.pos + 2].to_u64() | (src[z.r.pos + 3].to_u64() << 8)
+        z.r.pos += 4
+        if ((len ^ nlen) & 0xFFFF) != 0xFFFF {
+            fail PdfError { message: "Corrupt DEFLATE stored block length" }
+        }
+        z.stored_left = len
+    } else if btype == 1 {
+        let fl = Vec.filled<u8>(288, 8)
+        for i in 144..256u64 { fl[i] = 9 }
+        for i in 256..280u64 { fl[i] = 7 }
+        z.lit_tbl = deflate_build_table(fl.view_of(), 288)
+        let fd = Vec.filled<u8>(32, 5)
+        z.dist_tbl = deflate_build_table(fd.view_of(), 32)
+    } else if btype == 2 {
+        let hlit = (lsb_read(mut z.r, src, 5)? + 257).to_u64()
+        let hdist = (lsb_read(mut z.r, src, 5)? + 1).to_u64()
+        let hclen = lsb_read(mut z.r, src, 4)? + 4
+        let cl_lens = Vec.filled<u8>(19, 0)
+        for i in 0..hclen {
+            cl_lens[deflate_cl_order(i)] = lsb_read(mut z.r, src, 3)?.to_u8()
+        }
+        let cl_tbl = deflate_build_table(cl_lens.view_of(), 19)
+        let total = hlit + hdist
+        let lens = Vec.filled<u8>(total, 0)
+        let idx: u64 = 0
+        while idx < total {
+            let sym = lsb_decode_sym(mut z.r, src, cl_tbl)?
+            if sym < 16 {
+                lens[idx] = sym.to_u8()
+                idx += 1
+            } else if sym == 16 {
+                if idx == 0 {
+                    fail PdfError { message: "Invalid DEFLATE code-length repeat" }
+                }
+                let rep = (lsb_read(mut z.r, src, 2)? + 3).to_u64()
+                let prev = lens[idx - 1]
+                let k: u64 = 0
+                while k < rep && idx < total {
+                    lens[idx] = prev
+                    idx += 1
+                    k += 1
+                }
+            } else if sym == 17 {
+                let rep = (lsb_read(mut z.r, src, 3)? + 3).to_u64()
+                idx = if idx + rep < total { idx + rep } else { total }
+            } else if sym == 18 {
+                let rep = (lsb_read(mut z.r, src, 7)? + 11).to_u64()
+                idx = if idx + rep < total { idx + rep } else { total }
+            } else {
+                fail PdfError { message: "Invalid DEFLATE code-length symbol" }
+            }
+        }
+        z.lit_tbl = deflate_build_table(lens.view_of(), hlit)
+        z.dist_tbl = deflate_build_table(lens.view_of()[hlit..total], hdist)
+    } else {
+        fail PdfError { message: "Invalid DEFLATE block type 3" }
+    }
+    z.in_block = true
+}
+
+// ============================================================================
+// Streaming zlib writer: compresses data as it is written, in 64 000-byte blocks (stored when a
+// block would grow), into parts of bounded size. Nothing is ever held uncompressed except the
+// current block, and no buffer is grown by doubling (which would cost up to twice the output).
+// ============================================================================
+
+priv const ZPARTS_PART_CAP: u64 = 1048576
+priv const ZPARTS_BLOCK_ROOM: u64 = 70000
+
+pub struct ZlibPartsWriter {
+    priv scratch: DeflateScratch
+    priv pending: Vec<u8>
+    priv cur: Vec<u8>
+    priv parts: Vec<Vec<u8>>
+    priv part_cap: u64
+    priv w: LsbBitWriter
+    priv s1: u32
+    priv s2: u32
+}
+
+// `size_hint`: the expected uncompressed size, so a small stream gets a small buffer.
+pub fn ZlibPartsWriter.new(size_hint: u64) -> ZlibPartsWriter {
+    let first = if size_hint + ZPARTS_BLOCK_ROOM < ZPARTS_PART_CAP { size_hint + ZPARTS_BLOCK_ROOM } else { ZPARTS_PART_CAP }
+    let cur: Vec<u8> = Vec.with_capacity<u8>(first)
+    cur.push(0x78u8)
+    cur.push(0x01u8)
+    let pend_cap = if size_hint < DEFLATE_CHUNK_MAX { size_hint + 16u64 } else { DEFLATE_CHUNK_MAX }
+    ZlibPartsWriter {
+        scratch: DeflateScratch.new()
+        pending: Vec.with_capacity<u8>(pend_cap)
+        cur
+        parts: []
+        part_cap: first
+        w: LsbBitWriter { bit_buf: 0u64, bits: 0u32 }
+        s1: 1u32
+        s2: 0u32
+    }
+}
+
+pub fn ZlibPartsWriter.write(mut z: ZlibPartsWriter, data: [u8]) {
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        let room = DEFLATE_CHUNK_MAX - z.pending.len()
+        let take = if n - i < room { n - i } else { room }
+        z.pending.push_bytes(data[i..i + take])
+        i += take
+        if z.pending.len() >= DEFLATE_CHUNK_MAX {
+            z.emit_block(false)
+        }
+    }
+}
+
+pub fn ZlibPartsWriter.write_byte(mut z: ZlibPartsWriter, b: u8) {
+    z.pending.push(b)
+    if z.pending.len() >= DEFLATE_CHUNK_MAX {
+        z.emit_block(false)
+    }
+}
+
+priv fn ZlibPartsWriter.emit_block(mut z: ZlibPartsWriter, is_final: bool) {
+    if z.cur.len() + ZPARTS_BLOCK_ROOM > z.part_cap {
+        let next = std.mem.replace(mut z.cur, Vec.with_capacity<u8>(ZPARTS_PART_CAP))
+        z.parts.push(move next)
+        z.part_cap = ZPARTS_PART_CAP
+    }
+    let n = z.pending.len()
+    let start_len = z.cur.len()
+    let w0 = z.w
+    if n >= 8u64 {
+        deflate_block_u16(z.pending.view_of(), is_final, mut z.w, mut z.scratch, mut z.cur)
+    }
+    if n < 8u64 || z.cur.len() - start_len > n + 5u64 {
+        // Stored block: BFINAL + BTYPE=00, pad to a byte, LEN, NLEN, the bytes.
+        z.cur.truncate(start_len)
+        z.w = w0
+        lsb_write_buf(mut z.w, mut z.cur, if is_final { 1u32 } else { 0u32 }, 3u32)
+        lsb_flush_buf(mut z.w, mut z.cur)
+        let len16 = n.to_u32()
+        let nlen16 = len16 ^ 0xFFFFu32
+        z.cur.push((len16 & 0xFF).to_u8())
+        z.cur.push(((len16 >> 8) & 0xFF).to_u8())
+        z.cur.push((nlen16 & 0xFF).to_u8())
+        z.cur.push(((nlen16 >> 8) & 0xFF).to_u8())
+        z.cur.push_bytes(z.pending.view_of())
+    }
+    let (a, b) = adler32_update(z.s1, z.s2, z.pending.view_of())
+    z.s1 = a
+    z.s2 = b
+    z.pending.truncate(0)
+}
+
+// Ends the stream. A stream of at most 1 MiB comes back as one buffer of its exact size, a larger
+// one as several buffers to be written one after the other.
+pub fn ZlibPartsWriter.finish(move z: ZlibPartsWriter) -> Vec<Vec<u8>> {
+    z.emit_block(true)
+    lsb_flush_buf(mut z.w, mut z.cur)
+    let checksum = (z.s2 << 16) | z.s1
+    z.cur.push(((checksum >> 24) & 0xFF).to_u8())
+    z.cur.push(((checksum >> 16) & 0xFF).to_u8())
+    z.cur.push(((checksum >> 8) & 0xFF).to_u8())
+    z.cur.push((checksum & 0xFF).to_u8())
+    z.pending = []
+    z.scratch = DeflateScratch.new()
+    let parts = std.mem.take(mut z.parts)
+    parts.push(std.mem.take(mut z.cur))
+    let total: u64 = 0
+    for p in parts {
+        total += p.len()
+    }
+    if total <= ZPARTS_PART_CAP {
+        let one: Vec<u8> = Vec.with_capacity<u8>(total)
+        for p in move parts {
+            one.push_bytes(p.view_of())
+        }
+        let out: Vec<Vec<u8>> = []
+        out.push(move one)
+        return out
+    }
+    parts
+}

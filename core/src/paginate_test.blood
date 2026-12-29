@@ -2018,3 +2018,24 @@ test "paginate last child's block-end margin inside a padded block needs room" {
     assert !pt_page_contains_text(out.pages[0], "TAILLINE")
     assert pt_page_contains_text(out.pages[1], "TAILLINE")
 }
+
+// Text that overflows a set-height box nested in another block continues on the next page,
+// like Chrome, instead of running off the page end and being lost.
+test "paginate text overflowing a nested set-height box continues on the next page" {
+    let words = "alpha beta gamma delta epsilon zeta theta kappa lambda sigma omega "
+    let body = "$words$words$words$words$words$words$words$words ENDWORD"
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; }</style></head><body><div style=\"height: 100pt\"></div><section><div style=\"height: 30pt; width: 120pt\">$body</div></section></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() >= 2u64
+    assert pt_page_contains_text(out.pages[0], "alpha")
+    let last = out.pages.len() - 1u64
+    assert pt_page_contains_text(out.pages[last], "ENDWORD")
+    // Every line sits inside a page's content area (none runs past the page end).
+    for pi in 0..out.pages.len() {
+        for cmd in out.pages[pi].commands {
+            if cmd is DrawCommand.DrawText { run } {
+                assert run.y <= 180.0 + 0.5
+            }
+        }
+    }
+}

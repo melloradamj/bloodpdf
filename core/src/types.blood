@@ -3060,6 +3060,28 @@ pub struct PdfDocument {
 // Top-Level Render Options & Result
 // ============================================================================
 
+// Column widths a long table body's later rows ask for (CSS 2.1 §17.5.2.2: the automatic table
+// layout uses every cell). A streamed <tbody> is laid out once its first rows are parsed, so the
+// renderer first runs a measuring pass over the whole document and hands its results to the real
+// pass, keyed by the <tbody> node (the same in both passes).
+@derive(Copy)
+pub struct TableSpanHint {
+    pub c0: u32
+    pub span: u32
+    pub min_w: f64
+    pub max_w: f64
+}
+
+pub struct TableColHint {
+    pub tbody_node: u32
+    pub col_min: Vec<f64>
+    pub col_max: Vec<f64>
+    // 0 = no fixed width / percentage seen in that column
+    pub col_fixed: Vec<f64>
+    pub col_pct: Vec<f64>
+    pub spans: Vec<TableSpanHint>
+}
+
 pub struct RenderOptions {
     pub page_width: f64
     pub page_height: f64
@@ -3073,6 +3095,7 @@ pub struct RenderOptions {
     pub title: str
     pub author: str
     pub compress: bool
+    pub table_col_hints: Vec<TableColHint> = []
 }
 
 pub fn RenderOptions.default() -> RenderOptions {

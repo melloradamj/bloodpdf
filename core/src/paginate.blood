@@ -1703,6 +1703,10 @@ priv fn step_place_frame(
             if !p.page_is_empty {
                 if gap > 0.0 && gap <= p.remaining_h() {
                     p.cursor_y = p.cursor_y + gap
+                } else if gap > 0.0 {
+                    // The margin before the box does not fit: the box starts the next page, where
+                    // its margin is truncated (CSS Fragmentation 3 §5.2), as in Chromium.
+                    p.advance_page()
                 } else if gap < 0.0 {
                     p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
                 }
@@ -5151,6 +5155,9 @@ priv fn paginate_into_builders_impl(
                 } else if !p.page_is_empty {
                     if gap > 0.0 && gap <= p.remaining_h() {
                         p.cursor_y = p.cursor_y + gap
+                    } else if gap > 0.0 {
+                        // margin does not fit: the box starts the next page (margin truncated there)
+                        p.advance_page()
                     } else if gap < 0.0 {
                         p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
                     }
@@ -5594,6 +5601,9 @@ pub fn StreamingPaginatorSession.begin(
             } else if !p.page_is_empty {
                 if gap > 0.0 && gap <= p.remaining_h() {
                     p.cursor_y = p.cursor_y + gap
+                } else if gap > 0.0 {
+                    // margin does not fit: the box starts the next page (margin truncated there)
+                    p.advance_page()
                 } else if gap < 0.0 {
                     p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
                 }
@@ -5898,6 +5908,38 @@ pub fn StreamingPaginatorSession.stream_loaded_rows(
     sess.stream_loaded_rows_opt_first(.None, mut fonts, mut images)
 }
 
+// The <tbody>s after the streamed one in the same table (see lazy_table_later_bodies).
+pub fn StreamingPaginatorSession.later_bodies(sess: StreamingPaginatorSession, tbody_id: u32) -> Vec<u32> {
+    if sess.p.lazy_ctx is .Some(lazy) {
+        lazy_table_later_bodies(lazy, tbody_id, sess.p.style_pool)
+    } else {
+        []
+    }
+}
+
+// Measuring pass: add the loaded rows' column widths to `hint` instead of laying them out.
+pub fn StreamingPaginatorSession.measure_loaded_rows(
+    mut sess: StreamingPaginatorSession,
+    mut hint: TableColHint,
+    mut fonts: FontRegistry,
+    mut images: Vec<DecodedImage>,
+) -> () {
+    if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+        lazy_table_measure_rows(
+            mut lazy,
+            sess.sec_idx,
+            mut hint,
+            mut sess.p.style_pool,
+            mut sess.p.edge_pool,
+            mut sess.p.run_pool,
+            mut sess.p.extras,
+            mut images,
+            mut fonts,
+        )
+        sess.p.lazy_ctx = .Some(move lazy)
+    }
+}
+
 pub fn StreamingPaginatorSession.take_lazy_dom_and_styles(
     mut sess: StreamingPaginatorSession,
 ) -> Option<(DomTree, Vec<u32>, Map<u32, u32>, Map<u32, u32>)> {
@@ -6033,7 +6075,28 @@ pub fn StreamingPaginatorSession.close_table_and_body(
     place_table_emit_captions(mut sess.p, move b_caps, sess.table_x_offset, true)
     sess.p.lazy_ctx = .None
 
+    // The body's blocks after the table were laid out one by one: put the collapsed vertical margin
+    // between neighbours back (CSS 2.1 §8.3.1), starting from the table's bottom margin.
+    let prev_mb = box_margin(sess.table, sess.p.edge_pool).bottom
     for tb in move trailing_body {
+        let m = box_margin(tb, sess.p.edge_pool)
+        let gap = if prev_mb >= 0.0 && m.top >= 0.0 {
+            std.f64.max(prev_mb, m.top)
+        } else if prev_mb <= 0.0 && m.top <= 0.0 {
+            std.f64.min(prev_mb, m.top)
+        } else {
+            prev_mb + m.top
+        }
+        if !sess.p.page_is_empty {
+            if gap > 0.0 && gap <= sess.p.remaining_h() {
+                sess.p.cursor_y = sess.p.cursor_y + gap
+            } else if gap > 0.0 {
+                sess.p.advance_page()
+            } else if gap < 0.0 {
+                sess.p.cursor_y = std.f64.max(0.0, sess.p.cursor_y + gap)
+            }
+        }
+        prev_mb = m.bottom
         sess.p.place_box(move tb, sess.root_x, sess.fixed_boxes.view_of(), fonts, images.view_of())
         flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), fonts, images.view_of(), sess.p.cur_page.to_u64())
     }

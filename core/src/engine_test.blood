@@ -257,6 +257,37 @@ test "engine 50-page table stress test" {
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "%%EOF")
 }
 
+test "engine keeps tfoot and trailing content after a long streamed table" {
+    // The tail after a streamed table (extra <tfoot> rows and the <body>
+    // content after </table>) is laid out before the last rows. A table page
+    // break in those rows used to rewind the text-run pool past it.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for n in [120u64, 158u64, 200u64, 300u64] {
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("<html><body><table><thead><tr><th>H</th><th>V</th></tr></thead><tbody>")
+        for i in 1..(n + 1u64) {
+            sb.push_str("<tr><td>R")
+            sb.push_u64(i)
+            sb.push_str("</td><td>Q")
+            sb.push_u64(i * 7u64)
+            sb.push_str("</td></tr>")
+        }
+        sb.push_str("</tbody><tfoot><tr><td>FOOTMARKER</td><td>Z</td></tr></tfoot></table><p>TAILMARKER</p></body></html>")
+        let html = sb.to_str()?
+        let res = render_html_to_pdf(html, opts)
+        assert res.page_count >= 3u32
+        assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "FOOTMARKER")
+        assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "TAILMARKER")
+        let last = std.bytes.Bytes.new()
+        last.push_str("(Q")
+        last.push_u64(n * 7u64)
+        last.push_str(")")
+        let last_s = last.to_str()?
+        assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), last_s)
+    }
+}
+
 // ============================================================================
 // Adversarial, Boundary, Multimedia, I18N & Options Tests
 // ============================================================================

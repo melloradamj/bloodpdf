@@ -5984,6 +5984,16 @@ pub fn StreamingPaginatorSession.layout_eof_tail(
     }
 }
 
+// Keep the end-of-file tail (extra <tfoot> rows and the <body> content after the
+// table) alive. layout_eof_tail allocates their text runs and extras before the
+// last rows are streamed. A table page break rewinds the pools to
+// table_run_mark, which would drop the tail's runs: the footer and the trailing
+// content then vanish or show text from other rows. Move the mark above the tail.
+pub fn StreamingPaginatorSession.protect_eof_tail(mut sess: StreamingPaginatorSession) -> () {
+    sess.table_run_mark = sess.p.run_pool.mark()
+    sess.table_extras_mark = sess.p.extras.len()
+}
+
 pub fn StreamingPaginatorSession.close_table_and_body(
     mut sess: StreamingPaginatorSession,
     move extra_footers: Vec<LayoutBox>,

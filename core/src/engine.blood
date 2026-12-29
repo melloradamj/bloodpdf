@@ -457,6 +457,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     mut r.images,
                     mut fonts,
                 )
+                sess.protect_eof_tail()
                 sess.stream_loaded_rows(mut fonts, mut r.images)
                 sess.close_table_and_body(move extra_footers, move trailing_body, mut fonts, mut r.images)
                 r.sess = .Some(move sess)

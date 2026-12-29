@@ -9,6 +9,9 @@ priv struct WasmEngine {
     last_page_count: u32
     last_warnings: str
     last_error: str
+    // Document set by `bloodpdf_set_input`, rendered (and released) by `bloodpdf_render_input`.
+    input_html: str = ""
+    input_css: str = ""
 }
 
 priv fn WasmEngine.new() -> WasmEngine {
@@ -261,20 +264,92 @@ pub fn bloodpdf_render(
     let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
         return -2
     }
+    let html_str = utf8_exact_copy(html)
+    let css_str = utf8_exact_copy(css)
+    let rc = render_on_engine(
+        mut eng, move html_str, move css_str,
+        page_w_pt, page_h_pt, margin_top_pt, margin_right_pt, margin_bottom_pt, margin_left_pt, landscape,
+    )
+    std.hot.box_put(handle, move eng)
+    rc
+}
 
+/// Copies the document (and extra CSS) into the engine, so the host can free its own copy before
+/// `bloodpdf_render_input`: the input is then not held twice during the render (a document with
+/// large data: URIs otherwise costs its size once more in linear memory). Returns 0 or < 0.
+@export("bloodpdf_set_input")
+pub fn bloodpdf_set_input(handle: u64, html: [u8], css: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    eng.input_html = ""
+    eng.input_css = ""
+    eng.input_html = utf8_exact_copy(html)
+    eng.input_css = utf8_exact_copy(css)
+    std.hot.box_put(handle, move eng)
+    0
+}
+
+/// `bloodpdf_render` for the document given to `bloodpdf_set_input` (released by this call).
+@export("bloodpdf_render_input")
+pub fn bloodpdf_render_input(
+    handle: u64,
+    page_w_pt: f64,
+    page_h_pt: f64,
+    margin_top_pt: f64,
+    margin_right_pt: f64,
+    margin_bottom_pt: f64,
+    margin_left_pt: f64,
+    landscape: u32,
+) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let html_str = std.mem.take(mut eng.input_html)
+    let css_str = std.mem.take(mut eng.input_css)
+    let rc = render_on_engine(
+        mut eng, move html_str, move css_str,
+        page_w_pt, page_h_pt, margin_top_pt, margin_right_pt, margin_bottom_pt, margin_left_pt, landscape,
+    )
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
+// The bytes as a `str`, copied once at their exact size (std.text.from_utf8_lossy and
+// from_utf8_slice grow a buffer to the next power of two: up to twice the document).
+priv fn utf8_exact_copy(bytes: [u8]) -> str {
+    if bytes.is_empty() {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes)
+    buf.into_str() catch { Malformed => std.text.from_utf8_lossy(bytes) }
+}
+
+priv fn render_on_engine(
+    mut eng: WasmEngine,
+    move html_str: str,
+    move css_str: str,
+    page_w_pt: f64,
+    page_h_pt: f64,
+    margin_top_pt: f64,
+    margin_right_pt: f64,
+    margin_bottom_pt: f64,
+    margin_left_pt: f64,
+    landscape: u32,
+) -> i32 {
     // Release previous PDF buffer and reset per-render font usage state before starting.
     eng.last_pdf = []
     eng.last_page_count = 0
     eng.last_warnings = ""
     eng.last_error = ""
     eng.fonts.reset_render_state()
-
-    let html_str = std.text.from_utf8_lossy(html)
-    let css_str = if css.len() > 0 {
-        std.text.from_utf8_lossy(css)
-    } else {
-        ""
-    }
 
     let opts = bloodpdf.RenderOptions.default()
     if page_w_pt > 0.0 && page_h_pt > 0.0 {
@@ -318,15 +393,12 @@ pub fn bloodpdf_render(
         eng.last_warnings = std.text.join(all_warnings, "\n")
     }
 
-    let rc: i32 = if eng.last_pdf.len() == 0 {
+    if eng.last_pdf.len() == 0 {
         eng.last_error = "render produced empty PDF output"
         -5
     } else {
         0
     }
-
-    std.hot.box_put(handle, move eng)
-    rc
 }
 
 /// Returns byte length of the last rendered PDF.
@@ -353,6 +425,26 @@ pub fn bloodpdf_copy_output(handle: u64, mut out: [u8]) -> i32 {
         return -2
     }
     let n = copy_slice_out(eng.last_pdf.view_of(), mut out)
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Copies the last rendered PDF bytes from `offset` into `out` (the host can read a large PDF
+/// through one small buffer instead of a second full-size one). Returns bytes written or < 0.
+@export("bloodpdf_copy_output_range")
+pub fn bloodpdf_copy_output_range(handle: u64, offset: u32, mut out: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let start = offset.to_u64()
+    let n: i32 = if start >= eng.last_pdf.len() {
+        0
+    } else {
+        copy_slice_out(eng.last_pdf.view_of()[start..eng.last_pdf.len()], mut out)
+    }
     std.hot.box_put(handle, move eng)
     n
 }
@@ -440,3 +532,4 @@ pub fn bloodpdf_copy_error(handle: u64, mut out: [u8]) -> i32 {
     std.hot.box_put(handle, move eng)
     n
 }
+

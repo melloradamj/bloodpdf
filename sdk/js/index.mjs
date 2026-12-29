@@ -1070,22 +1070,53 @@ export class BloodPdfEngine {
       htmlSlice = this._writeString(preparedHtml);
       cssSlice = this._writeString(extraCss);
 
-      const rc = Number(
-        this._e.bloodpdf_render(
-          handle,
-          htmlSlice.ptr,
-          htmlSlice.len,
-          cssSlice.ptr,
-          cssSlice.len,
-          pageW,
-          pageH,
-          margin.top,
-          margin.right,
-          margin.bottom,
-          margin.left,
-          renderFlags
-        )
-      );
+      let rc;
+      if (
+        typeof this._e.bloodpdf_set_input === 'function' &&
+        typeof this._e.bloodpdf_render_input === 'function'
+      ) {
+        // Hand the document to the engine and free this copy before rendering, so a document
+        // with large data: URIs is not held twice in linear memory during the render.
+        const setRc = Number(
+          this._e.bloodpdf_set_input(handle, htmlSlice.ptr, htmlSlice.len, cssSlice.ptr, cssSlice.len)
+        );
+        this._freeSlice(cssSlice);
+        cssSlice = { ptr: 0, len: 0, allocLen: 0 };
+        this._freeSlice(htmlSlice);
+        htmlSlice = { ptr: 0, len: 0, allocLen: 0 };
+        if (setRc < 0) {
+          throw new BloodPdfError(`bloodpdf_set_input failed (${setRc})`, { code: setRc });
+        }
+        rc = Number(
+          this._e.bloodpdf_render_input(
+            handle,
+            pageW,
+            pageH,
+            margin.top,
+            margin.right,
+            margin.bottom,
+            margin.left,
+            renderFlags
+          )
+        );
+      } else {
+        rc = Number(
+          this._e.bloodpdf_render(
+            handle,
+            htmlSlice.ptr,
+            htmlSlice.len,
+            cssSlice.ptr,
+            cssSlice.len,
+            pageW,
+            pageH,
+            margin.top,
+            margin.right,
+            margin.bottom,
+            margin.left,
+            renderFlags
+          )
+        );
+      }
 
       if (rc < 0) {
         const errMsg = this._readError(handle);
@@ -1101,7 +1132,36 @@ export class BloodPdfEngine {
       const warnings = this._readWarnings(handle);
 
       let pdf = new Uint8Array(0);
-      if (outLen > 0) {
+      const OUT_CHUNK = 1 << 20;
+      if (outLen > OUT_CHUNK && typeof this._e.bloodpdf_copy_output_range === 'function') {
+        // Read a large PDF through one 1 MiB buffer instead of a second full-size copy in Wasm.
+        pdf = new Uint8Array(outLen);
+        const bufPtr = this._e.blood_alloc(OUT_CHUNK, 16) >>> 0;
+        if (bufPtr === 0) {
+          throw new BloodPdfError(`Wasm blood_alloc(${OUT_CHUNK}) failed for PDF output`);
+        }
+        let copyTrapped = false;
+        try {
+          let off = 0;
+          while (off < outLen) {
+            const n = Number(this._e.bloodpdf_copy_output_range(handle, off, bufPtr, OUT_CHUNK));
+            if (n <= 0) {
+              throw new BloodPdfError(`bloodpdf_copy_output_range failed (${n})`, { code: n });
+            }
+            pdf.set(new Uint8Array(this._e.memory.buffer, bufPtr, n), off);
+            off += n;
+          }
+        } catch (err) {
+          if (err instanceof WebAssembly.RuntimeError) {
+            copyTrapped = true;
+          }
+          throw err;
+        } finally {
+          if (!copyTrapped) {
+            this._e.blood_free(bufPtr, OUT_CHUNK);
+          }
+        }
+      } else if (outLen > 0) {
         const outPtr = this._e.blood_alloc(outLen, 16) >>> 0;
         if (outPtr === 0) {
           throw new BloodPdfError(`Wasm blood_alloc(${outLen}) failed for PDF output`);

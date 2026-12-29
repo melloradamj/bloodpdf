@@ -780,7 +780,23 @@ priv fn css_unit_to_pt(val: f64, unit_lower: str, em_pt: f64, rem_pt: f64, vw_pt
         return .Some(CssCalcVal { pt: val, pct: 0.0, is_number: true })
     }
     let idx = packed_str_idx(";pt;px;in;cm;mm;pc;q;em;rem;ex;ch;lh;rlh;vw;vh;vmin;vmax;%;", unit_lower)
-    if idx < 0 { return .None }
+    if idx < 0 {
+        // Small, large and dynamic viewport units (svh, lvw, dvmin, ...) and
+        // the logical vi/vb are all the one print viewport (horizontal text).
+        let vidx = packed_str_idx(
+            ";svw;svh;svmin;svmax;lvw;lvh;lvmin;lvmax;dvw;dvh;dvmin;dvmax;vi;vb;svi;svb;lvi;lvb;dvi;dvb;",
+            unit_lower,
+        )
+        if vidx < 0 { return .None }
+        let mult = match vidx % 4 {
+            0 => vw_pt / 100.0
+            1 => vh_pt / 100.0
+            2 => std.f64.min(vw_pt, vh_pt) / 100.0
+            _ => std.f64.max(vw_pt, vh_pt) / 100.0
+        }
+        let vmult = if vidx >= 12 { if vidx % 2 == 0 { vw_pt / 100.0 } else { vh_pt / 100.0 } } else { mult }
+        return .Some(CssCalcVal { pt: val * vmult, pct: 0.0, is_number: false })
+    }
     if idx == 17 { return .Some(CssCalcVal { pt: 0.0, pct: val, is_number: false }) }
     let mult = match idx {
         0 => 1.0
@@ -2620,6 +2636,36 @@ priv fn css_reparse_page_rules(rules: [CssRule], mut page_rules: Vec<PageRule>, 
             )
         }
     }
+}
+
+// Whether parsing `css` gives a different result for another viewport size:
+// it has an @media rule or a number with a viewport unit (vw, dvh, vmin, ...).
+pub fn css_text_depends_on_viewport(css: str) -> bool {
+    let n = css.len()
+    let i: u64 = 0
+    while i + 1u64 < n {
+        let b = css.byte(i)
+        if b == '@' && i + 6u64 <= n && std.text.ascii_lower_str(css_slice(css, i, i + 6u64)) == "@media" {
+            return true
+        }
+        if (b >= '0' && b <= '9') || b == '.' {
+            let j = i + 1u64
+            if j < n {
+                let c = css.byte(j) | 0x20u8
+                if (c == 's' || c == 'l' || c == 'd') && j + 1u64 < n {
+                    j = j + 1u64
+                }
+            }
+            if j + 1u64 < n && (css.byte(j) | 0x20u8) == 'v' {
+                let u = css.byte(j + 1u64) | 0x20u8
+                if u == 'w' || u == 'h' || u == 'i' || u == 'b' || u == 'm' {
+                    return true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
 }
 
 pub fn parse_stylesheet_with_order_vp(css: str, start_order: u32, vw_pt: f64, vh_pt: f64) -> (Stylesheet, u32) {

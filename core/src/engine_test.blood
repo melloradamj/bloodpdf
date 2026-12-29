@@ -1007,3 +1007,28 @@ test "engine gh6 soft hyphen pdf output unbroken vs narrow broken" {
 
 
 
+
+test "engine viewport units, media queries and fixed boxes use the page area" {
+    let html = """
+    <html><head><style>
+      @page { size: A4; margin: 72pt; }
+      body { margin: 0; }
+      .b { width: 50vw; height: 10pt; background: #ff0000; }
+      @media (min-width: 500pt) { .m::after { content: "WIDEVIEW"; } }
+      @media (max-width: 460pt) { .m::before { content: "PAGEAREA"; } }
+    </style></head><body>
+      <div class="b"></div><div class="m">x</div>
+      <div style="position: fixed; left: 10pt; top: 20pt; width: 10vw; height: 5pt; background: #00ff00"></div>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let bytes = res.pdf_bytes.view_of()
+    // page area 451.28pt (602px): 50vw = 225.75pt, not half the 595pt page
+    assert engine_test_bytes_contains_ascii(bytes, " 225.75 ")
+    assert engine_test_bytes_contains_ascii(bytes, "PAGEAREA")
+    assert !engine_test_bytes_contains_ascii(bytes, "WIDEVIEW")
+    // the fixed box starts 10pt into the page area (72 + 10), 10vw wide
+    assert engine_test_bytes_contains_ascii(bytes, "81.75 745.17 45.75 ")
+}

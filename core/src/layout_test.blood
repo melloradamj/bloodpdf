@@ -3869,6 +3869,35 @@ priv fn lt_run_x_with(b: LayoutBox, lo: LayoutOutput, needle: str) -> Option<f64
     .None
 }
 
+test "layout inline element horizontal margins take room in the line" {
+    // CSS 2.1 §10.3.1: margin-left / margin-right apply to inline, non-replaced elements
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 10pt; }
+      .r { color: #c00000; } .b { color: #0000c0; }
+      #m .r { margin: 0 20pt; } #n .r { margin: 0 -3pt 0 7pt; }
+    </style></head><body>
+      <p id="p">aa <span class="r">mid</span> <span class="b">end</span></p>
+      <p id="m">aa <span class="r">mid</span> <span class="b">end</span></p>
+      <p id="n">aa <span class="r">mid</span> <span class="b">end</span></p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let p = lt_must_id(lo, "p")
+    let m = lt_must_id(lo, "m")
+    let n = lt_must_id(lo, "n")
+    let .Some(p_mid) = lt_run_x_with(p, lo, "mid") else { assert false; return }
+    let .Some(p_end) = lt_run_x_with(p, lo, "end") else { assert false; return }
+    let .Some(m_mid) = lt_run_x_with(m, lo, "mid") else { assert false; return }
+    let .Some(m_end) = lt_run_x_with(m, lo, "end") else { assert false; return }
+    let .Some(n_mid) = lt_run_x_with(n, lo, "mid") else { assert false; return }
+    let .Some(n_end) = lt_run_x_with(n, lo, "end") else { assert false; return }
+    assert lt_approx(m_mid - p_mid, 20.0, 0.05)
+    assert lt_approx(m_end - p_end, 40.0, 0.05)
+    assert lt_approx(n_mid - p_mid, 7.0, 0.05)
+    assert lt_approx(n_end - p_end, 4.0, 0.05)
+}
+
 test "layout span with dir attribute isolates its rtl content inside an ltr paragraph" {
     let html = """
     <html><head><style>

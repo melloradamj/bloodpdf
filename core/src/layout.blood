@@ -2613,6 +2613,10 @@ priv struct InlineAtom {
     span_pad_right: f64
     span_pad_top: f64
     span_pad_bottom: f64
+    // horizontal margins of the inline boxes that start / end at this atom (CSS 2.1 §10.3.1:
+    // they apply to inline elements); outside the padding and background, never broken across
+    span_margin_left: f64 = 0.0
+    span_margin_right: f64 = 0.0
     // the source text when a Word draws other characters (synthesized small caps draw
     // capitals for lowercase letters); goes to the PDF text layer as /ActualText
     actual_text: str = ""
@@ -3462,6 +3466,7 @@ priv fn collect_inline_atoms_inner(
         }
     }
 
+    let first_atom = atoms.len()
     if state.styled.before_style_id(node_id).is_some() {
         push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, true, avail_w, avail_h, href)
     }
@@ -3481,10 +3486,34 @@ priv fn collect_inline_atoms_inner(
     if state.styled.after_style_id(node_id).is_some() {
         push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, false, avail_w, avail_h, href)
     }
+    add_inline_box_margins(mut atoms, first_atom, state.styled.pool.styles[sid.to_u64()], avail_w)
     if !bidi_close.is_empty() {
         push_bidi_ctrl_atom(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], bidi_close)
     }
     counters_exit_node(mut state, prev_cdepth)
+}
+
+// An inline element's left and right margins (auto is 0) go on the first and last atoms of its
+// content, so they take room in the line before and after it.
+priv fn add_inline_box_margins(mut atoms: Vec<InlineAtom>, first_atom: u64, s: ComputedStyle, cb_w: f64) -> () {
+    let ml = if s.margin_left.is_auto() { 0.0 } else { blink_layout_unit_signed_pt(s.margin_left.resolve(cb_w)) }
+    let mr = if s.margin_right.is_auto() { 0.0 } else { blink_layout_unit_signed_pt(s.margin_right.resolve(cb_w)) }
+    if ml == 0.0 && mr == 0.0 {
+        return
+    }
+    let first = first_atom
+    while first < atoms.len() && (atoms[first].kind is InlineAtomKind.SoftBreak) {
+        first = first + 1u64
+    }
+    if first >= atoms.len() {
+        return
+    }
+    let last = atoms.len() - 1u64
+    while last > first && (atoms[last].kind is InlineAtomKind.SoftBreak) {
+        last = last - 1u64
+    }
+    atoms[first].span_margin_left = atoms[first].span_margin_left + ml
+    atoms[last].span_margin_right = atoms[last].span_margin_right + mr
 }
 
 priv fn split_word_atom_at_width(
@@ -3515,7 +3544,7 @@ priv fn split_word_atom_at_width(
     }
 
     let pad_l = if atom.has_span_chrome { atom.span_pad_left } else { 0.0 }
-    let budget = avail_w - pad_l
+    let budget = avail_w - pad_l - atom.span_margin_left
     let split_k: u64 = 0
     if budget > 0.0 {
         let lo: u64 = 0
@@ -3552,10 +3581,12 @@ priv fn split_word_atom_at_width(
     left_atom.kind = InlineAtomKind.Word { text: left_text }
     left_atom.width = lw
     left_atom.span_pad_right = 0.0
+    left_atom.span_margin_right = 0.0
     let right_atom = atom.clone()
     right_atom.kind = InlineAtomKind.Word { text: right_text }
     right_atom.width = rw
     right_atom.span_pad_left = 0.0
+    right_atom.span_margin_left = 0.0
     .Some((move left_atom, move right_atom))
 }
 
@@ -3978,6 +4009,7 @@ priv fn layout_inline_atoms_floats_ex(
             }
 
             let item_w = a.width + boundary_kern + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
+                + a.span_margin_left + a.span_margin_right
             let is_break_all = a.props.word_break_all || bs_word_break_all
             let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap
 
@@ -4201,7 +4233,7 @@ priv fn layout_inline_atoms_floats_ex(
             let a = atoms[k]
             if a.kind is InlineAtomKind.SoftBreak { continue }
             let pad_h = if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 }
-            line_w = line_w + a.width + pad_h
+            line_w = line_w + a.width + pad_h + a.span_margin_left + a.span_margin_right
             let a_is_atomic = a.kind is InlineAtomKind.AtomicBox { .. }
             let (a_asc_lead, a_desc_lead) = if a_is_atomic {
                 let half = (a.line_height - (a.ascent + a.descent)) * 0.5
@@ -4326,9 +4358,11 @@ priv fn layout_inline_atoms_floats_ex(
 
             while k < le {
                 let a = atoms[k]
+                pen_x = pen_x + a.span_margin_left
                 match a.kind {
                     InlineAtomKind.AtomicBox { .. } => {
                         pen_x = emit_atomic_inline_atom(mut state, a, pen_x, emit_ctx, mut line_children)
+                            + a.span_margin_right
                         k = k + 1u64
                     }
                     InlineAtomKind.HardBreak | InlineAtomKind.SoftBreak => {
@@ -4353,12 +4387,17 @@ priv fn layout_inline_atoms_floats_ex(
                         let act = ""
                         let has_act = false
                         let seg_pen_x = run_start_x + (if run_chrome { run_pad_l } else { 0.0 })
+                        let run_first_k = k
 
                         while k < le {
                             let cur = atoms[k]
                             if cur.kind is InlineAtomKind.SoftBreak {
                                 k = k + 1u64
                                 continue
+                            }
+                            // an inline box's margin ends or starts here: the run stops at it
+                            if k > run_first_k && (cur.span_margin_left != 0.0 || atoms[k - 1u64].span_margin_right != 0.0) {
+                                break
                             }
                             if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome) {
                                 break
@@ -4492,6 +4531,9 @@ priv fn layout_inline_atoms_floats_ex(
                                 _ => ()
                             }
                         }
+                        if k > run_first_k {
+                            pen_x = pen_x + atoms[k - 1u64].span_margin_right
+                        }
                     }
                 }
             }
@@ -4604,6 +4646,13 @@ priv fn apply_run_text_shadow(mut state: LayoutState, r_idx: u32, shadow_sid: u3
     }
     let sh = state.styled.pool.styles[shadow_sid.to_u64()].text_shadows.clone()
     state.runs.set_run_shadows(r_idx, sh.view_of())
+}
+
+priv fn push_bidi_margin_gap(mut items: Vec<BidiVisItem>, mut owns: Vec<(bool, bool)>, level: u8, width: f64) -> () {
+    if width != 0.0 {
+        items.push(BidiVisItem { level, kind: BidiVisItemKind.Gap { width } })
+        owns.push((false, false))
+    }
 }
 
 priv fn same_inline_atom_group(
@@ -5011,15 +5060,22 @@ priv fn emit_bidi_line_atoms(
     while si < sn {
         let sg = segs[si]
         let a = atoms[sg.atom_idx]
+        // inline box margins: gaps before its first and after its last atom
+        if sg.byte_start == 0u64 && a.span_margin_left != 0.0 {
+            vis_items.push(BidiVisItem { level: sg.level, kind: BidiVisItemKind.Gap { width: a.span_margin_left } })
+            vis_owns.push((false, false))
+        }
         if a.kind is InlineAtomKind.AtomicBox { .. } {
             vis_items.push(BidiVisItem { level: sg.level, kind: BidiVisItemKind.Atomic { atom_idx: sg.atom_idx } })
             vis_owns.push((false, false))
+            push_bidi_margin_gap(mut vis_items, mut vis_owns, sg.level, a.span_margin_right)
             si = si + 1u64
             continue
         }
         if extra_space_w > 0.0 && (a.kind is InlineAtomKind.Space { .. }) && !a.has_span_chrome {
             vis_items.push(BidiVisItem { level: sg.level, kind: BidiVisItemKind.Gap { width: a.width + extra_space_w } })
             vis_owns.push((false, false))
+            push_bidi_margin_gap(mut vis_items, mut vis_owns, sg.level, a.span_margin_right)
             si = si + 1u64
             continue
         }
@@ -5038,11 +5094,14 @@ priv fn emit_bidi_line_atoms(
         let est_w = 0.0
         let own_s = run_pad_l > 0.0
         let own_e = false
+        let run_first_si = si
+        let run_mr = 0.0
 
         while si < sn {
             let cs = segs[si]
             if cs.level != run_lv { break }
             let cur = atoms[cs.atom_idx]
+            if si > run_first_si && cs.byte_start == 0u64 && cur.span_margin_left != 0.0 { break }
             if cur.kind is InlineAtomKind.AtomicBox { .. } { break }
             if extra_space_w > 0.0 && (cur.kind is InlineAtomKind.Space { .. }) && !cur.has_span_chrome {
                 break
@@ -5069,6 +5128,10 @@ priv fn emit_bidi_line_atoms(
                         own_e = true
                     }
                     si = si + 1u64
+                    if cs.byte_end == text.len() && cur.span_margin_right != 0.0 {
+                        run_mr = cur.span_margin_right
+                        break
+                    }
                     if run_chrome && seg_pr > 0.0 {
                         break
                     }
@@ -5098,6 +5161,7 @@ priv fn emit_bidi_line_atoms(
             })
             vis_owns.push((own_s, own_e))
         }
+        push_bidi_margin_gap(mut vis_items, mut vis_owns, run_lv, run_mr)
     }
 
     // UAX #9 Rule L2: reorder item indices visually from dynamic max_lv down to 1

@@ -1024,7 +1024,7 @@ test "css3 rem root font size scaling and html presentational attributes" {
 
     assert css_test_approx(tbl.width.resolve(0.0), 300.0) // 400px = 300pt
     assert tbl.background_color == Color.rgb(238, 238, 238)
-    // Chromium: align=center on a table centres the table (auto margins), not its text
+    // <table align=center> centers the table (auto margins) like Chrome; it does not center the cell text
     assert tbl.margin_left.is_auto() && tbl.margin_right.is_auto()
     assert tbl.text_align == TextAlign.Start
     assert cell.width.kind == LengthKind.Percent && css_test_approx(cell.width.pct, 50.0)
@@ -1980,7 +1980,7 @@ test "ua stylesheet matches chromium html.css defaults" {
     assert css_test_approx(css_test_sty(st, tree, "big").font_size, 18.0)
     assert css_test_sty(st, tree, "mk").background_color == Color.rgb(255, 255, 0)
     assert css_test_sty(st, tree, "nb").white_space == WhiteSpace.Nowrap
-    assert css_test_sty(st, tree, "ctr").display == Display.Block && css_test_sty(st, tree, "ctr").text_align == TextAlign.Center && css_test_sty(st, tree, "ctr").text_align_webkit_center
+    assert css_test_sty(st, tree, "ctr").display == Display.Block && css_test_sty(st, tree, "ctr").text_align == TextAlign.Center && css_test_sty(st, tree, "ctr").text_align_legacy
     assert css_test_sty(st, tree, "ns").display == Display.None
     assert css_test_sty(st, tree, "lg").font_weight == 400
     assert css_test_sty(st, tree, "h1").break_after == BreakValue.Auto
@@ -2049,9 +2049,9 @@ test "html presentational table border nowrap and align hints" {
     assert css_test_sty(st, tree, "tbd").white_space == WhiteSpace.Nowrap
     assert css_test_sty(st, tree, "tb0").border_top.style == BorderStyle.None && css_test_sty(st, tree, "tbd0").border_top.style == BorderStyle.None
     assert css_test_sty(st, tree, "tbe").border_top.style == BorderStyle.Outset
-    assert css_test_sty(st, tree, "dc").text_align == TextAlign.Center && css_test_sty(st, tree, "dc").text_align_webkit_center
+    assert css_test_sty(st, tree, "dc").text_align == TextAlign.Center && css_test_sty(st, tree, "dc").text_align_legacy
     // tables reset the -webkit-center they inherit, but are centred by it
-    assert css_test_sty(st, tree, "tc").text_align == TextAlign.Start && !css_test_sty(st, tree, "tc").text_align_webkit_center && css_test_sty(st, tree, "tc").parent_webkit_center
+    assert css_test_sty(st, tree, "tc").text_align == TextAlign.Start && !css_test_sty(st, tree, "tc").text_align_legacy && css_test_sty(st, tree, "tc").margin_left.is_auto() && css_test_sty(st, tree, "tc").margin_right.is_auto()
     assert css_test_sty(st, tree, "tr").float == FloatKind.Right
 }
 
@@ -2215,4 +2215,199 @@ test "html dir attribute makes the element a bidi isolate unless css says otherw
     assert st.style_of(css_find_id(dom, "plain")).unicode_bidi == UnicodeBidi.Normal
     // bdo keeps its override from the UA style sheet
     assert st.style_of(css_find_id(dom, "o")).unicode_bidi == UnicodeBidi.BidiOverride
+}
+
+test "css inset shorthand and inset-inline inset-block set top right bottom left" {
+    let html = """
+        <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>
+        <div id="e"></div><div id="f" dir="rtl"></div>
+    """
+    let css = """
+        #a { inset: 10px; }
+        #b { inset: 10px 20px; }
+        #c { inset: 10px 20px 30px; }
+        #d { inset: 10px auto 30px 40px; }
+        #e { inset-inline: 5px 6px; inset-block: 7px 8px; }
+        #f { inset-inline: 5px 6px; }
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = st.style_of(css_find_id(tree, "a"))
+    assert css_test_approx(a.top.resolve(0.0), 7.5) && css_test_approx(a.right.resolve(0.0), 7.5)
+    assert css_test_approx(a.bottom.resolve(0.0), 7.5) && css_test_approx(a.left.resolve(0.0), 7.5)
+    let b = st.style_of(css_find_id(tree, "b"))
+    assert css_test_approx(b.top.resolve(0.0), 7.5) && css_test_approx(b.right.resolve(0.0), 15.0)
+    assert css_test_approx(b.bottom.resolve(0.0), 7.5) && css_test_approx(b.left.resolve(0.0), 15.0)
+    let c = st.style_of(css_find_id(tree, "c"))
+    assert css_test_approx(c.bottom.resolve(0.0), 22.5) && css_test_approx(c.left.resolve(0.0), 15.0)
+    let d = st.style_of(css_find_id(tree, "d"))
+    assert d.right.is_auto() && css_test_approx(d.left.resolve(0.0), 30.0)
+    let e = st.style_of(css_find_id(tree, "e"))
+    assert css_test_approx(e.left.resolve(0.0), 3.75) && css_test_approx(e.right.resolve(0.0), 4.5)
+    assert css_test_approx(e.top.resolve(0.0), 5.25) && css_test_approx(e.bottom.resolve(0.0), 6.0)
+    let f = st.style_of(css_find_id(tree, "f"))
+    assert css_test_approx(f.right.resolve(0.0), 3.75) && css_test_approx(f.left.resolve(0.0), 4.5)
+}
+
+priv fn css_test_text_tokens(toks: [ContentToken]) -> str {
+    let out = ""
+    for t in toks {
+        if t is ContentToken.Text { value } { out.push(value) }
+    }
+    out
+}
+
+priv fn css_test_pseudo_text(st: StyledTree, tree: DomTree, id: str, is_before: bool) -> str {
+    let nid = css_find_id(tree, id)
+    let so = if is_before { st.before_style_id(nid) } else { st.after_style_id(nid) }
+    match so {
+        .Some(sid) => css_test_text_tokens(st.pool.get(sid).content.view_of())
+        .None => "<none>"
+    }
+}
+
+test "css quotes property and open-quote close-quote resolve by depth and language" {
+    let html = """
+        <p><q id="q1">a<q id="q2">b<q id="q3">c</q></q></q></p>
+        <p class="fr"><q id="f1">x<q id="f2">y</q></q></p>
+        <p class="none"><q id="n1">z</q></p>
+        <p lang="de"><q id="d1">w</q></p>
+        <p class="noq"><q id="o1">u<q id="o2">v</q></q></p>
+    """
+    let css = """
+        .fr { quotes: "«" "»" "‹" "›"; }
+        .none q { quotes: none; }
+        .noq q::before { content: no-open-quote; }
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_pseudo_text(st, tree, "q1", true) == "“" && css_test_pseudo_text(st, tree, "q2", true) == "‘" && css_test_pseudo_text(st, tree, "q3", true) == "‘"
+    assert css_test_pseudo_text(st, tree, "q3", false) == "’" && css_test_pseudo_text(st, tree, "q2", false) == "’" && css_test_pseudo_text(st, tree, "q1", false) == "”"
+    assert css_test_pseudo_text(st, tree, "f1", true) == "«" && css_test_pseudo_text(st, tree, "f2", true) == "‹" && css_test_pseudo_text(st, tree, "f2", false) == "›" && css_test_pseudo_text(st, tree, "f1", false) == "»"
+    assert css_test_pseudo_text(st, tree, "n1", true) == "" && css_test_pseudo_text(st, tree, "n1", false) == ""
+    assert css_test_pseudo_text(st, tree, "d1", true) == "„" && css_test_pseudo_text(st, tree, "d1", false) == "“"
+    // no-open-quote raises the depth without text: the closes still print
+    assert css_test_pseudo_text(st, tree, "o1", true) == "" && css_test_pseudo_text(st, tree, "o2", true) == ""
+    assert css_test_pseudo_text(st, tree, "o2", false) == "’" && css_test_pseudo_text(st, tree, "o1", false) == "”"
+}
+
+test "css list-style-type strings unknown names and new keywords" {
+    let html = """
+        <ul id="s"></ul><ul id="u"></ul><ol id="g"></ol><ol id="z"></ol><ul id="sh"></ul>
+    """
+    let css = """
+        #s { list-style-type: "→ "; }
+        #u { list-style-type: my-style; }
+        #g { list-style-type: georgian; }
+        #z { list-style-type: decimal-leading-zero; }
+        #sh { list-style: square inside; list-style: "\\2013  " outside; }
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let s = st.style_of(css_find_id(tree, "s"))
+    assert s.list_style_type == ListStyleType.StringMarker && s.list_style_string == "→ "
+    assert st.style_of(css_find_id(tree, "u")).list_style_type == ListStyleType.Decimal
+    assert st.style_of(css_find_id(tree, "g")).list_style_type == ListStyleType.Georgian
+    assert st.style_of(css_find_id(tree, "z")).list_style_type == ListStyleType.DecimalLeadingZero
+    let sh = st.style_of(css_find_id(tree, "sh"))
+    assert sh.list_style_type == ListStyleType.StringMarker && sh.list_style_string == "– " && !sh.list_style_inside
+}
+
+test "css marker pseudo-element styles the marker only and unknown pseudo-elements match nothing" {
+    let html = """
+        <ol><li id="li">x</li></ol><p id="p">y</p><input id="in">
+    """
+    let css = """
+        li::marker { color: red; content: "*"; }
+        p::first-line { color: blue; }
+        input::placeholder { color: green; }
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let li = st.style_of(css_find_id(tree, "li"))
+    assert li.color == Color.black()
+    assert li.marker_sid != 0u32
+    let ms = st.pool.get(li.marker_sid)
+    assert ms.color == Color.rgb(255, 0, 0) && ms.has_content
+    assert st.style_of(css_find_id(tree, "p")).color == Color.black()
+    assert st.style_of(css_find_id(tree, "in")).color == Color.black()
+}
+
+test "css legacy html presentational attributes map like Chrome" {
+    let html = """
+        <body id="bd" bgcolor="#ffffee" text="333399">
+        <font id="f1" color="red" size="5" face="Lora, serif">a</font>
+        <font id="f2" size="+1">b</font><font id="f3" size="-2">c</font><font id="f4" size="9">d</font>
+        <table id="t" border="2" cellpadding="6pt" cellspacing="4" align="right"><tr><td id="td" nowrap bgcolor="chucknorris" align="center" valign="top" width="0">x</td></tr></table>
+        <img id="img" src="x.png" align="left" hspace="10" vspace="5" border="3">
+        <img id="img2" src="x.png" align="middle" height="40">
+        <hr id="hr1" size="6" width="50%" noshade><hr id="hr2" color="red" align="left" width="0"><hr id="hr3" size="1">
+        <div id="dv" align="center"><div id="inner" style="width:100px">c</div></div>
+        <p id="pr" align="right">r</p><center id="ce">c</center><span id="sp" align="center" bgcolor="red">s</span>
+        </body>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let body = st.style_of(css_find_id(tree, "bd"))
+    assert body.color == Color.rgb(51, 51, 153)
+    assert body.background_color == Color.rgb(255, 255, 238)
+    let f1 = st.style_of(css_find_id(tree, "f1"))
+    assert f1.color == Color.rgb(255, 0, 0) && css_test_approx(f1.font_size, 18.0)
+    assert !f1.font_family.is_empty() && f1.font_family[0] == "Lora"
+    assert css_test_approx(st.style_of(css_find_id(tree, "f2")).font_size, 13.5)
+    assert css_test_approx(st.style_of(css_find_id(tree, "f3")).font_size, 7.5)
+    assert css_test_approx(st.style_of(css_find_id(tree, "f4")).font_size, 36.0)
+    let t = st.style_of(css_find_id(tree, "t"))
+    assert t.float == FloatKind.Right && t.text_align == TextAlign.Start
+    assert t.border_top.style == BorderStyle.Outset && css_test_approx(t.border_top.width, 1.5)
+    assert css_test_approx(t.border_spacing_h, 3.0)
+    let td = st.style_of(css_find_id(tree, "td"))
+    assert td.white_space == WhiteSpace.Nowrap
+    assert td.background_color == Color.rgb(192, 0, 0)
+    assert td.text_align == TextAlign.Center && td.text_align_legacy
+    assert td.width.is_auto()
+    assert td.border_left.style == BorderStyle.Inset && css_test_approx(td.border_left.width, 0.75)
+    assert css_test_approx(td.padding_left.resolve(0.0), 4.5)
+    let img = st.style_of(css_find_id(tree, "img"))
+    assert img.float == FloatKind.Left && img.vertical_align == VerticalAlign.Top
+    assert css_test_approx(img.margin_left.resolve(0.0), 7.5) && css_test_approx(img.margin_top.resolve(0.0), 3.75)
+    assert img.border_top.style == BorderStyle.Solid && css_test_approx(img.border_top.width, 2.25)
+    let img2 = st.style_of(css_find_id(tree, "img2"))
+    assert css_test_approx(img2.vertical_align_offset.resolve(0.0), -15.0)
+    let hr1 = st.style_of(css_find_id(tree, "hr1"))
+    assert css_test_approx(hr1.height.resolve(0.0), 3.0) && hr1.width.kind == LengthKind.Percent
+    assert hr1.border_top.style == BorderStyle.Solid && hr1.background_color == Color.rgb(128, 128, 128)
+    assert hr1.margin_left.is_auto() && hr1.margin_right.is_auto()
+    let hr2 = st.style_of(css_find_id(tree, "hr2"))
+    assert hr2.background_color == Color.rgb(255, 0, 0) && hr2.border_top.color == Color.rgb(255, 0, 0)
+    assert css_test_approx(hr2.margin_left.resolve(0.0), 0.0) && hr2.margin_right.is_auto()
+    assert css_test_approx(hr2.width.resolve(0.0), 0.75)
+    assert css_test_approx(st.style_of(css_find_id(tree, "hr3")).border_bottom.width, 0.0)
+    let dv = st.style_of(css_find_id(tree, "dv"))
+    assert dv.text_align == TextAlign.Center && dv.text_align_legacy
+    let inner = st.style_of(css_find_id(tree, "inner"))
+    assert inner.margin_left.is_auto() && inner.margin_right.is_auto()
+    let pr = st.style_of(css_find_id(tree, "pr"))
+    assert pr.text_align == TextAlign.Right
+    let ce = st.style_of(css_find_id(tree, "ce"))
+    assert ce.display == Display.Block && ce.text_align == TextAlign.Center && ce.text_align_legacy
+    let sp = st.style_of(css_find_id(tree, "sp"))
+    assert sp.text_align == TextAlign.Start && sp.background_color.is_transparent()
+}
+
+test "css legacy bordercolor body margins and caption align" {
+    let html = """
+        <body id="bd" leftmargin="20" topmargin="10">
+        <table id="t" border="2" bordercolor="#00f"><caption id="cap" align="bottom">c</caption><tr><td id="td">x</td></tr></table>
+        </body>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let bd = st.style_of(css_find_id(tree, "bd"))
+    assert css_test_approx(bd.margin_left.resolve(0.0), 15.0) && css_test_approx(bd.margin_top.resolve(0.0), 7.5)
+    let t = st.style_of(css_find_id(tree, "t"))
+    assert t.border_top.style == BorderStyle.Solid && t.border_top.color == Color.rgb(0, 0, 255)
+    let td = st.style_of(css_find_id(tree, "td"))
+    assert td.border_top.style == BorderStyle.Solid && td.border_top.color == Color.black()
+    assert st.style_of(css_find_id(tree, "cap")).caption_side == CaptionSide.Bottom
 }

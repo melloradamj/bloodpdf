@@ -991,6 +991,40 @@ pub enum ListStyleType {
     UpperAlpha
     LowerRoman
     UpperRoman
+    DecimalLeadingZero
+    LowerGreek
+    UpperArmenian
+    LowerArmenian
+    Georgian
+    Hebrew
+    CjkDecimal
+    CjkEarthlyBranch
+    CjkHeavenlyStem
+    Hiragana
+    Katakana
+    HiraganaIroha
+    KatakanaIroha
+    ArabicIndic
+    Persian
+    Devanagari
+    Bengali
+    Gujarati
+    Gurmukhi
+    Kannada
+    Khmer
+    Lao
+    Malayalam
+    Myanmar
+    Oriya
+    Telugu
+    Thai
+    Tibetan
+    Mongolian
+    Tamil
+    DisclosureOpen
+    DisclosureClosed
+    // list-style-type: "<string>": the marker is ComputedStyle.list_style_string
+    StringMarker
 }
 
 @derive(Copy, Eq, Show)
@@ -1237,6 +1271,12 @@ pub enum ContentToken {
     StringRef { name: str, policy: StringPolicy = StringPolicy.First }
     Counter { name: str, style: ListStyleType = ListStyleType.Decimal }
     Counters { name: str, separator: str, style: ListStyleType = ListStyleType.Decimal }
+    // open-quote / close-quote / no-open-quote / no-close-quote; replaced by Text (from `quotes`
+    // and the quote depth in document order) when styles are computed
+    OpenQuote
+    CloseQuote
+    NoOpenQuote
+    NoCloseQuote
 }
 
 pub struct PageMarginBox {
@@ -1385,11 +1425,6 @@ pub struct ComputedStyle {
     // `word-spacing: <percentage>` (Blink resolves it against this element's font-size); 0 = a length
     pub word_spacing_pct: f64
     pub text_align: TextAlign
-    // text-align: -webkit-center (<center>, align=center): also centres block-level children that
-    // are narrower than their container (Blink ResolveInlineAutoMargins). Inherited with text-align;
-    // `parent_webkit_center` is the parent's value, which is what the child's margins look at.
-    pub text_align_webkit_center: bool = false
-    pub parent_webkit_center: bool = false
     pub text_transform: TextTransform
     pub text_indent: f64
     pub white_space: WhiteSpace
@@ -1405,6 +1440,16 @@ pub struct ComputedStyle {
 
     pub list_style_type: ListStyleType
     pub list_style_inside: bool
+    // Marker text for `list-style-type: "<string>"` (list_style_type == StringMarker)
+    pub list_style_string: str
+    // Style id (in the StylePool) of the element's ::marker, or 0 when no ::marker rule matched
+    pub marker_sid: u32
+    // `quotes`: pairs of open/close strings; empty with quotes_none false means `auto`
+    pub quotes: Vec<str>
+    pub quotes_none: bool
+    // text-align came from a legacy HTML align (Chrome's -webkit-left/center/right):
+    // block children with non-auto margins are aligned too, not only the inline content
+    pub text_align_legacy: bool
 
     pub flex_direction: FlexDirection
     pub flex_wrap: FlexWrap
@@ -1557,6 +1602,11 @@ pub fn ComputedStyle.default() -> ComputedStyle {
 
         list_style_type: ListStyleType.Disc
         list_style_inside: false
+        list_style_string: ""
+        marker_sid: 0
+        quotes: []
+        quotes_none: false
+        text_align_legacy: false
 
         flex_direction: FlexDirection.Row
         flex_wrap: FlexWrap.Nowrap
@@ -1856,6 +1906,10 @@ priv fn content_tok_eq(a: ContentToken, b: ContentToken) -> bool {
         }
         ContentToken.CounterPage => match b { ContentToken.CounterPage => true, _ => false }
         ContentToken.CounterPages => match b { ContentToken.CounterPages => true, _ => false }
+        ContentToken.OpenQuote => match b { ContentToken.OpenQuote => true, _ => false }
+        ContentToken.CloseQuote => match b { ContentToken.CloseQuote => true, _ => false }
+        ContentToken.NoOpenQuote => match b { ContentToken.NoOpenQuote => true, _ => false }
+        ContentToken.NoCloseQuote => match b { ContentToken.NoCloseQuote => true, _ => false }
         ContentToken.Attr { name } => match b {
             ContentToken.Attr { name: bn } => name == bn
             _ => false
@@ -1952,7 +2006,6 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.font_size != b.font_size || a.font_weight != b.font_weight || a.font_style != b.font_style
         || a.font_size_kw != b.font_size_kw || a.font_size_kw_mult != b.font_size_kw_mult
         || a.text_align != b.text_align || a.vertical_align != b.vertical_align
-        || a.text_align_webkit_center != b.text_align_webkit_center || a.parent_webkit_center != b.parent_webkit_center
     {
         return false
     }
@@ -1989,6 +2042,9 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.word_break_keep_all != b.word_break_keep_all || a.hyphens_none != b.hyphens_none
         || a.overflow_wrap_break != b.overflow_wrap_break
         || a.list_style_type != b.list_style_type || a.list_style_inside != b.list_style_inside
+        || a.list_style_string != b.list_style_string || a.marker_sid != b.marker_sid
+        || a.quotes_none != b.quotes_none || a.text_align_legacy != b.text_align_legacy
+        || !str_vec_eq(a.quotes.view_of(), b.quotes.view_of())
     {
         return false
     }

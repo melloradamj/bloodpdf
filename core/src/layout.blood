@@ -837,35 +837,13 @@ priv fn transform_text_locale(raw: str, transform: TextTransform, lang: str) -> 
 }
 
 priv fn format_signed_list_marker(style_type: ListStyleType, index: i32) -> str {
-    if style_type == ListStyleType.None {
-        return ""
-    }
-    if style_type == ListStyleType.Disc
-        || style_type == ListStyleType.Circle
-        || style_type == ListStyleType.Square
-    {
-        return format_list_marker(style_type, 1u32)
-    }
-    if index <= 0 {
-        let s = std.text.show(index)
-        return "$s. "
-    }
-    format_list_marker(style_type, index.to_u32())
+    format_list_marker_signed(style_type, index)
 }
 
+// counter()/counters() text: just the value in the given style, with no list-marker suffix
+// (`counter(c, upper-roman) ". "` gives "VI. ", not "VI. . ").
 priv fn format_counter_num(style_type: ListStyleType, val: i32) -> str {
-    if style_type == ListStyleType.None {
-        return ""
-    }
-    if val <= 0 || style_type == ListStyleType.Decimal {
-        return std.text.show(val)
-    }
-    let m = format_list_marker(style_type, val.to_u32())
-    if m.ends_with(".") && m.len() > 1u64 {
-        m[0..(m.len() - 1u64)].clone()
-    } else {
-        m
-    }
+    format_counter_value(style_type, val)
 }
 
 priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], increments: [CounterOp], cur_d: u32) -> () {
@@ -1182,7 +1160,9 @@ priv fn eval_pseudo_content_with_state(state: LayoutState, tokens: [ContentToken
             }
             ContentToken.CounterPage
             | ContentToken.CounterPages
-            | ContentToken.StringRef { .. } => ()
+            | ContentToken.StringRef { .. }
+            | ContentToken.OpenQuote | ContentToken.CloseQuote
+            | ContentToken.NoOpenQuote | ContentToken.NoCloseQuote => ()
         }
     }
     out
@@ -1202,7 +1182,9 @@ priv fn eval_pseudo_content(dom: DomTree, tokens: [ContentToken], node_id: u32) 
             | ContentToken.CounterPages
             | ContentToken.StringRef { .. }
             | ContentToken.Counter { .. }
-            | ContentToken.Counters { .. } => ()
+            | ContentToken.Counters { .. }
+            | ContentToken.OpenQuote | ContentToken.CloseQuote
+            | ContentToken.NoOpenQuote | ContentToken.NoCloseQuote => ()
         }
     }
     out
@@ -1845,19 +1827,6 @@ priv fn resolve_auto_h_margins(ml_auto: bool, mr_auto: bool, avail_w: f64, box_w
         margin.left = std.f64.max(0.0, leftover - margin.right)
     } else if mr_auto {
         margin.right = std.f64.max(0.0, leftover - margin.left)
-    }
-}
-
-// Blink ResolveInlineAutoMargins: a block-level box with no auto margin inside a
-// `text-align: -webkit-center` container (<center>, align=center) is centred in the space left.
-priv fn resolve_webkit_center_margins(s: ComputedStyle, any_auto: bool, avail_w: f64, box_w: f64, mut margin: EdgeValues) -> () {
-    if any_auto || !s.parent_webkit_center || is_inline_level_display(s.display) || s.float != FloatKind.None {
-        return
-    }
-    let free = avail_w - box_w - margin.left - margin.right
-    if free > 0.0 {
-        margin.left = margin.left + free * 0.5
-        margin.right = margin.right + free * 0.5
     }
 }
 
@@ -5217,6 +5186,9 @@ priv fn position_absolute_box(
     let bottom_len = s.bottom
     let has_width = !s.width.is_auto()
     let own_rtl = s.direction == Direction.Rtl
+    let height_auto = s.height.is_auto()
+    let max_h = s.max_height
+    let min_h = s.min_height
 
     let forced_outer_w: Option<f64> = if s.width.resolve_opt(cb_rect.w) is .Some(w) {
         let cw = clamp_content_width(s, to_content_w(s, w, pad, border), cb_rect.w, pad, border)
@@ -5232,6 +5204,17 @@ priv fn position_absolute_box(
     }
 
     let b = layout_element(mut state, mut fonts, node_id, cb_rect.w, cb_rect.h, inherited_href, forced_outer_w)
+    // CSS 2.1 §10.6.4: height auto with both top and bottom set (e.g. `inset: 20px`) fills the
+    // containing block between them
+    if height_auto && !top_len.is_auto() && !bottom_len.is_auto() {
+        let t = top_len.resolve(cb_rect.h)
+        let bt = bottom_len.resolve(cb_rect.h)
+        let v_chrome = pad.top + pad.bottom + border.top + border.bottom
+        let ch = std.f64.max(0.0, cb_rect.h - t - bt - margin.top - margin.bottom - v_chrome)
+        let ch_max = if max_h.is_none() || max_h.is_auto() { ch } else { std.f64.min(ch, max_h.resolve(cb_rect.h)) }
+        let ch_c = std.f64.max(ch_max, min_h.resolve(cb_rect.h))
+        stretch_box_height(mut state, mut b, ch_c + v_chrome)
+    }
     // The static position is on the inline-start side of the parent's direction (no static position is
     // tracked: the box goes to the containing block's start edge); an RTL parent also lets `left` give way
     // when `left`, `width` and `right` are all set (CSS 2.1 §10.3.7)
@@ -5262,6 +5245,8 @@ priv fn build_text_pseudo_box(
     avail_w: f64,
     avail_h: f64,
     href: str,
+    fill_w: bool,
+    fill_h: Option<f64>,
 ) -> LayoutBox {
     let ps = state.styled.pool.styles[ps_id.to_u64()]
     let pad = resolve_padding(ps, avail_w)
@@ -5270,6 +5255,9 @@ priv fn build_text_pseudo_box(
     let h_chrome = pad.left + pad.right + border.left + border.right
     let cw = if ps.width.resolve_opt(avail_w) is .Some(w) {
         clamp_content_width(ps, to_content_w(ps, w, pad, border), avail_w, pad, border)
+    } else if fill_w {
+        // Both left and right set: the box fills the space between them (CSS 2.1 §10.3.7)
+        clamp_content_width(ps, std.f64.max(0.0, avail_w - h_chrome - margin.left - margin.right), avail_w, pad, border)
     } else {
         // Shrink to fit the text.
         let room = std.f64.max(0.0, avail_w - h_chrome - margin.left - margin.right)
@@ -5291,6 +5279,9 @@ priv fn build_text_pseudo_box(
     let ps2 = state.styled.pool.styles[ps_id.to_u64()]
     let ch = if ps2.height.resolve_opt(avail_h) is .Some(h) {
         clamp_content_height(ps2, to_content_h(ps2, h, pad, border), avail_h, pad, border)
+    } else if fill_h is .Some(fh) {
+        // Both top and bottom set: fill the space between them (CSS 2.1 §10.6.4)
+        clamp_content_height(ps2, std.f64.max(0.0, fh - margin.top - margin.bottom - pad.top - pad.bottom - border.top - border.bottom), avail_h, pad, border)
     } else if ps2.aspect_ratio > 0.001 && cw > 0.0 {
         clamp_content_height(ps2, std.f64.max(text_h, cw / ps2.aspect_ratio), avail_h, pad, border)
     } else {
@@ -5323,7 +5314,13 @@ priv fn position_absolute_pseudo_box(
     } else {
         cb_rect.w
     }
-    let b = build_text_pseudo_box(mut state, mut fonts, ps_id, txt, avail_w, cb_rect.h, href)
+    let fill_w = s.width.is_auto() && !left_len.is_auto() && !right_len.is_auto()
+    let fill_h: Option<f64> = if s.height.is_auto() && !top_len.is_auto() && !bottom_len.is_auto() {
+        .Some(std.f64.max(0.0, cb_rect.h - top_len.resolve(cb_rect.h) - bottom_len.resolve(cb_rect.h)))
+    } else {
+        .None
+    }
+    let b = build_text_pseudo_box(mut state, mut fonts, ps_id, txt, avail_w, cb_rect.h, href, fill_w, fill_h)
     let target_x = abs_box_target_x(cb_rect, left_len, right_len, !s.width.is_auto(), margin, b.rect.w, s.direction == Direction.Rtl)
     let target_y = if !top_len.is_auto() {
         cb_rect.y + top_len.resolve(cb_rect.h) + margin.top
@@ -6957,7 +6954,9 @@ priv fn list_marker_is_symbol(t: ListStyleType) -> bool {
 }
 
 // Inline size of an inside marker: Blink ListMarker gives an inside symbol marker box the bullet width
-// + 2px, with inline margins of -1px (start) and 1em (end); a counter marker is its "1. " text.
+// + 2px, with inline margins of -1px (start) and 1em (end); a counter marker is its "1. " text; a
+// disclosure triangle takes the width of its "▸ " text (about 1.07em); ::marker content and string
+// markers are their text.
 priv fn list_marker_inside_width(
     state: LayoutState,
     mut fonts: FontRegistry,
@@ -6967,18 +6966,27 @@ priv fn list_marker_inside_width(
 ) -> f64 {
     let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
     let lt = list_marker_type(cs, ol_type_override)
-    if lt == ListStyleType.None {
+    let has_ms = cs.marker_sid != 0u32 && cs.marker_sid.to_u64() < state.styled.pool.styles.len()
+    let ms = if has_ms { state.styled.pool.styles[cs.marker_sid.to_u64()] } else { cs }
+    let val = parse_attr_i32_opt(state.dom, cid, "value") ?? ol_counter
+    let m_font = fonts.resolve(ms.font_family, ms.font_weight, ms.font_style)
+    if has_ms && ms.has_content {
+        let mc = eval_marker_content(state, ms.content.view_of(), cid, val)
+        return if mc.is_empty() { 0.0 } else { fonts.measure_text(m_font, mc, ms.font_size, 0.0) }
+    }
+    if lt == ListStyleType.None || (has_ms && ms.list_style_type == ListStyleType.None) {
         return 0.0
     }
-    let m_font = fonts.resolve(cs.font_family, cs.font_weight, cs.font_style)
-    if list_marker_is_symbol(lt) {
-        let asc_px = std.f64.floor(fonts.ascent_pt(m_font, cs.font_size) * (96.0 / 72.0) + 0.5)
-        let d_px = std.f64.max(1.0, std.f64.floor(asc_px / 3.0 + 0.5))
-        return (d_px + 1.0 + cs.font_size * (96.0 / 72.0)) * 0.75
+    if lt == ListStyleType.DisclosureOpen || lt == ListStyleType.DisclosureClosed {
+        return ms.font_size * 1.07
     }
-    let val = parse_attr_i32_opt(state.dom, cid, "value") ?? ol_counter
-    let m = format_signed_list_marker(lt, val)
-    if m.is_empty() { 0.0 } else { fonts.measure_text(m_font, m, cs.font_size, 0.0) }
+    if list_marker_is_symbol(lt) {
+        let asc_px = std.f64.floor(fonts.ascent_pt(m_font, ms.font_size) * (96.0 / 72.0) + 0.5)
+        let d_px = std.f64.max(1.0, std.f64.floor(asc_px / 3.0 + 0.5))
+        return (d_px + 1.0 + ms.font_size * (96.0 / 72.0)) * 0.75
+    }
+    let m = if lt == ListStyleType.StringMarker { cs.list_style_string.clone() } else { format_signed_list_marker(lt, val) }
+    if m.is_empty() { 0.0 } else { fonts.measure_text(m_font, m, ms.font_size, 0.0) }
 }
 
 // Visual (left to right) order of a counter marker like "12. " or "-3. " drawn in an RTL list item.
@@ -6995,6 +7003,36 @@ priv fn rtl_list_marker_visual(m: str) -> str {
         return " .$digits-"
     }
     " .$body"
+}
+
+// ::marker { content: ... } text: counter(list-item) is the item's ordinal; other tokens as for
+// ::before / ::after.
+priv fn eval_marker_content(state: LayoutState, tokens: [ContentToken], node_id: u32, item_val: i32) -> str {
+    let out = ""
+    for i in 0..tokens.len() {
+        match tokens[i] {
+            ContentToken.Counter { name, style } => {
+                if name == "list-item" {
+                    out.push(format_counter_value(style, item_val))
+                } else {
+                    out.push(format_counter_value(style, counters_get(state, name)))
+                }
+            }
+            ContentToken.Counters { name, separator, style } => {
+                if name == "list-item" {
+                    out.push(format_counter_value(style, item_val))
+                } else {
+                    let one: Vec<ContentToken> = [ContentToken.Counters { name: name.clone(), separator: separator.clone(), style }]
+                    out.push(eval_pseudo_content_with_state(state, one.view_of(), node_id))
+                }
+            }
+            _ => {
+                let one: Vec<ContentToken> = [tokens[i].clone()]
+                out.push(eval_pseudo_content_with_state(state, one.view_of(), node_id))
+            }
+        }
+    }
+    out
 }
 
 priv fn layout_block_apply_list_marker(
@@ -7019,34 +7057,95 @@ priv fn layout_block_apply_list_marker(
     state.marker_indent_used = false
     state.pending_marker_indent = 0.0
 
-    let m_font = fonts.resolve(cs.font_family, cs.font_weight, cs.font_style)
-    let cs_fs = cs.font_size
-    let cs_col = cs.color
-    let cs_inside = cs.list_style_inside
-    // CSS Lists 3 §3.1: the marker sits on the inline-start side, which is the right in `direction: rtl`
-    let m_rtl = cs.direction == Direction.Rtl
-    let ascent = fonts.ascent_pt(m_font, cs_fs)
-    let descent = -fonts.descent_pt(m_font, cs_fs)
-    let lh = resolve_line_height_for_font(fonts, m_font, cs)
-    let (half_lead_own, _desc_lead) = blink_leading_space(fonts.is_truetype(m_font), lh, ascent, descent)
-    let cr0 = box_content_rect(child_box, state.edges, state.extras.view_of())
+    // The ::marker style when a ::marker rule matched (font, color, content), else the item's
+    let has_mstyle = cs.marker_sid != 0u32 && cs.marker_sid.to_u64() < state.styled.pool.styles.len()
+    let ms = if has_mstyle { state.styled.pool.styles[cs.marker_sid.to_u64()] } else { cs }
+    // `content: none` (or list-style-type: none with no ::marker content) draws no marker
+    if has_mstyle && ms.list_style_type == ListStyleType.None && !ms.has_content {
+        return
+    }
+    let content_str: Option<str> = if has_mstyle && ms.has_content {
+        .Some(eval_marker_content(state, ms.content.view_of(), cid, cur_val))
+    } else {
+        .None
+    }
+
     // Marker baseline offset from the content top: the first line's real baseline when it has text
-    let own_base = half_lead_own + ascent
-    let base_off = if list_item_first_baseline(state, child_box, cs_fs, 0u32) is .Some(by) {
+    // (found from the item's own font; a ::marker font only changes how the marker is drawn)
+    let li_font = fonts.resolve(cs.font_family, cs.font_weight, cs.font_style)
+    let li_asc = fonts.ascent_pt(li_font, cs.font_size)
+    let li_desc = -fonts.descent_pt(li_font, cs.font_size)
+    let li_lh = resolve_line_height_for_font(fonts, li_font, cs)
+    let (half_lead_own, _desc_lead) = blink_leading_space(fonts.is_truetype(li_font), li_lh, li_asc, li_desc)
+    let cr0 = box_content_rect(child_box, state.edges, state.extras.view_of())
+    let own_base = half_lead_own + li_asc
+    let baseline = if list_item_first_baseline(state, child_box, cs.font_size, 0u32) is .Some(by) {
         let off = by - cr0.y
         if off > 0.0 && off <= std.f64.max(cr0.h, own_base) + 0.5 { off } else { own_base }
     } else {
         own_base
     }
-    let half_lead = base_off - ascent
 
-    if list_marker_is_symbol(eff_ltype) {
+    let m_font = fonts.resolve(ms.font_family, ms.font_weight, ms.font_style)
+    let cs_fs = ms.font_size
+    let cs_col = ms.color
+    let cs_inside = cs.list_style_inside
+    // CSS Lists 3 §3.1: the marker sits on the inline-start side, which is the right in `direction: rtl`
+    let m_rtl = cs.direction == Direction.Rtl
+    let ascent = fonts.ascent_pt(m_font, cs_fs)
+
+    if content_str.is_none() && (eff_ltype == ListStyleType.DisclosureOpen || eff_ltype == ListStyleType.DisclosureClosed) {
+        // Chrome: an S x S box (S = ascent * 2 / 3, in whole px) with its bottom on the baseline;
+        // outside it starts S + 9px before the content edge; inside it starts the marker box, which
+        // is as wide as the "▸ " text (about 1.07em). A closed triangle points to the inline end.
+        let asc_px = std.f64.floor(ascent * (96.0 / 72.0) + 0.5)
+        let sz = std.f64.floor(asc_px * 2.0 / 3.0) * 0.75
+        let y0 = baseline - sz
+        let cr_d = box_content_rect(child_box, state.edges, state.extras.view_of())
+        let x_start = if cs_inside {
+            let in_w = cs_fs * 1.07
+            let line_r: Option<Rect> = if inside_reserved { list_item_first_line_rect(state, child_box, 0u32) } else { .None }
+            if line_r is .Some(lr) {
+                if m_rtl { cr_d.x + cr_d.w - (lr.x + lr.w + in_w) } else { lr.x - in_w - cr_d.x }
+            } else {
+                if !inside_reserved {
+                    shift_inside_list_marker(mut state, mut child_box, if m_rtl { 0.0 - in_w } else { in_w })
+                }
+                0.0
+            }
+        } else {
+            -(sz + 9.0 * 0.75)
+        }
+        // Drawn relative to the content box: mirror about it in RTL
+        let x0 = if m_rtl { cr_d.w - x_start - sz } else { x_start }
+        let vp = VectorPath.empty()
+        if eff_ltype == ListStyleType.DisclosureOpen {
+            vp.ops.push(PathOp.MoveTo { x: x0, y: y0 + sz * 0.07 })
+            vp.ops.push(PathOp.LineTo { x: x0 + sz * 0.5, y: y0 + sz * 0.93 })
+            vp.ops.push(PathOp.LineTo { x: x0 + sz, y: y0 + sz * 0.07 })
+        } else if m_rtl {
+            vp.ops.push(PathOp.MoveTo { x: x0 + sz, y: y0 })
+            vp.ops.push(PathOp.LineTo { x: x0 + sz * 0.14, y: y0 + sz * 0.5 })
+            vp.ops.push(PathOp.LineTo { x: x0 + sz, y: y0 + sz })
+        } else {
+            vp.ops.push(PathOp.MoveTo { x: x0, y: y0 })
+            vp.ops.push(PathOp.LineTo { x: x0 + sz * 0.86, y: y0 + sz * 0.5 })
+            vp.ops.push(PathOp.LineTo { x: x0, y: y0 + sz })
+        }
+        vp.ops.push(PathOp.Close)
+        vp.fill_color = .Some(cs_col)
+        let eidx_d = box_extra_ensure(mut child_box, mut state.extras)
+        state.extras[eidx_d].svg_commands.push(DrawCommand.DrawPath { path: move vp })
+        return
+    }
+
+    if content_str.is_none() && list_marker_is_symbol(eff_ltype) {
         let asc_px = std.f64.floor(ascent * (96.0 / 72.0) + 0.5)
         let fs_px = cs_fs * (96.0 / 72.0)
         let d_px = std.f64.max(1.0, std.f64.floor(asc_px / 3.0 + 0.5))
         let d = d_px * 0.75
         let r = d * 0.5
-        let bullet_y0 = (half_lead + ascent) - std.f64.floor(asc_px * 0.45 + 0.5) * 0.75
+        let bullet_y0 = baseline - std.f64.floor(asc_px * 0.45 + 0.5) * 0.75
         let cy = bullet_y0 + r
         let cx_start = if cs_inside {
             // Blink ListMarker: an inside symbol marker box is the bullet + 2px wide, with inline margins
@@ -7097,14 +7196,20 @@ priv fn layout_block_apply_list_marker(
         return
     }
 
-    let marker_logical = format_signed_list_marker(eff_ltype, cur_val)
-    // In RTL the marker text ("1. ") is laid out right to left (UAX #9: the number stays LTR, the "."
-    // and the space are neutrals that take the RTL direction), so it reads " .1" from the left
-    let marker_str = if m_rtl { rtl_list_marker_visual(marker_logical) } else { marker_logical }
+    let marker_str = if content_str is .Some(cstr) {
+        cstr
+    } else if eff_ltype == ListStyleType.StringMarker {
+        cs.list_style_string.clone()
+    } else {
+        let marker_logical = format_signed_list_marker(eff_ltype, cur_val)
+        // In RTL the marker text ("1. ") is laid out right to left (UAX #9: the number stays LTR, the "."
+        // and the space are neutrals that take the RTL direction), so it reads " .1" from the left
+        if m_rtl { rtl_list_marker_visual(marker_logical) } else { marker_logical }
+    }
     if !marker_str.is_empty() {
         let mw = fonts.measure_text(m_font, marker_str, cs_fs, 0.0)
         let cr = box_content_rect(child_box, state.edges, state.extras.view_of())
-        let m_y = cr.y + half_lead + ascent
+        let m_y = cr.y + baseline
         let m_x = if cs_inside {
             // An inside marker is an inline box at the line start: the text follows its "1. " directly
             let line_r: Option<Rect> = if inside_reserved { list_item_first_line_rect(state, child_box, 0u32) } else { .None }
@@ -8393,7 +8498,6 @@ priv fn resolve_container_cw_and_margins(
     }
     let box_w = cw + h_chrome
     if forced_outer_w is .None {
-        resolve_webkit_center_margins(s, ml_auto || mr_auto, avail_w, box_w, mut margin)
         resolve_auto_h_margins(ml_auto, mr_auto, avail_w, box_w, cb_rtl, mut margin)
     }
     (cw, box_w)
@@ -11009,7 +11113,6 @@ priv fn layout_table_box_impl(
     let box_w = final_cw + eff_h_chrome
 
     if forced_outer_w is .None {
-        resolve_webkit_center_margins(s, ml_auto || mr_auto, avail_w, box_w, mut margin)
         resolve_auto_h_margins(ml_auto, mr_auto, avail_w, box_w, block_cb_is_rtl(state, node_id, s), mut margin)
     }
 
@@ -11116,7 +11219,10 @@ priv fn layout_table_box_impl(
             tbl_bb,
             tbl_bl,
             tbl_br,
-            final_cw,
+            // Row groups and rows start at the first column, inside the outer border-spacing, so they
+            // span the content width less the spacing on both sides (they passed the table's right
+            // edge by one spacing, and a width:100% table made the page look too wide to print)
+            std.f64.max(0.0, final_cw - 2.0 * spacing_h),
             avail_h,
             href,
         )

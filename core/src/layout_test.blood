@@ -332,6 +332,31 @@ test "layout block box-sizing border-box vs content-box" {
     assert lt_approx(cb_cr.h, 100.0, 0.1)
 }
 
+test "layout aspect-ratio on flex and grid containers and under border-box" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; }
+      * { box-sizing: border-box; }
+      #fx { width: 200pt; aspect-ratio: 2; display: flex; align-items: flex-end; }
+      #gr { width: 120pt; aspect-ratio: 3 / 2; display: grid; }
+      #bb { width: 120pt; padding: 10pt; aspect-ratio: 4 / 3; }
+      #cb { box-sizing: content-box; width: 120pt; padding: 10pt; aspect-ratio: 4 / 3; }
+    </style></head><body>
+      <div id="fx"><span>x</span></div>
+      <div id="gr"><span>y</span></div>
+      <div id="bb">z</div>
+      <div id="cb">w</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "fx").rect.h, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "gr").rect.h, 80.0, 0.1)
+    // border-box: the ratio applies to the border box (120 x 90)
+    assert lt_approx(lt_must_id(lo, "bb").rect.h, 90.0, 0.1)
+    // content-box: content 120 x 90, plus 2 x 10pt padding
+    assert lt_approx(lt_must_id(lo, "cb").rect.h, 110.0, 0.1)
+}
+
 test "layout block min-width max-width min-height max-height clamping" {
     let html = """
     <html><head><style>

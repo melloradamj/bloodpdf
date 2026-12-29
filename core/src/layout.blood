@@ -561,6 +561,28 @@ priv fn to_content_h(s: ComputedStyle, raw_h: f64, pad: EdgeValues, border: Edge
     }
 }
 
+// aspect-ratio: the height the ratio gives, in the same units as `height`
+// (border box under box-sizing: border-box, else content box).
+priv fn aspect_ratio_raw_h(s: ComputedStyle, cw: f64, pad: EdgeValues, border: EdgeValues) -> Option<f64> {
+    if s.aspect_ratio <= 0.001 || cw <= 0.0 {
+        return .None
+    }
+    if s.box_sizing == BoxSizing.BorderBox {
+        .Some((cw + pad.left + pad.right + border.left + border.right) / s.aspect_ratio)
+    } else {
+        .Some(cw / s.aspect_ratio)
+    }
+}
+
+// aspect-ratio: the content-box height the ratio gives.
+priv fn aspect_ratio_content_h(s: ComputedStyle, cw: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
+    if aspect_ratio_raw_h(s, cw, pad, border) is .Some(raw) {
+        to_content_h(s, raw, pad, border)
+    } else {
+        0.0
+    }
+}
+
 priv fn clamp_content_width(s: ComputedStyle, w_in: f64, container_w: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
     let w = w_in
     if s.max_width.resolve_opt(container_w) is .Some(mx) {
@@ -641,8 +663,12 @@ priv fn resolve_block_final_ch(
     }
     if s.height.resolve_opt(avail_h) is .Some(hh) {
         clamp_content_height(s, to_content_h(s, hh, pad, border), avail_h, pad, border)
-    } else if s.aspect_ratio > 0.001 && cw > 0.0 && (ar_always || auto_ch == 0.0) {
-        clamp_content_height(s, cw / s.aspect_ratio, avail_h, pad, border)
+    } else if s.aspect_ratio > 0.001 && cw > 0.0 {
+        // The ratio sets the height; content taller than that still grows the
+        // box (CSS min-height: auto). ar_always is kept for the callers.
+        let _ = ar_always
+        let ar_ch = aspect_ratio_content_h(s, cw, pad, border)
+        clamp_content_height(s, std.f64.max(ar_ch, auto_ch), avail_h, pad, border)
     } else {
         clamp_content_height(s, auto_ch, avail_h, pad, border)
     }
@@ -1010,7 +1036,7 @@ priv fn build_empty_pseudo_box(mut state: LayoutState, ps_id: u32, avail_w: f64,
     let ch = if ps.height.resolve_opt(avail_h) is .Some(h) {
         clamp_content_height(ps, to_content_h(ps, h, pad, border), avail_h, pad, border)
     } else if ps.aspect_ratio > 0.001 && cw > 0.0 {
-        clamp_content_height(ps, cw / ps.aspect_ratio, avail_h, pad, border)
+        clamp_content_height(ps, aspect_ratio_content_h(ps, cw, pad, border), avail_h, pad, border)
     } else {
         0.0
     }
@@ -5334,7 +5360,7 @@ priv fn compute_block_setup(
     let child_avail_h = if s.height.resolve_opt(avail_h) is .Some(hh) {
         to_content_h(s, hh, pad, border)
     } else if s.aspect_ratio > 0.001 && cw > 0.0 {
-        cw / s.aspect_ratio
+        aspect_ratio_content_h(s, cw, pad, border)
     } else {
         avail_h
     }
@@ -6883,7 +6909,12 @@ priv fn layout_flex_box_impl(
     let href = effective_href(state.dom, node_id, inherited_href)
     let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, false, mut margin)
 
-    let definite_ch = s.height.resolve_opt(avail_h)
+    // An aspect-ratio with an auto height gives the container a definite height.
+    let definite_ch: Option<f64> = if s.height.resolve_opt(avail_h) is .Some(hh) {
+        .Some(hh)
+    } else {
+        aspect_ratio_raw_h(s, cw, pad, border)
+    }
     let child_avail_h = if definite_ch is .Some(hh) { to_content_h(s, hh, pad, border) } else { avail_h }
     let is_row = s.flex_direction == FlexDirection.Row || s.flex_direction == FlexDirection.RowReverse
     let is_rtl = s.direction == Direction.Rtl
@@ -7559,7 +7590,12 @@ priv fn layout_grid_box_impl(
     let href = effective_href(state.dom, node_id, inherited_href)
     let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, false, mut margin)
 
-    let definite_ch = s.height.resolve_opt(avail_h)
+    // An aspect-ratio with an auto height gives the container a definite height.
+    let definite_ch: Option<f64> = if s.height.resolve_opt(avail_h) is .Some(hh) {
+        .Some(hh)
+    } else {
+        aspect_ratio_raw_h(s, cw, pad, border)
+    }
     let child_avail_h = if definite_ch is .Some(hh) { to_content_h(s, hh, pad, border) } else { avail_h }
     let s_col_gap = s.column_gap
     let s_row_gap = s.row_gap

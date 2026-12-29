@@ -2059,3 +2059,169 @@ test "issue11 s1 silent gids empty-outline marks mirrored brackets and word cach
     assert std.f64.abs(r_waqf.width - w_waqf_uncached) < 0.001
     assert r_waqf.pos_marks
 }
+
+// Minimal synthetic Devanagari TTF with GSUB akhn (क ् ष -> क्ष) and rphf (र ् -> reph), no GDEF.
+// GIDs: 0=.notdef, 1=क(0915), 2=ष(0937), 3=्(094D, w=0), 4=ि(093F), 5=र(0930), 6=क्ष, 7=unused,
+//       8=reph(w=0), 9=space
+priv fn font_test_build_deva_ot_ttf() -> Vec<u8> {
+    let upem: u16 = 1000
+    let num_glyphs: u16 = 10
+    let advs: [u16; 10] = [500, 600, 600, 0, 250, 500, 800, 500, 0, 250]
+
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0u32)
+    head.push_u32_be(0x5F0F_3CF5u32)
+    head.push_u16_be(0u16)
+    head.push_u16_be(upem)
+    for _ in 0..16 { head.push_byte(0) }
+    head.push_u16_be(0u16); head.push_u16_be(0u16); head.push_u16_be(1000u16); head.push_u16_be(1000u16)
+    head.push_u16_be(0u16); head.push_u16_be(8u16); head.push_u16_be(2u16)
+    head.push_u16_be(1u16)
+    head.push_u16_be(0u16)
+
+    let hhea = std.bytes.Bytes.new()
+    hhea.push_u32_be(0x0001_0000u32)
+    hhea.push_u16_be(800u16); hhea.push_u16_be(65336u16); hhea.push_u16_be(0u16)
+    hhea.push_u16_be(800u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16); hhea.push_u16_be(800u16)
+    hhea.push_u16_be(1u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16)
+    for _ in 0..5 { hhea.push_u16_be(0u16) }
+    hhea.push_u16_be(num_glyphs)
+
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0000_5000u32)
+    maxp.push_u16_be(num_glyphs)
+
+    let hmtx = std.bytes.Bytes.new()
+    for i in 0u64..10u64 {
+        hmtx.push_u16_be(advs[i])
+        hmtx.push_u16_be(0u16)
+    }
+
+    let loca = std.bytes.Bytes.new()
+    for _ in 0u64..11u64 { loca.push_u32_be(0u32) }
+    let glyf = std.bytes.Bytes.new()
+    glyf.push_u32_be(0u32)
+
+    let entries: Vec<GlyphUnicodeEntry> = [
+        GlyphUnicodeEntry { gid: 9, codepoint: 0x0020 },
+        GlyphUnicodeEntry { gid: 1, codepoint: 0x0915 },
+        GlyphUnicodeEntry { gid: 5, codepoint: 0x0930 },
+        GlyphUnicodeEntry { gid: 2, codepoint: 0x0937 },
+        GlyphUnicodeEntry { gid: 4, codepoint: 0x093F },
+        GlyphUnicodeEntry { gid: 3, codepoint: 0x094D },
+    ]
+    let cmap_bytes = font_build_subset_cmap(entries.view_of())
+
+    // GSUB: empty ScriptList (all features apply), FeatureList {akhn->L0, rphf->L1}, LookupList at 40
+    let gsub = std.bytes.Bytes.new()
+    gsub.push_u32_be(0x0001_0000u32)
+    gsub.push_u16_be(10u16); gsub.push_u16_be(14u16); gsub.push_u16_be(40u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(2u16)
+    gsub.push_u32_be(font_tag(97, 107, 104, 110)); gsub.push_u16_be(14u16) // akhn
+    gsub.push_u32_be(font_tag(114, 112, 104, 102)); gsub.push_u16_be(20u16) // rphf
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    // LookupList: count=2, L0@6 (34 bytes), L1@40
+    gsub.push_u16_be(2u16); gsub.push_u16_be(6u16); gsub.push_u16_be(40u16)
+    // L0: LigatureSubst 1 + 3 + 2 -> 6
+    gsub.push_u16_be(4u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(8u16); gsub.push_u16_be(1u16); gsub.push_u16_be(14u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(4u16)
+    gsub.push_u16_be(6u16); gsub.push_u16_be(3u16); gsub.push_u16_be(3u16); gsub.push_u16_be(2u16)
+    // L1: LigatureSubst 5 + 3 -> 8
+    gsub.push_u16_be(4u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(8u16); gsub.push_u16_be(1u16); gsub.push_u16_be(14u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(5u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(4u16)
+    gsub.push_u16_be(8u16); gsub.push_u16_be(2u16); gsub.push_u16_be(3u16)
+
+    let tables: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(71, 83, 85, 66), data: gsub.into_vec() },
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap_bytes },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.into_vec() },
+    ]
+    font_assemble_sfnt(mut tables)
+}
+
+test "devanagari conjunct reph and i-matra glyphs give back their whole syllable text" {
+    let raw = font_test_build_deva_ot_ttf()
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+
+    // akhn ligature: one glyph stands for all three letters
+    let ksa = font_shape_complex_ttf(ttf, "क्ष", false)
+    assert ksa.len() == 1
+    assert ksa[0].orig_gid == 6u16
+    assert ksa[0].to_uni_cp == MULTI_SRC_CP && ksa[0].src_mask == 7u32
+
+    // Reordered i-matra: the first glyph (ि) stands for "कि", the consonant gives no text
+    let ki = font_shape_complex_ttf(ttf, "कि", false)
+    assert ki.len() == 2
+    assert ki[0].orig_gid == 4u16 && ki[1].orig_gid == 1u16
+    assert ki[0].to_uni_cp == MULTI_SRC_CP && ki[0].src_mask == 3u32
+    assert ki[1].to_uni_cp == 0u32
+
+    // Reph (र ् -> one glyph drawn after the base): the base glyph stands for "र्क"
+    let rk = font_shape_complex_ttf(ttf, "र्क", false)
+    assert rk.len() == 2
+    assert rk[0].orig_gid == 1u16 && rk[1].orig_gid == 8u16
+    assert rk[0].to_uni_cp == MULTI_SRC_CP && rk[0].src_mask == 7u32
+    assert rk[1].to_uni_cp == 0u32
+
+    // In-order glyphs keep one letter each
+    let plain = font_shape_complex_ttf(ttf, "कष", false)
+    assert plain.len() == 2 && plain[0].to_uni_cp == 0x0915u32 && plain[1].to_uni_cp == 0x0937u32
+
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput { family: "DevaS1", weight: 400, style: FontStyle.Normal, data: move raw })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let text = "क्ष कि र्क क्‍ष"
+    let w = reg.measure_text_mut(fid, text, 10.0, 0.0)
+    let run = reg.shape_run(fid, text, 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert std.f64.abs(run.width - w) < 0.001 // widths unchanged by text attribution
+    let res = reg.finalize_resources()
+    assert res.len() == 1
+    let cmap = res[0].to_unicode_cmap
+    assert cmap.contains("<0915094D0937>") // क्ष
+    assert cmap.contains("<0915093F>")     // कि on the i-matra glyph
+    assert cmap.contains("<0930094D0915>") // र्क on the base glyph
+    assert cmap.contains("<094D200D>")     // ZWJ stays in the text (क ्‍ ष: no ligature)
+    assert !cmap.contains("<093F>\n")      // the i-matra alone never gives text out of order
+}
+
+test "multi-letter to-unicode strings and mark text adjacent under letter-spacing" {
+    let strs: Vec<str> = ["क्ष", "a😀"]
+    let cmap = build_to_unicode_cmap_strs([
+        GlyphUnicodeEntry { gid: 3u16, codepoint: MULTI_STR_FLAG | 0u32 },
+        GlyphUnicodeEntry { gid: 4u16, codepoint: MULTI_STR_FLAG | 1u32 },
+        GlyphUnicodeEntry { gid: 5u16, codepoint: 0x0041u32 },
+    ], strs.view_of())
+    assert cmap.contains("<0003> <0915094D0937>")
+    assert cmap.contains("<0004> <0061D83DDE00>")
+    assert cmap.contains("<0005> <0041>")
+    // Interned strings never reach the font's own cmap table
+    assert !font_is_multi_str_cp(0x0915u32) && font_is_multi_str_cp(MULTI_STR_FLAG | 7u32)
+    assert !font_is_multi_str_cp(LIGA_PAIR_FLAG | (102u32 << 15) | 116u32)
+
+    // Letter-spacing: the zero-width text glyph of a combining mark sits at the end of its base
+    // (pen pulled back before it), so extraction keeps "Á" together instead of "A ́".
+    let raw = font_test_build_custom_ttf("MarkLS", "MarkLS", 1000u16, false, 400u16, false, false, 8u16)
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput { family: "MarkLS", weight: 400, style: FontStyle.Normal, data: move raw })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let run = reg.shape_run(fid, "A\u{301}V", 10.0, Color.black(), 0.0, 0.0, 2.0, 0.0)
+    assert run.gids.len() == 3
+    assert run.kerns.len() == 3
+    assert run.kerns[0] < 0.0  // after A: back by the letter-spacing
+    assert run.kerns[1] == 0.0 // after the mark: nothing
+}

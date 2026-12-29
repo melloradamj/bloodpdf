@@ -4885,3 +4885,173 @@ test "layout shrink-to-fit width counts text-indent and floats among the inline 
     assert lt_approx(wa, wb + 30.0, 0.2)
     assert lt_approx(lt_must_id(lo, "d").rect.w, wb + 40.0, 0.2)
 }
+
+// Glyphs: 0 .notdef (500), 1 'A' (600), 2 space (250), 3 'V' (500), upem 1000; kern pairs
+// 'A' + space = -50 and space + 'V' = -30.
+priv fn lt_build_space_kern_ttf() -> Vec<u8> {
+    let num_glyphs: u16 = 4
+    let advs: [u16; 4] = [500, 600, 250, 500]
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0u32)
+    head.push_u32_be(0x5F0F_3CF5u32)
+    head.push_u16_be(0u16)
+    head.push_u16_be(1000u16)
+    for _ in 0..16 { head.push_byte(0) }
+    head.push_u16_be(0u16); head.push_u16_be(0u16); head.push_u16_be(1000u16); head.push_u16_be(1000u16)
+    head.push_u16_be(0u16); head.push_u16_be(8u16); head.push_u16_be(2u16)
+    head.push_u16_be(1u16)
+    head.push_u16_be(0u16)
+    let hhea = std.bytes.Bytes.new()
+    hhea.push_u32_be(0x0001_0000u32)
+    hhea.push_u16_be(800u16); hhea.push_u16_be(65336u16); hhea.push_u16_be(0u16)
+    hhea.push_u16_be(700u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16); hhea.push_u16_be(700u16)
+    hhea.push_u16_be(1u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16)
+    for _ in 0..5 { hhea.push_u16_be(0u16) }
+    hhea.push_u16_be(num_glyphs)
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0000_5000u32)
+    maxp.push_u16_be(num_glyphs)
+    let hmtx = std.bytes.Bytes.new()
+    for i in 0u64..4u64 {
+        hmtx.push_u16_be(advs[i])
+        hmtx.push_u16_be(0u16)
+    }
+    let loca = std.bytes.Bytes.new()
+    for _ in 0u64..5u64 { loca.push_u32_be(0u32) }
+    let glyf = std.bytes.Bytes.new()
+    glyf.push_u32_be(0u32)
+    let entries: Vec<GlyphUnicodeEntry> = [
+        GlyphUnicodeEntry { gid: 2, codepoint: 0x20 },
+        GlyphUnicodeEntry { gid: 1, codepoint: 0x41 },
+        GlyphUnicodeEntry { gid: 3, codepoint: 0x56 },
+    ]
+    let cmap_bytes = font_build_subset_cmap(entries.view_of())
+    let kern = std.bytes.Bytes.new()
+    kern.push_u16_be(0u16); kern.push_u16_be(1u16) // version 0, 1 subtable
+    kern.push_u16_be(0u16); kern.push_u16_be(26u16); kern.push_u16_be(1u16) // format 0, 14 + 2 * 6 bytes, horizontal
+    kern.push_u16_be(2u16); kern.push_u16_be(12u16); kern.push_u16_be(1u16); kern.push_u16_be(0u16)
+    kern.push_u16_be(1u16); kern.push_u16_be(2u16); kern.push_u16_be(0xFFCEu16) // 'A' + space: -50
+    kern.push_u16_be(2u16); kern.push_u16_be(3u16); kern.push_u16_be(0xFFE2u16) // space + 'V': -30
+    let tables: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap_bytes },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.into_vec() },
+        FontOutTable { tag: font_tag(107, 101, 114, 110), data: kern.into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.into_vec() },
+    ]
+    font_assemble_sfnt(mut tables)
+}
+
+priv fn lt_layout_with_font(html: str, family: str, data: Vec<u8>) -> LayoutOutput {
+    let dom = parse_html(html)
+    let (sh, _ord) = parse_stylesheet_with_order_vp(dom.styles[0], 1000u32, 400.0, 600.0)
+    let sheets: Vec<Stylesheet> = [move sh]
+    let styled = compute_styles(dom, merge_stylesheets(sheets), 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: family.clone(), weight: 400, style: FontStyle.Normal, data: data.clone() })?
+    } catch { PdfError { .. } => { assert false } }
+    layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+}
+
+// The glyph count of a box's text, line by line (runs on one baseline added up)
+priv fn lt_line_glyphs_into(b: LayoutBox, lo: LayoutOutput, mut ys: Vec<f64>, mut out: Vec<u64>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        let r = lo.run_pool.materialize(rs + ri)
+        let found: Option<u64> = for i in 0..ys.len() {
+            if std.f64.abs(ys[i] - r.y) < 0.5 { break Option.Some(i) }
+        } else { Option.None }
+        match found {
+            .Some(i) => out[i] = out[i] + r.gids.len()
+            .None => {
+                ys.push(r.y)
+                out.push(r.gids.len())
+            }
+        }
+    }
+    for i in 0..b.children.len() {
+        lt_line_glyphs_into(b.children[i], lo, mut ys, mut out)
+    }
+}
+
+priv fn lt_line_glyphs(lo: LayoutOutput, id: str) -> Vec<u64> {
+    let ys: Vec<f64> = []
+    let out: Vec<u64> = []
+    lt_line_glyphs_into(lt_must_id(lo, id), lo, mut ys, mut out)
+    out
+}
+
+test "layout line fits when its width rounded up to 1/64 px is within the room plus 1/64 px like Blink" {
+    // "VV VV" is 5 x 1024 units of a 2048-unit em at 16px: exactly 40px. Blink fits it in a
+    // 39.984375px box (AvailableWidthToFit adds one LayoutUnit), 0.0117pt short of its width
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Upem2048; font-size: 12pt; }
+      #d { width: 39.984375px; }
+      #e { width: 39.96875px; }
+    </style></head><body><div id="d">VV VV</div><div id="e">VV VV</div></body></html>
+    """
+    let lo = lt_layout_with_font(html, "Upem2048", font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8))
+    assert lt_line_glyphs(lo, "d").len() == 1u64
+    assert lt_line_glyphs(lo, "e").len() == 2u64
+}
+
+test "layout words kern with the space between them like a HarfBuzz run" {
+    // "AA VV" is 2450 units unkerned, 2370 with kern('A', space) and kern(space, 'V'): at 12pt it
+    // fits a 2400-unit (28.8pt) box only kerned, as Chrome lays it out ("VV AA" has no kerning)
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: SpKern; font-size: 12pt; }
+      #d { width: 38.4px; }
+      #e { width: 37.8px; }
+    </style></head><body><div id="d">AA VV AA VV</div><div id="e">AA VV AA VV</div></body></html>
+    """
+    let lo = lt_layout_with_font(html, "SpKern", lt_build_space_kern_ttf())
+    let d = lt_line_glyphs(lo, "d")
+    assert d.len() == 2u64
+    assert d[0] == 5u64 && d[1] == 5u64
+    assert lt_line_glyphs(lo, "e").len() == 4u64
+}
+
+test "layout white-space break-spaces moves the word when the space after it does not fit" {
+    // 16px VV = 16px, space 8px: "VV VV " is 48px, more than 44px, and break-spaces breaks only
+    // after a space, so the second VV goes to the next line (Chrome), not the space alone
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Upem2048; font-size: 12pt; }
+      #d { width: 44px; white-space: break-spaces; }
+    </style></head><body><div id="d">VV VV VV</div></body></html>
+    """
+    let lo = lt_layout_with_font(html, "Upem2048", font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8))
+    let lines = lt_line_glyphs(lo, "d")
+    assert lines.len() == 2u64
+    // "VV " then "VV VV" (not "VV VV" then " VV")
+    assert lines[0] <= 3u64
+    assert lines[1] == 5u64
+}
+
+test "layout justified line with space kerning ends at the right edge" {
+    // the line "AA VV" is drawn word by word: "VV" must start where the kerned measure puts it
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: SpKern; font-size: 12pt; }
+      #d { width: 38.4px; text-align: justify; }
+    </style></head><body><div id="d">AA VV AA VV</div></body></html>
+    """
+    let lo = lt_layout_with_font(html, "SpKern", lt_build_space_kern_ttf())
+    let runs: Vec<TextRun> = []
+    lt_all_runs(lt_must_id(lo, "d"), lo, mut runs)
+    assert !runs.is_empty()
+    let y0 = runs[0].y
+    let right = 0.0
+    for r in runs {
+        if std.f64.abs(r.y - y0) < 0.5 { right = std.f64.max(right, r.x + r.width) }
+    }
+    assert lt_approx(right, 28.8, 0.01)
+}

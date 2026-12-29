@@ -1621,6 +1621,14 @@ priv fn text_is_break_after(cp: u32) -> bool {
     cp == 45 || cp == 47 || cp == 0x2010 || cp == 0x2013 || cp == 0x2014 // '-', '/', hyphen, en/em-dash
 }
 
+// Whether content `w` pt wide fits on a line with `avail` pt of room, as Blink's line breaker
+// decides it: the content's width is rounded up to a LayoutUnit (1/64 CSS px), the room is a
+// LayoutUnit too (truncated), and NGLineBreaker::AvailableWidthToFit adds one LayoutUnit to it.
+pub fn text_line_fits(w: f64, avail: f64) -> bool {
+    let lu_per_pt: f64 = 256.0 / 3.0 // 64 per px, 4/3 px per pt
+    std.f64.ceil(w * lu_per_pt - 1.0e-6) <= std.f64.floor(avail * lu_per_pt + 1.0e-6) + 1.0
+}
+
 priv fn text_emit_line(
     reg: FontRegistry,
     font_id: u32,
@@ -1750,7 +1758,7 @@ priv fn text_wrap_paragraph(
                     if hyphen_w < 0.0 {
                         hyphen_w = reg.measure_codepoint(font_id, 45u32, font_size) + style.letter_spacing
                     }
-                    if cur_w + hyphen_w <= avail + 0.001 || last_break_pos == line_start {
+                    if text_line_fits(cur_w + hyphen_w, avail) || last_break_pos == line_start {
                         last_break_pos = i + 1
                         last_break_is_shy = true
                     }
@@ -1778,7 +1786,7 @@ priv fn text_wrap_paragraph(
                 step += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, style.letter_spacing == 0.0)
             }
 
-            if cur_w + step > avail + 0.001 && prev_cp != 0u32 {
+            if !text_line_fits(cur_w + step, avail) && prev_cp != 0u32 {
                 if cp == 32u32 && !preserve_ws {
                     break
                 }

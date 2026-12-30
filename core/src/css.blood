@@ -6304,7 +6304,7 @@ priv fn css_prop_is_inherited(prop: str) -> bool {
     packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;list-style-image;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;font-variant-numeric;font-feature-settings;text-underline-offset;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;list-style-image;text-underline-offset;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;list-style-image;text-underline-offset;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;"
 
 priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_parent: bool, prop: str) -> bool {
     let pid = packed_str_idx(CSS_COPY_PROPS, prop)
@@ -6374,6 +6374,20 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         60 => { dst.font_feat_on = src.font_feat_on; dst.font_feat_off = src.font_feat_off }
         61 => dst.list_style_image_url = src.list_style_image_url.clone()
         62 => dst.text_underline_offset = src.text_underline_offset
+        // `text-decoration: inherit` (Tailwind's preflight on <a>) takes the parent's own lines,
+        // dropping the UA underline when the parent has none.
+        63 => {
+            dst.text_underline = src.text_underline
+            dst.text_line_through = src.text_line_through
+            dst.text_overline = src.text_overline
+            dst.text_decoration_color = src.text_decoration_color
+            dst.text_decoration_style = src.text_decoration_style
+            dst.text_decoration_thickness = src.text_decoration_thickness
+        }
+        64 => { dst.text_underline = src.text_underline; dst.text_line_through = src.text_line_through; dst.text_overline = src.text_overline }
+        65 => dst.text_decoration_color = src.text_decoration_color
+        66 => dst.text_decoration_style = src.text_decoration_style
+        67 => dst.text_decoration_thickness = src.text_decoration_thickness
         _ => return false
     }
     true

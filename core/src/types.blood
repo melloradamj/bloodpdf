@@ -1446,6 +1446,9 @@ pub struct ComputedStyle {
     pub list_style_inside: bool
     // Marker text for `list-style-type: "<string>"` (list_style_type == StringMarker)
     pub list_style_string: str
+    // list-style-image: the picture URL (a data: URI or a `bloodpdf://name` registered image), or
+    // "" for none; when it gives a picture the marker is that picture instead of list_style_type's
+    pub list_style_image_url: str
     // Style id (in the StylePool) of the element's ::marker, or 0 when no ::marker rule matched
     pub marker_sid: u32
     // Style ids of the element's ::first-letter and ::first-line (0: no rule matched). The
@@ -1619,6 +1622,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         list_style_type: ListStyleType.Disc
         list_style_inside: false
         list_style_string: ""
+        list_style_image_url: ""
         marker_sid: 0
         quotes: []
         quotes_none: false
@@ -2062,6 +2066,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.overflow_wrap_break != b.overflow_wrap_break
         || a.list_style_type != b.list_style_type || a.list_style_inside != b.list_style_inside
         || a.list_style_string != b.list_style_string || a.marker_sid != b.marker_sid
+        || a.list_style_image_url != b.list_style_image_url
         || a.first_letter_sid != b.first_letter_sid || a.first_line_sid != b.first_line_sid
         || a.quotes_none != b.quotes_none || a.text_align_legacy != b.text_align_legacy
         || !str_vec_eq(a.quotes.view_of(), b.quotes.view_of())

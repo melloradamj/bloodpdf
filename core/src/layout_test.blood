@@ -3966,6 +3966,63 @@ test "layout rtl list indents on the right and puts outside markers right of the
     assert lt_approx(dd.rect.x + dd.rect.w, 270.0, 0.2)
 }
 
+// Rect of a box's first picture drawn with its vector commands (a list-style-image marker)
+priv fn lt_first_svg_image(b: LayoutBox, lo: LayoutOutput) -> Option<Rect> {
+    if b.extra_id == BOX_EXTRA_NONE || b.extra_id.to_u64() >= lo.extras.len() {
+        return .None
+    }
+    let cmds = lo.extras[b.extra_id.to_u64()].svg_commands
+    for i in 0..cmds.len() {
+        if cmds[i] is DrawCommand.DrawImage { rect, .. } {
+            return .Some(rect)
+        }
+    }
+    .None
+}
+
+test "layout list-style-image marker is the picture 7px before the content on a first line tall enough" {
+    let pic = lt_make_rgb_png_data_uri(40u32, 30u32)
+    let html = "<html><head><style>body{margin:0;font-family:Helvetica,sans-serif;font-size:12px}ul{margin:0;padding:0 0 0 40px}#out{list-style-image:url($pic)}#ins{list-style:url($pic) square inside}#pul{list-style-image:url($pic)}</style></head><body><ul id=\"out\"><li id=\"o1\">Big</li><li id=\"o2\">Two</li></ul><ul id=\"ins\"><li id=\"i1\">Inside</li></ul><ul id=\"pul\"><li id=\"p1\"><p style=\"margin:0\"><span>In p</span></p></li></ul></body></html>"
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Outside: 40x30px = 30x22.5pt, its end 7px (5.25pt) before the content box
+    let o1 = lt_must_id(lo, "o1")
+    let cr = box_content_rect(o1, lo.edge_pool, lo.extras.view_of())
+    let .Some(r) = lt_first_svg_image(o1, lo) else {
+        assert false
+        return
+    }
+    assert lt_approx(r.x, -35.25, 0.01) && lt_approx(r.w, 30.0, 0.01) && lt_approx(r.h, 22.5, 0.01)
+    // Its bottom is on the first line's baseline, which the picture pushed down to 22.5pt
+    let runs: Vec<TextRun> = []
+    lt_all_runs(o1, lo, mut runs)
+    assert !runs.is_empty()
+    assert lt_approx(runs[0].y - cr.y, 22.5, 0.3)
+    assert lt_approx(cr.y + r.y + r.h, runs[0].y, 0.3)
+    assert o1.rect.h > 22.5
+    let o2 = lt_must_id(lo, "o2")
+    assert lt_first_svg_image(o2, lo).is_some()
+    assert o2.rect.y >= o1.rect.y + o1.rect.h - 0.01
+    // Inside: the picture starts the first line and the text follows 7px after it
+    let i1 = lt_must_id(lo, "i1")
+    let icr = box_content_rect(i1, lo.edge_pool, lo.extras.view_of())
+    let .Some(ir) = lt_first_svg_image(i1, lo) else {
+        assert false
+        return
+    }
+    assert lt_approx(ir.x, 0.0, 0.01)
+    let iruns: Vec<TextRun> = []
+    lt_all_runs(i1, lo, mut iruns)
+    assert !iruns.is_empty()
+    assert lt_approx(iruns[0].x, icr.x + 35.25, 0.3)
+    // An item starting with a <p>: the picture stands on the paragraph's first line
+    let p1 = lt_must_id(lo, "p1")
+    let pcr = box_content_rect(p1, lo.edge_pool, lo.extras.view_of())
+    let pruns: Vec<TextRun> = []
+    lt_all_runs(p1, lo, mut pruns)
+    assert !pruns.is_empty()
+    assert lt_approx(pruns[0].y - pcr.y, 22.5, 0.3)
+}
+
 test "layout list inside marker reserves first line space in ltr and rtl" {
     let html = """
     <html><head><style>

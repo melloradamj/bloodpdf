@@ -1690,18 +1690,47 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
     c.named.len().to_i32()
 }
 
-pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<DecodedImage> {
+// The name in a `bloodpdf://name` image reference (scheme in any case, outer spaces ignored).
+pub fn registered_image_ref_name(src: str) -> Option<str> {
+    let (ta, tb) = img_trim_bounds(src)
+    if tb - ta < 11u64 || img_ascii_lower_str(src[ta..(ta + 11u64)]) != "bloodpdf://" {
+        return .None
+    }
+    let name: view str = src[(ta + 11u64)..tb]
+    .Some(name.trim().clone())
+}
+
+// Index in `c.named` of the registered image `src` names: `bloodpdf://name`, or the bare name.
+pub fn ImageCache.named_index(c: ImageCache, src: str) -> Option<u64> {
     if c.named.is_empty() {
         return .None
     }
     let (ta, tb) = img_trim_bounds(src)
-    let t: view str = src[ta..tb]
-    let has_pfx = t.starts_with("bloodpdf://")
-    let key: view str = if has_pfx { t[11..t.len()] } else { t[0..t.len()] }
+    if tb - ta > 4096u64 {
+        return .None
+    }
+    let key = registered_image_ref_name(src) ?? src[ta..tb].clone()
     for i in 0..c.named.len() {
         if c.named[i].name == key {
-            return .Some(img_clone_with_id(c.named[i].image, id))
+            return .Some(i)
         }
+    }
+    .None
+}
+
+// Image-cache key shared by every reference to the registered image `src` names (so `<img>` and
+// CSS uses of one picture embed it once), or None when `src` names no registered image.
+pub fn ImageCache.named_key(c: ImageCache, src: str) -> Option<str> {
+    if c.named_index(src) is .Some(i) {
+        let n = c.named[i].name.clone()
+        return .Some("\u{1}reg:$n")
+    }
+    .None
+}
+
+pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<DecodedImage> {
+    if c.named_index(src) is .Some(i) {
+        return .Some(img_clone_with_id(c.named[i].image, id))
     }
     .None
 }

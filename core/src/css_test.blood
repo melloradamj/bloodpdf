@@ -2935,3 +2935,19 @@ test "css translate rotate and scale properties come before transform" {
     let e = css_test_sty(st, tree, "e")
     assert e.transforms.len() == 1 && e.transform_3d == TF3D_Z_MOVE
 }
+
+test "css var() with an empty fallback is empty" {
+    let html = """
+        <html><head><style>
+        #a { --tw-skew-x: skewX(10deg); --tw-rotate-x: initial; transform: var(--tw-rotate-x,) var(--tw-rotate-y,) var(--tw-skew-x,) }
+        #b { margin-left: var(--none) 8px }
+        </style></head><body><div id="a">a</div><div id="b">b</div></body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.transforms.len() == 1
+    assert a.transforms[0] is TransformOp.SkewX { .. }
+    // With no fallback an unset variable still makes the declaration invalid.
+    assert css_test_approx(css_test_sty(st, tree, "b").margin_left.value, 0.0)
+}

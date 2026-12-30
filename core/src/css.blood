@@ -2239,7 +2239,7 @@ priv fn css_resolve_var_core(
                 }
                 // Cycle detection via visited set (CSS Custom Properties Level 1 §3)
                 if visited.contains(var_name.clone()) {
-                    if !fallback.is_empty() {
+                    if comma_pos.is_some() {
                         if css_resolve_var_core(fallback, flat_kv, nodes, node_id, node_props, visited, depth + 1) is .Some(fb) {
                             out.push_str(fb)
                             i = j + 1
@@ -2262,7 +2262,9 @@ priv fn css_resolve_var_core(
                 }
                 if resolved_opt is .Some(val) {
                     out.push_str(val)
-                } else if !fallback.is_empty() {
+                } else if comma_pos.is_some() {
+                    // `var(--x,)`: an empty fallback is a valid one (Tailwind v4 writes
+                    // `transform: var(--tw-rotate-x,) var(--tw-skew-x,) ...`).
                     if css_resolve_var_core(fallback, flat_kv, nodes, node_id, node_props, visited, depth + 1) is .Some(fb) {
                         out.push_str(fb)
                     } else {

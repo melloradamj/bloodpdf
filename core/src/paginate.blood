@@ -2081,6 +2081,29 @@ priv fn box_set_height_overflowed(b: LayoutBox, style_pool: StylePool, edge_pool
     false
 }
 
+// The in-flow children of a box that clips at `clip_y` (layout y) without what is past it: a
+// child that starts there or below is left out, and one without content that crosses it is cut
+// there (as a slice, without its block-end edges, which are not seen either).
+priv fn clip_children_at(mut p: Paginator, move children: Vec<LayoutBox>, clip_y: f64) -> Vec<LayoutBox> {
+    let out: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(children.len())
+    for c in move children {
+        let cpos = p.style_pool.styles[c.style_id.to_u64()].position
+        if cpos == Position.Absolute || cpos == Position.Fixed {
+            out.push(move c)
+            continue
+        }
+        if c.rect.y >= clip_y - 0.01 && c.rect.h > 0.0 {
+            continue
+        }
+        let cc = move c
+        if cc.rect.y + cc.rect.h > clip_y + FRAG_EPS && cc.children.is_empty() && cc.run_len == 0u16 && !is_atomic_kind(cc.kind) {
+            set_box_slice_edges(mut p, mut cc, true, false, clip_y - cc.rect.y)
+        }
+        out.push(move cc)
+    }
+    out
+}
+
 // A paragraph item whose lines all fit in `avail` but not its block-end padding and border:
 // Chrome breaks it before its last line (which keeps those with it), even against orphans,
 // rather than move the row (measured in grid and wrapping flex rows).
@@ -3246,9 +3269,19 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let fixed_size = false
     let border_bottom = 0.0
     let first_piece_h = 0.0
+    // A box that clips its overflow (overflow: hidden) to a set height its content passes: what
+    // passes its clip edge is not seen, so it does not run on to the next pages; the box ends
+    // where its height does (Chrome).
+    let clip_end: Option<f64> = .None
     if slot is .Some(box) {
         fill_driven = box_is_fill_driven(box, p.style_pool, p.edge_pool, p.extras.view_of())
         fixed_size = box_has_fixed_block_size(box, p.style_pool, p.edge_pool, p.extras.view_of())
+        if p.style_pool.styles[box.style_id.to_u64()].overflow == Overflow.Hidden
+            && box_set_height_overflowed(box, p.style_pool, p.edge_pool, p.extras.view_of())
+        {
+            clip_end = .Some(box.rect.y + box.rect.h - p.edge_pool.edges[box.edges_id.to_u64()].border.bottom)
+            fixed_size = true
+        }
         border_bottom = p.edge_pool.edges[box.edges_id.to_u64()].border.bottom
         frame_own_h = box.rect.h
         if !p.page_is_empty {
@@ -3263,6 +3296,9 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let (info, children) = extract_block_container_info(mut p, mut slot)
     if !info.valid {
         return false
+    }
+    if clip_end is .Some(ce) {
+        children = clip_children_at(mut p, move children, ce)
     }
     if ((info.top_inset > 0.0 && info.top_inset > p.remaining_h()) || own_line_need > p.remaining_h() + FRAG_EPS)
         && !p.page_is_empty

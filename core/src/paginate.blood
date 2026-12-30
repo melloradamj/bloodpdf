@@ -6422,8 +6422,6 @@ priv enum PaintTask {
         border_left: BorderSide
         outline: OutlineSide
         outline_offset: f64
-        // a fieldset's legend gap in its top border (zero: none)
-        notch: Rect
     }
 }
 
@@ -6850,18 +6848,35 @@ priv fn run_paint_stack(
 
                 let is_table_box = b.kind == BoxKind.Table
                 let exit_rect = if is_collapsed_cell { b.rect } else { deco_r }
+                // A fieldset with a legend: its border is drawn now (before its children), with
+                // the legend's gap cut out of the top border
                 let lx1 = style_pool.styles[sid].legend_x1.to_f64()
-                let notch = if lx1 > 0.0 {
+                if lx1 > 0.0 && deco_visible && deco_r.w > 0.0 && deco_r.h > 0.0 {
                     let lx0 = style_pool.styles[sid].legend_x0.to_f64()
-                    Rect { x: paint_r.x + lx0, y: paint_r.y - 1.0, w: lx1 - lx0, h: legend_off + style_pool.styles[sid].border_top.width + 2.0 }
-                } else {
-                    Rect.zero()
+                    let r = deco_r
+                    let ny1 = r.y + style_pool.styles[sid].border_top.width + 1.0
+                    let ops: Vec<PathOp> = [
+                        PathOp.MoveTo { x: r.x - 1.0, y: paint_r.y - 1.0 }
+                        PathOp.LineTo { x: r.x + r.w + 1.0, y: paint_r.y - 1.0 }
+                        PathOp.LineTo { x: r.x + r.w + 1.0, y: r.y + r.h + 1.0 }
+                        PathOp.LineTo { x: r.x - 1.0, y: r.y + r.h + 1.0 }
+                        PathOp.Close
+                        PathOp.MoveTo { x: paint_r.x + lx0, y: paint_r.y - 1.0 }
+                        PathOp.LineTo { x: paint_r.x + lx1, y: paint_r.y - 1.0 }
+                        PathOp.LineTo { x: paint_r.x + lx1, y: ny1 }
+                        PathOp.LineTo { x: paint_r.x + lx0, y: ny1 }
+                        PathOp.Close
+                    ]
+                    cmds.push(DrawCommand.SaveState)
+                    cmds.push(DrawCommand.ClipPath { ops, fill_rule: FillRule.EvenOdd })
+                    paint_borders_sides(mut cmds, r, deco_radii, style_pool.styles[sid].border_top, style_pool.styles[sid].border_right, style_pool.styles[sid].border_bottom, style_pool.styles[sid].border_left)
+                    cmds.push(DrawCommand.RestoreState)
                 }
+                let own_border = lx1 <= 0.0
                 let kids = std.mem.take(mut b.children)
                 stack.push(PaintTask.Exit {
                     rect: exit_rect
                     radii: deco_radii
-                    notch
                     visible: deco_visible
                     clip_overflow
                     pushed_clip_path
@@ -6869,10 +6884,10 @@ priv fn run_paint_stack(
                     pushed_opacity
                     is_collapsed_cell
                     is_table_box
-                    border_top: style_pool.styles[sid].border_top
-                    border_right: if frag_open_r { BorderSide.none() } else { style_pool.styles[sid].border_right }
-                    border_bottom: style_pool.styles[sid].border_bottom
-                    border_left: if frag_open_l { BorderSide.none() } else { style_pool.styles[sid].border_left }
+                    border_top: if own_border { style_pool.styles[sid].border_top } else { BorderSide.none() }
+                    border_right: if frag_open_r || !own_border { BorderSide.none() } else { style_pool.styles[sid].border_right }
+                    border_bottom: if own_border { style_pool.styles[sid].border_bottom } else { BorderSide.none() }
+                    border_left: if frag_open_l || !own_border { BorderSide.none() } else { style_pool.styles[sid].border_left }
                     outline: style_pool.styles[sid].outline
                     outline_offset: style_pool.styles[sid].outline_offset
                 })
@@ -6895,7 +6910,6 @@ priv fn run_paint_stack(
                 border_left,
                 outline,
                 outline_offset,
-                notch,
             } => {
                 if !clip_stack.is_empty() {
                     clip_stack.truncate(clip_stack.len() - 1u64)
@@ -6909,23 +6923,6 @@ priv fn run_paint_stack(
                         // them even around a `visibility: hidden` cell (but not when the table
                         // itself is hidden, checked when the table exits below).
                         deferred_collapsed.push((rect, border_top, border_right, border_bottom, border_left))
-                    } else if visible && notch.w > 0.0 {
-                        cmds.push(DrawCommand.SaveState)
-                        let ops: Vec<PathOp> = [
-                            PathOp.MoveTo { x: rect.x - 1.0, y: rect.y - 1.0 }
-                            PathOp.LineTo { x: rect.x + rect.w + 1.0, y: rect.y - 1.0 }
-                            PathOp.LineTo { x: rect.x + rect.w + 1.0, y: rect.y + rect.h + 1.0 }
-                            PathOp.LineTo { x: rect.x - 1.0, y: rect.y + rect.h + 1.0 }
-                            PathOp.Close
-                            PathOp.MoveTo { x: notch.x, y: notch.y }
-                            PathOp.LineTo { x: notch.x + notch.w, y: notch.y }
-                            PathOp.LineTo { x: notch.x + notch.w, y: notch.y + notch.h }
-                            PathOp.LineTo { x: notch.x, y: notch.y + notch.h }
-                            PathOp.Close
-                        ]
-                        cmds.push(DrawCommand.ClipPath { ops, fill_rule: FillRule.EvenOdd })
-                        paint_borders_sides(mut cmds, rect, radii, border_top, border_right, border_bottom, border_left)
-                        cmds.push(DrawCommand.RestoreState)
                     } else if visible {
                         paint_borders_sides(mut cmds, rect, radii, border_top, border_right, border_bottom, border_left)
                     }

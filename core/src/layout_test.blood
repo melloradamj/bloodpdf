@@ -6239,3 +6239,28 @@ test "form controls: number field width and a percentage-wide input in an auto t
     assert lt_approx(lt_must_id(lo, "mm").rect.w, (53.0 + 15.0 + 8.0) * 0.75, 0.01)
     assert lt_approx(lt_must_id(lo, "p").rect.w, 173.0 * 0.75, 0.01)
 }
+
+// Flex items and grid items: a control takes the size the container gives it (flex-grow, a
+// stretched cross size, a grid area) and lays its text and art out in that box.
+test "form controls: flexed and stretched controls fill the box their container gives them" {
+    let html = """
+    <html><head><style>body { margin: 0; font-family: Helvetica } input, button { font-family: Helvetica }</style></head><body>
+      <div style="display: flex; width: 300pt"><input id="i" value="v" style="flex: 1"><button id="b" style="padding: 10px">Go</button></div>
+      <div style="display: grid; grid-template-columns: 100pt 200pt; grid-template-rows: 40pt"><span>x</span><input id="g"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let i = lt_must_id(lo, "i")
+    let b = lt_must_id(lo, "b")
+    assert lt_approx(i.rect.w + b.rect.w, 300.0, 0.01)
+    // stretched to the button's height, its value centred in it and its art filling it
+    assert lt_approx(i.rect.h, b.rect.h, 0.01)
+    let ir = lt_runs(i, lo)
+    assert lt_approx(ir[0].y - i.rect.y, 2.25 + (i.rect.h - 4.5 - 12.0) * 0.5 + (12.0 - 7.18 - 2.07) * 0.5 + 7.18, 0.01)
+    let fill_h: f64 = for c in lt_svg_cmds(lo, i) {
+        if c is DrawCommand.FillRect { rect, .. } { break rect.h }
+    } else { 0.0 }
+    assert lt_approx(fill_h, std.f64.floor(i.rect.h / 0.75 + 0.5) * 0.75 - 0.75, 0.01)
+    let g = lt_must_id(lo, "g")
+    assert lt_approx(g.rect.w, 200.0, 0.01) && lt_approx(g.rect.h, 40.0, 0.01)
+}

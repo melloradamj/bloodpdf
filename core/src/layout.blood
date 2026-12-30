@@ -3597,6 +3597,22 @@ priv fn layout_form_control(
     avail_h: f64,
     inherited_href: str,
 ) -> LayoutBox {
+    layout_form_control_sized(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, .None, .None)
+}
+
+// A form control whose border box a flex or grid container sizes (`forced_w` / `forced_h`, pt):
+// flexed or stretched controls lay out their text and art in that box (a stretched checkbox or
+// radio draws its square centred in it, NativeThemeBase::PaintCheckboxRadioCommon).
+priv fn layout_form_control_sized(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    avail_w: f64,
+    avail_h: f64,
+    inherited_href: str,
+    forced_w: Option<f64>,
+    forced_h: Option<f64>,
+) -> LayoutBox {
     let tag = state.dom.node_tag(node_id)
     let kind = fc_kind(state.dom, node_id, tag)
     let sid = state.styled.node_style_id(node_id)
@@ -3610,7 +3626,9 @@ priv fn layout_form_control(
     let desc = -fonts.descent_pt(font_id, fs)
     let disabled = form_control_disabled(state.dom, node_id)
     let (icw, ich) = fc_intrinsic_content(state, fonts, node_id, kind, s)
-    let (bw0, bh0) = fc_box_size(s, pad, border, avail_w, avail_h, icw, ich)
+    let (bw_n, bh_n) = fc_box_size(s, pad, border, avail_w, avail_h, icw, ich)
+    let bw0 = if forced_w is .Some(fw) { std.f64.max(fw, pad.left + pad.right + border.left + border.right) } else { bw_n }
+    let bh0 = if forced_h is .Some(fh) { std.f64.max(fh, pad.top + pad.bottom + border.top + border.bottom) } else { bh_n }
     // Blink paints the art in the pixel-snapped box
     let bw = fc_round_px(bw0) * FC_PX
     let bh = fc_round_px(bh0) * FC_PX
@@ -4072,6 +4090,16 @@ priv fn fc_select_box(
     fc_attach_art(mut state, mut b, cx, cy, move cmds)
     state.fc_baseline = base
     b
+}
+
+// A form control a flex or grid container stretched (stretch_box_height only changed its box):
+// laid out again in the stretched box, where it was.
+priv fn restretch_form_control(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox, node_id: u32, avail_h: f64) -> () {
+    let x = b.rect.x
+    let y = b.rect.y
+    let nb = layout_form_control_sized(mut state, mut fonts, node_id, b.rect.w, avail_h, "", .Some(b.rect.w), .Some(b.rect.h))
+    shift_box_tree(mut state, mut nb, x - nb.rect.x, y - nb.rect.y)
+    b = nb
 }
 
 // A <button> element (laid out like an inline-block with its content): its content centred
@@ -12872,6 +12900,9 @@ priv fn layout_flex_box_impl(
                     let h0 = b.rect.h
                     stretch_box_height(mut state, mut b, std.f64.max(floor_h, stretch_h))
                     if b.kind == BoxKind.Svg && std.f64.abs(b.rect.h - h0) > 0.001 { restretch_svg_img(mut state, mut fonts, mut b, it.node_id) }
+                    if std.f64.abs(b.rect.h - h0) > 0.001 && is_form_control_tag(state.dom.node_tag(it.node_id)) {
+                        restretch_form_control(mut state, mut fonts, mut b, it.node_id, child_avail_h)
+                    }
                 }
                 let cross_off = if !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
                     std.f64.max(bm.top, max_baseline - flex_first_baseline_offset(b, state.runs))
@@ -14058,6 +14089,9 @@ priv fn layout_grid_box_impl(
             let h0 = b.rect.h
             stretch_box_height(mut state, mut b, std.f64.max(floor_h, span_h - bm.top - bm.bottom))
             if b.kind == BoxKind.Svg && std.f64.abs(b.rect.h - h0) > 0.001 { restretch_svg_img(mut state, mut fonts, mut b, p.node_id) }
+            if std.f64.abs(b.rect.h - h0) > 0.001 && is_form_control_tag(state.dom.node_tag(p.node_id)) {
+                restretch_form_control(mut state, mut fonts, mut b, p.node_id, child_avail_h)
+            }
         }
         let y_off = match eff_align {
             AlignItems.FlexEnd => span_h - b.rect.h - bm.bottom
@@ -17111,7 +17145,7 @@ priv fn layout_element_push_non_block(
         return
     }
     if is_form_control_tag(tag) {
-        out.push(layout_form_control(mut state, mut fonts, node_id, eff_w, eff_h, inherited_href))
+        out.push(layout_form_control_sized(mut state, mut fonts, node_id, eff_w, eff_h, inherited_href, eff_forced, .None))
         return
     }
     let sid = state.styled.node_style_id(node_id)

@@ -9829,14 +9829,16 @@ priv fn finish_block_child(
     }
     let has_clearance = clear_y > f.cursor_y + hyp_adv + 0.001
     // Blink also takes a self-collapsing child as cleared when the floats it clears reach below
-    // the parent's content top plus the margins before it, as if the earlier in-flow content took
-    // no space (probed: float, <p> with a bottom margin, then `<div style="clear:both">`: the
-    // next block's top margin no longer collapses with the <p>'s).
+    // the parent's border-box top plus the margins before it, as if the earlier in-flow content
+    // and the parent's top border and padding took no space (probed: float, <p> with a bottom
+    // margin, then `<div style="clear:both">`: the next block's top margin no longer collapses
+    // with the <p>'s; a float reaching exactly that far is not cleared).
+    let parent_top = f.setup.content_y - f.setup.border.top - f.setup.pad.top
     let self_cleared = child_is_self_collapsing
         && !has_clearance
         && clear_y > NO_CLEARANCE
         && (f.has_prev_block || prevent_top_collapse)
-        && clear_y >= f.setup.content_y + hyp_adv - 0.01
+        && clear_y > parent_top + hyp_adv + 0.001
     if has_clearance || self_cleared {
         let top_y = std.f64.max(clear_y, f.cursor_y + hyp_adv)
         let child_x = f.setup.content_x + float_extra_x + ml

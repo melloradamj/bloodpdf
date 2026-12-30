@@ -5851,6 +5851,31 @@ test "content after an empty cleared block starts from its top margin edge" {
     assert lt_approx(lt_must_id(lo, "cp").rect.y - (cw.y + cw.h), 4.5, 0.01)
 }
 
+// Blink takes an empty `clear` block as cleared when the float reaches strictly below the
+// parent's border-box top plus the margins collapsed before it: a float ending exactly there
+// is not cleared (its margins collapse through with the next block's), and the parent's top
+// border and padding do not count.
+test "an empty clear block is cleared only by a float below the parent border-box top plus its margins" {
+    let html = """
+    <html><head><style>body{margin:0;font-family:Helvetica;font-size:12px}.box{border:1px solid #999;width:300px}.f{float:left;width:60px}p{margin:16px 0;height:10px}.c{clear:both;margin-top:10px}</style></head><body>
+    <div class="box"><div style="height:40px"></div><div><div class="f" style="height:20px"></div><p id="pa" style="margin:0 0 20px">a</p><div class="c"></div><p id="ap">x</p></div></div>
+    <div class="box" style="padding-top:6px"><div class="f" style="height:23px"></div><p id="pb" style="margin:0 0 30px">b</p><div class="c"></div><p id="bp">x</p></div>
+    <div class="box" style="padding-top:6px"><div class="f" style="height:24px"></div><p id="pc" style="margin:0 0 30px">c</p><div class="c"></div><p id="cp">x</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // Float bottom = wrapper top + 20px = the <p>'s 20px margin: not cleared, all the margins
+    // collapse.
+    let pa = lt_must_id(lo, "pa").rect
+    assert lt_approx(lt_must_id(lo, "ap").rect.y - (pa.y + pa.h), 15.0, 0.01)
+    // 1px border + 6px padding + 23px float = 30px: not cleared; 24px: cleared, and the next
+    // <p> starts 16px below the clear block's top margin edge (6px lower).
+    let pb = lt_must_id(lo, "pb").rect
+    assert lt_approx(lt_must_id(lo, "bp").rect.y - (pb.y + pb.h), 22.5, 0.01)
+    let pc = lt_must_id(lo, "pc").rect
+    assert lt_approx(lt_must_id(lo, "cp").rect.y - (pc.y + pc.h), 27.0, 0.01)
+}
+
 // CSS Grid §6.2 / Box Alignment §6.1: `normal` self-alignment (the initial value) stretches a
 // grid item, but an image (a box with a natural aspect ratio) behaves as `start` and keeps its
 // natural size, as in Chrome; it used to be stretched to its column and row. An explicit

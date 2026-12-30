@@ -5716,3 +5716,29 @@ test "a line may break before and after an atomic inline with no space next to i
     assert lt_approx(c.y, f.y, 3.0)
     assert lt_approx(lt_run_with(lo, ".bbbbb").x, f.x, 0.01)
 }
+
+// CSS 2.1 §8.3.1 / §9.5.2, as Chrome: content after an empty `clear` block with clearance
+// starts from that block's top margin edge, with its margins collapsed through still to come
+// (a top margin no larger than the next block's adds nothing below the float). Chrome also
+// counts a margin-less clearfix div after a <p> as cleared, so the next block's top margin
+// no longer collapses with the <p>'s bottom margin; the same for a `display: table` ::after.
+test "content after an empty cleared block starts from its top margin edge" {
+    let html = """
+    <html><head><style>body{margin:0;font-family:Helvetica;font-size:12px}.box{border:1px solid #999;width:300px}.f{float:left;width:60px;height:40px}p{margin:16px 0;height:10px}.cf::after{content:"";display:table;clear:both}</style></head><body>
+    <div class="box" id="a"><div class="f"></div><div style="clear:both;margin-top:10px"></div><p id="ap">x</p></div>
+    <div class="box" id="b"><div class="f" style="height:20px"></div><p style="margin:0 0 16px">y</p><div style="clear:both"></div><p id="bp" style="margin-top:6px">x</p></div>
+    <div class="box" id="c"><div id="cw" class="cf"><p style="margin:0 0 16px">z</p></div><p id="cp" style="margin-top:6px">x</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // float bottom 30pt; the block's top margin edge 30 - 7.5; the <p>'s 12pt margin after it
+    let a = lt_must_id(lo, "a").rect
+    assert lt_approx(lt_must_id(lo, "ap").rect.y - (a.y + 0.75), 34.5, 0.01)
+    // <p> 7.5pt high + 12pt margin, then the next <p>'s own 4.5pt margin
+    let b = lt_must_id(lo, "b").rect
+    assert lt_approx(lt_must_id(lo, "bp").rect.y - (b.y + 0.75), 24.0, 0.01)
+    let cw = lt_must_id(lo, "cw").rect
+    assert lt_approx(cw.h, 19.5, 0.01)
+    let _ = lt_must_id(lo, "c")
+    assert lt_approx(lt_must_id(lo, "cp").rect.y - (cw.y + cw.h), 4.5, 0.01)
+}

@@ -9627,6 +9627,10 @@ priv struct BlockFrame {
     float_boxes: u64
     // Floats met after inline content still in pending_inline
     inline_floats: Vec<InlineFloat> = []
+    // prev_margin_bottom holds the margins of a self-collapsing child with clearance (and of
+    // self-collapsing siblings after it): they do not collapse with the parent's bottom margin
+    // (CSS 2.1 §8.3.1)
+    clear_strut: bool = false
 }
 
 // Whether the blocks from the root's frame (frames[0]) down to `cur` may hold a table whose
@@ -9743,7 +9747,7 @@ priv fn finish_block_child(
         && f.children_boxes[last_idx].run_len == 0u16
         && cs_disp == Display.Block
         && cs.overflow == Overflow.Visible
-        && cs.height.is_auto()
+        && (cs.height.is_auto() || (cs.height.kind == LengthKind.Pt && cs.height.value == 0.0))
         && cs.min_height.resolve(f.setup.child_avail_h) <= 0.0
 
     // CSS 2.1 §9.5.2: clearance is introduced only when the block's
@@ -9751,24 +9755,46 @@ priv fn finish_block_child(
     // is above the floats' bottom; the border edge then sits exactly at the
     // floats' bottom, and the top margin no longer collapses with the
     // previous sibling's bottom margin or the parent's top margin.
+    // A self-collapsing child's hypothetical top border edge is where it would be with a
+    // non-zero bottom border (§8.3.1): after its top margin only.
     let hyp_mt = if child_is_self_collapsing { collapse_margins(mt, mb) } else { mt }
     let hyp_adv = if f.has_prev_block {
-        collapse_margins(f.prev_margin_bottom, hyp_mt)
+        collapse_margins(f.prev_margin_bottom, mt)
     } else if prevent_top_collapse {
-        hyp_mt
+        mt
     } else {
         0.0
     }
     let has_clearance = clear_y > f.cursor_y + hyp_adv + 0.001
-    if has_clearance {
+    // Blink also takes a self-collapsing child as cleared when the floats it clears reach below
+    // the parent's content top plus the margins before it, as if the earlier in-flow content took
+    // no space (probed: float, <p> with a bottom margin, then `<div style="clear:both">`: the
+    // next block's top margin no longer collapses with the <p>'s).
+    let self_cleared = child_is_self_collapsing
+        && !has_clearance
+        && clear_y > NO_CLEARANCE
+        && (f.has_prev_block || prevent_top_collapse)
+        && clear_y >= f.setup.content_y + hyp_adv - 0.01
+    if has_clearance || self_cleared {
+        let top_y = std.f64.max(clear_y, f.cursor_y + hyp_adv)
         let child_x = f.setup.content_x + float_extra_x + ml
         let dx = child_x - f.children_boxes[last_idx].rect.x
-        let dy = clear_y - f.children_boxes[last_idx].rect.y
+        let dy = top_y - f.children_boxes[last_idx].rect.y
         shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
         apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, f.setup.child_avail_h)
-        f.cursor_y = clear_y + f.children_boxes[last_idx].rect.h
         f.has_prev_block = true
-        f.prev_margin_bottom = if child_is_self_collapsing { hyp_mt } else { mb }
+        if child_is_self_collapsing {
+            // As Blink: the content after it starts from the child's top margin edge, with the
+            // child's margins (collapsed through) still to come, so a top margin no larger than
+            // the next sibling's adds nothing below the floats.
+            f.cursor_y = top_y - mt
+            f.prev_margin_bottom = hyp_mt
+            f.clear_strut = true
+        } else {
+            f.cursor_y = top_y + f.children_boxes[last_idx].rect.h
+            f.prev_margin_bottom = mb
+            f.clear_strut = false
+        }
     } else if child_is_self_collapsing {
         let self_m = collapse_margins(mt, mb)
         let child_x = f.setup.content_x + float_extra_x + ml
@@ -9811,6 +9837,7 @@ priv fn finish_block_child(
         f.cursor_y = f.cursor_y + f.children_boxes[last_idx].rect.h
         f.has_prev_block = true
         f.prev_margin_bottom = mb
+        f.clear_strut = false
     }
 }
 
@@ -10122,6 +10149,7 @@ priv fn flush_block_frame_inline(
         frame.cursor_y = frame.cursor_y + frame.prev_margin_bottom
         frame.has_prev_block = false
         frame.prev_margin_bottom = 0.0
+        frame.clear_strut = false
     }
     let flush_atoms = std.mem.take(mut frame.pending_inline)
     let in_floats = std.mem.take(mut frame.inline_floats)
@@ -10282,11 +10310,18 @@ priv const NO_CLEARANCE: f64 = -1.0e18
 // The clearfix pattern `::after { content: ""; display: table; clear: both }`:
 // a block-level ::after with `clear` moves below the floats before it, so
 // the parent's height takes them in (CSS 2.1 §9.5.2).
+// An empty `display: table` (or flex, grid, flow-root) ::after is a zero-height box that is
+// never self-collapsing, so the margin before it stays inside the parent; an empty
+// `display: block` one is self-collapsing, cleared as finish_block_child does it.
 priv fn apply_after_pseudo_clearance(mut state: LayoutState, mut fonts: FontRegistry, mut frame: BlockFrame, f_sid: u32) -> () {
     let .Some(ps_sid) = get_after_style_id(state.styled, frame.node_id) else { return }
     let ps = state.styled.pool.styles[ps_sid.to_u64()]
+    let separates = ps.display == Display.Table
+        || ps.display == Display.Flex
+        || ps.display == Display.Grid
+        || ps.display == Display.FlowRoot
     if !ps.has_content
-        || ps.clear == ClearKind.None
+        || (ps.clear == ClearKind.None && !separates)
         || ps.display == Display.None
         || is_inline_level_display(ps.display)
         || ps.float != FloatKind.None
@@ -10298,11 +10333,14 @@ priv fn apply_after_pseudo_clearance(mut state: LayoutState, mut fonts: FontRegi
     let clear_kind = ps.clear
     flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
     let clear_y = block_clear_y(frame, clear_kind)
-    let hyp_y = if frame.has_prev_block { frame.cursor_y + frame.prev_margin_bottom } else { frame.cursor_y }
-    if clear_y > hyp_y + 0.001 {
-        frame.cursor_y = clear_y
+    let prev_m = if frame.has_prev_block { frame.prev_margin_bottom } else { 0.0 }
+    let hyp_y = frame.cursor_y + prev_m
+    let self_cleared = frame.has_prev_block && clear_y > NO_CLEARANCE && clear_y >= frame.setup.content_y + prev_m - 0.01
+    if clear_y > hyp_y + 0.001 || ((separates || self_cleared) && frame.has_prev_block) {
+        frame.cursor_y = std.f64.max(clear_y, hyp_y)
         frame.has_prev_block = false
         frame.prev_margin_bottom = 0.0
+        frame.clear_strut = false
     }
 }
 
@@ -10868,7 +10906,7 @@ priv fn layout_block_push_into(
             frame.pending_inline.truncate(0u64)
             place_leftover_inline_floats(mut state, mut frame)
             if frame.has_prev_block {
-                if frame.setup.has_bot_collapse_barrier {
+                if frame.setup.has_bot_collapse_barrier || frame.clear_strut {
                     frame.cursor_y = frame.cursor_y + frame.prev_margin_bottom
                 } else if !frame.setup.is_body_or_cell {
                     frame.margin.bottom = collapse_margins(frame.margin.bottom, frame.prev_margin_bottom)

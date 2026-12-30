@@ -11190,15 +11190,16 @@ priv fn css_collect_html_presentational_decls(
                         if !cv.is_empty() { css_push_pres_decl(mut matched, "border-color", cv, di); di += 1 }
                     }
                     19 | 20 | 21 | 22 | 23 | 24 => if tag == "body" {
+                        // Chrome's HTMLBodyElement (measured): marginwidth and leftmargin set the
+                        // left and right margins, marginheight and topmargin the top and bottom
+                        // ones, percentages included (a later attribute wins). rightmargin and
+                        // bottommargin are not mapped.
                         let dv = css_html_dimension(aval)
-                        if !dv.is_empty() && !dv.ends_with("%") {
+                        if !dv.is_empty() {
                             match pid {
-                                19 => { css_push_pres_decl(mut matched, "margin-left", dv, di); css_push_pres_decl(mut matched, "margin-right", dv, di + 1); di += 2 }
-                                20 => { css_push_pres_decl(mut matched, "margin-top", dv, di); css_push_pres_decl(mut matched, "margin-bottom", dv, di + 1); di += 2 }
-                                21 => { css_push_pres_decl(mut matched, "margin-left", dv, di); di += 1 }
-                                22 => { css_push_pres_decl(mut matched, "margin-right", dv, di); di += 1 }
-                                23 => { css_push_pres_decl(mut matched, "margin-top", dv, di); di += 1 }
-                                _ => { css_push_pres_decl(mut matched, "margin-bottom", dv, di); di += 1 }
+                                19 | 21 => { css_push_pres_decl(mut matched, "margin-left", dv, di); css_push_pres_decl(mut matched, "margin-right", dv, di + 1); di += 2 }
+                                20 | 23 => { css_push_pres_decl(mut matched, "margin-top", dv, di); css_push_pres_decl(mut matched, "margin-bottom", dv, di + 1); di += 2 }
+                                _ => {}
                             }
                         }
                     }

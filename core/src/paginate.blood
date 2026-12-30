@@ -395,6 +395,19 @@ pub fn resolve_page_content_area(
     page_name: str,
     is_blank: bool,
 ) -> (f64, f64) {
+    let (w, h) = resolve_page_area_exact(sheet, options, page_index, page_name, is_blank)
+    (std.f64.max(36.0, blink_ceil_px_pt(w)), std.f64.max(36.0, blink_ceil_px_pt(h)))
+}
+
+// The page area in LayoutUnits, before resolve_page_content_area rounds it up to whole px: the
+// size width/height media queries see (vw/vh use it rounded down).
+pub fn resolve_page_area_exact(
+    sheet: Stylesheet,
+    options: RenderOptions,
+    page_index: u32,
+    page_name: str,
+    is_blank: bool,
+) -> (f64, f64) {
     let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank)
     // A shrunk document (content_scale < 1) is laid out on a page box zoomed
     // by 1/content_scale (Blink PageContainerLayoutAlgorithm: page style with
@@ -411,9 +424,7 @@ pub fn resolve_page_content_area(
     let mb_lu = blink_layout_unit_trunc_pt(raw.margin_bottom * zoom)
     let bw_h = (page_bdr_w(raw.border_left) + page_bdr_w(raw.border_right)) * zoom
     let bw_v = (page_bdr_w(raw.border_top) + page_bdr_w(raw.border_bottom)) * zoom
-    let cw = std.f64.max(36.0, blink_ceil_px_pt(w_lu - ml_lu - mr_lu - bw_h))
-    let ch = std.f64.max(36.0, blink_ceil_px_pt(h_lu - mt_lu - mb_lu - bw_v))
-    (cw, ch)
+    (std.f64.max(36.0, w_lu - ml_lu - mr_lu - bw_h), std.f64.max(36.0, h_lu - mt_lu - mb_lu - bw_v))
 }
 
 // The content scale of the pages, kept in (0, 1]; 1.0 for any value out of range.

@@ -2898,6 +2898,11 @@ pub fn blink_ceil_px_pt(pt: f64) -> f64 {
     std.f64.ceil(pt * (96.0 / 72.0) - 1.0e-6) * 0.75
 }
 
+// Whole CSS px, rounded down (gfx::ToFlooredSize), in pt.
+pub fn blink_floor_px_pt(pt: f64) -> f64 {
+    std.f64.floor(pt * (96.0 / 72.0) + 1.0e-6) * 0.75
+}
+
 // ============================================================================
 // Font & Glyph Types
 // ============================================================================

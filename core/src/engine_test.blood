@@ -1474,12 +1474,13 @@ test "engine viewport units, media queries and fixed boxes use the page area" {
     opts.compress = false
     let res = render_html_to_pdf(html, opts)
     let bytes = res.pdf_bytes.view_of()
-    // page area 451.28pt (602px): 50vw = 225.75pt, not half the 595pt page
+    // page area 451.28pt (601.7px; vw takes it as 601px): 50vw = 300.5px, drawn snapped to
+    // 301px = 225.75pt, not half the 595pt page
     assert engine_test_bytes_contains_ascii(bytes, " 225.75 ")
     assert engine_test_bytes_contains_ascii(bytes, "PAGEAREA")
     assert !engine_test_bytes_contains_ascii(bytes, "WIDEVIEW")
-    // the fixed box starts 10pt into the page area (72 + 10), 10vw wide
-    assert engine_test_bytes_contains_ascii(bytes, "81.75 745.17 45.75 ")
+    // the fixed box starts 10pt into the page area (72 + 10), 10vw (60.1px, drawn 60px) wide
+    assert engine_test_bytes_contains_ascii(bytes, "81.75 745.17 45 ")
 }
 
 test "engine visibility hidden text is not emitted but visible descendants are" {
@@ -3677,4 +3678,26 @@ test "engine a form control under color-scheme dark warns, a light one does not"
     assert engine_test_count_prefix(dark, "unsupported CSS value: color-scheme: dark on a form control") == 1u64
     let light = render_html_to_pdf("<html><body><input value=\"x\"><button>b</button></body></html>", RenderOptions.default())
     assert engine_test_count_prefix(light, "unsupported CSS value: color-scheme") == 0u64
+}
+
+test "engine vw and vh take the page area in whole px rounded down, media queries unrounded" {
+    // A4 with 72pt margins: the page area is 451.28pt = 601.71px. Chrome lays it out 602px wide
+    // but resolves 1vw as 6.01px (601px, rounded down) and sees 601.71px in width queries:
+    // font-size: 10vw is 60.1px (45.075pt); max-width: 601.8px matches, min-width: 601.75px not
+    let html = """
+    <html><head><style>
+      @page { size: A4; margin: 72pt; }
+      body { margin: 0; font-family: Helvetica; }
+      .v { font-size: 10vw; line-height: 1; }
+      @media (max-width: 601.8px) { .m::after { content: "MQEXACT"; } }
+      @media (min-width: 601.75px) { .m::before { content: "MQCEIL"; } }
+    </style></head><body><div class="v">x</div><div class="m">y</div></body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let bytes = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(bytes, " 45.075 Tf")
+    assert engine_test_bytes_contains_ascii(bytes, "MQEXACT")
+    assert !engine_test_bytes_contains_ascii(bytes, "MQCEIL")
 }

@@ -14,11 +14,17 @@ namespace bloodpdf
 
 // Chrome prints with the page area (page box minus margins) as the viewport:
 // vw/vh/vmin/vmax and width/height media queries use it, and position: fixed
-// boxes are placed in it.
+// boxes are placed in it. Each takes it in its own rounding (measured, Chrome 159):
+// width/height media queries the page area in LayoutUnits, not rounded (A4 with
+// 10 mm margins matches min-width: 720.01px, not 720.5px); vw/vh whole CSS px,
+// rounded down (100vw is 720px there; Blink's frame size is an integer size); the
+// layout (content_w/h) whole px rounded up (721px: resolve_page_content_area).
+// Returns the sheet, the vw/vh size, the page area, the rules of the document's
+// sheets and the media query size.
 priv fn parse_and_resolve_sheets(
     mut dom: DomTree,
     mut options: RenderOptions,
-) -> (Stylesheet, f64, f64, f64, f64, u64) {
+) -> (Stylesheet, f64, f64, f64, f64, u64, f64, f64) {
     // Sheets met after the first rows of a streamed table (by the measuring pass) come after the
     // document's other sheets, as in the document.
     for hi in 0..options.table_col_hints.len() {
@@ -29,7 +35,7 @@ priv fn parse_and_resolve_sheets(
     }
     let doc_rules: u64 = 0u64
     let no_rules = Stylesheet { rules: [], page_rules: [], font_faces: [] }
-    let (init_vw, init_vh) = resolve_page_content_area(no_rules, options, 0u32, "", false)
+    let (init_vw, init_vh) = resolve_page_area_exact(no_rules, options, 0u32, "", false)
     let sheet = {
         let sheets: Vec<Stylesheet> = []
         let next_order: u32 = 1000u32
@@ -52,22 +58,21 @@ priv fn parse_and_resolve_sheets(
     // @page rules can change the page area: parse again with it, if any sheet
     // has something that depends on the viewport.
     let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
-    let viewport_w = content_w
-    let viewport_h = content_h
-    if (std.f64.abs(viewport_w - init_vw) > 0.01 || std.f64.abs(viewport_h - init_vh) > 0.01)
+    let (mq_w, mq_h) = resolve_page_area_exact(sheet, options, 0u32, "", false)
+    if (std.f64.abs(mq_w - init_vw) > 0.01 || std.f64.abs(mq_h - init_vh) > 0.01)
         && sheets_depend_on_viewport(dom.styles.view_of(), options.extra_css)
     {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
         doc_rules = 0u64
         for i in 0..dom.styles.len() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], vp_ord, viewport_w, viewport_h)
+            let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], vp_ord, mq_w, mq_h)
             doc_rules += sh.rules.len()
             vp_sheets.push(move sh)
             vp_ord = ord
         }
         if !options.extra_css.is_empty() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, viewport_w, viewport_h)
+            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, mq_w, mq_h)
             vp_sheets.push(move sh)
             vp_ord = ord
         }
@@ -83,7 +88,9 @@ priv fn parse_and_resolve_sheets(
             face.src_data_uri = if n < dom.data_urls.len() { dom.data_urls[n].clone() } else { "" }
         }
     }
-    (move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules)
+    let viewport_w = blink_floor_px_pt(mq_w)
+    let viewport_h = blink_floor_px_pt(mq_h)
+    (move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules, mq_w, mq_h)
 }
 
 // The most <style> text kept for sheets met after a streamed table's first rows.
@@ -103,7 +110,7 @@ priv fn sheet_add_late_styles(
     let parsed: Vec<Stylesheet> = []
     let ord: u32 = 1000u32
     for i in 0..late.len() {
-        let (sh, o) = parse_stylesheet_with_order_vp(late[i], ord, setup.viewport_w, setup.viewport_h)
+        let (sh, o) = parse_stylesheet_with_order_vp(late[i], ord, setup.mq_w, setup.mq_h)
         parsed.push(move sh)
         ord = o
     }
@@ -246,9 +253,9 @@ priv fn render_dom_impl(
     register_option_fonts: bool,
 ) -> RenderResult {
     let warnings: Vec<str> = []
-    let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules) = parse_and_resolve_sheets(mut dom, mut options)
+    let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules, mq_w, mq_h) = parse_and_resolve_sheets(mut dom, mut options)
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
-    let setup = WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules }
+    let setup = WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules, mq_w, mq_h }
     render_dom_with_sheet(move dom, move options, move setup, mut fonts, mut ext_images, register_option_fonts, move warnings)
 }
 
@@ -263,6 +270,9 @@ priv struct WholeDocSheet {
     // How many of the sheet's rules come from the document's <style> sheets (the options' extra
     // CSS comes after them).
     doc_rules: u64 = 0u64
+    // The size width/height media queries see (parse_and_resolve_sheets)
+    mq_w: f64 = 0.0
+    mq_h: f64 = 0.0
 }
 
 priv fn render_dom_with_sheet(
@@ -304,8 +314,9 @@ priv fn render_dom_with_sheet(
         mut ext_images,
         content_w,
         content_h,
-        viewport_w,
-        viewport_h,
+        // the layout's viewport (fixed boxes, sticky) is the page area
+        content_w,
+        content_h,
         sheet,
         mut options,
     )
@@ -331,8 +342,8 @@ priv fn render_dom_with_sheet(
                 mut ext_images,
                 content_w,
                 content_h,
-                viewport_w,
-                viewport_h,
+                content_w,
+                content_h,
                 sheet,
                 mut options,
             )
@@ -506,7 +517,7 @@ priv fn sr_process_batch(
     let more_rows_parent = if more_rows > 0u32 { container_id } else { DOM_NONE }
     if !r.active {
         let dom = r.parser.take_dom_for_batch()
-        let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules) = parse_and_resolve_sheets(mut dom, mut r.options)
+        let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules, mq_w, mq_h) = parse_and_resolve_sheets(mut dom, mut r.options)
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
         r.meta = build_doc_meta(dom, r.options)
 
@@ -514,7 +525,7 @@ priv fn sr_process_batch(
         if css.has_container_queries() {
             // Container queries style the document again after a layout: render it whole.
             r.parser.return_dom_whole(move dom)
-            r.whole_doc = .Some(WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules })
+            r.whole_doc = .Some(WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules, mq_w, mq_h })
             return
         }
         css.ch_faces = fonts.ch_faces()
@@ -542,8 +553,9 @@ priv fn sr_process_batch(
             mut ext_images,
             content_w,
             content_h,
-            viewport_w,
-            viewport_h,
+            // the layout's viewport (fixed boxes, sticky) is the page area
+            content_w,
+            content_h,
             sheet,
             mut r.options,
         )
@@ -569,7 +581,7 @@ priv fn sr_process_batch(
             }
             sheet.rules = move kept_rules
             r.options.content_scale = scale0
-            r.whole_doc = .Some(WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules })
+            r.whole_doc = .Some(WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules, mq_w, mq_h })
             return
         }
         kept_rules = []

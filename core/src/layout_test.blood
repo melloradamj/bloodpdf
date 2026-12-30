@@ -5323,6 +5323,20 @@ test "layout content url() on ::before and ::after is a picture at its natural s
     assert lt_approx(lt_run_with(lo, "Icon").x, 16.5, 0.1)
 }
 
+// Tailwind `list-inside` in a flex item: the inside marker is part of the item's first line, so
+// the list's max-content width holds it and "Square one" stays on one line.
+test "an inside list marker counts in the max-content width of a flex item" {
+    let html = """
+    <html><body style="margin:0;font-size:12pt"><div style="display:flex"><ul style="margin:0;padding:0;list-style:square inside"><li id="a">Square one</li></ul><span>after</span></div>
+    <div style="display:flex"><ol style="margin:0;padding:0;list-style:decimal inside"><li id="b">Decimal one</li></ol><span>after</span></div></body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let a = lt_must_id(lo, "a").rect
+    let b = lt_must_id(lo, "b").rect
+    assert a.h < 20.0
+    assert b.h < 20.0
+}
+
 // Tailwind's divide-y on a <tbody> puts border-bottom on the rows. In the collapsing border model
 // row and row group borders take part in the conflict resolution with the cells' (CSS 2.1
 // §17.6.2), so they take room between the rows like cell borders; they were drawn around the
@@ -5369,4 +5383,19 @@ test "an hr with border 0 has only its own height" {
     let a = lt_must_id(lo, "a").rect
     let b = lt_must_id(lo, "b").rect
     assert lt_approx(b.y - (a.y + a.h), 0.75, 0.01)
+}
+
+// Tailwind badges: `<span class="inline-flex items-center rounded-full bg-black/10">A</span>`.
+// The text's anonymous flex item has only the container's inherited properties; with the
+// container's style it painted the translucent background (and border, shadow, opacity) twice.
+test "the anonymous flex item of a flex container's text does not repaint its background" {
+    let html = """
+    <html><body style="margin:0"><div style="display:flex;width:50px;height:30px;align-items:center;background:rgba(0,0,255,0.5);border:2px solid rgb(0,255,0)">A</div></body></html>
+    """
+    let dl = lt_paint_single_page(html, 400.0, 600.0)
+    let blue: u64 = 0
+    for c in dl.commands {
+        if c is DrawCommand.FillRect { color, .. } { if color.b == 255u8 && color.r == 0u8 && color.g == 0u8 { blue += 1 } }
+    }
+    assert blue == 1
 }

@@ -15082,7 +15082,12 @@ priv fn layout_grid_box_impl(
         let last_r = p.row + p.row_span - 1u64
         let span_h = row_off[last_r] + row_h[last_r] - row_off[p.row]
         let ratio_item = grid_item_is_ratio_replaced(state, p.node_id)
-        let a_stretch = eff_align == AlignItems.Stretch || (eff_align == AlignItems.Normal && !ratio_item)
+        // Auto block-axis margins take the free space before alignment, and the item does not
+        // stretch then (CSS Grid §11.2 / Box Alignment §6.1).
+        let mt_auto = ps.margin_top.is_auto()
+        let mb_auto = ps.margin_bottom.is_auto()
+        let a_stretch = !mt_auto && !mb_auto
+            && (eff_align == AlignItems.Stretch || (eff_align == AlignItems.Normal && !ratio_item))
         if a_stretch && ps_h_auto && ratio_item && ps_w_auto
             && !grid_item_justify_stretches(eff_j, ratio_item) && b.rect.h > 0.001
         {
@@ -15110,10 +15115,18 @@ priv fn layout_grid_box_impl(
                 restretch_form_control(mut state, mut fonts, mut b, p.node_id, child_avail_h)
             }
         }
-        let y_off = match eff_align {
-            AlignItems.FlexEnd => span_h - b.rect.h - bm.bottom
-            AlignItems.Center => (span_h - b.rect.h) * 0.5
-            _ => bm.top
+        let y_off = if mt_auto && mb_auto {
+            std.f64.max(0.0, (span_h - b.rect.h) * 0.5)
+        } else if mt_auto {
+            std.f64.max(0.0, span_h - b.rect.h - bm.bottom)
+        } else if mb_auto {
+            bm.top
+        } else {
+            match eff_align {
+                AlignItems.FlexEnd => span_h - b.rect.h - bm.bottom
+                AlignItems.Center => (span_h - b.rect.h) * 0.5
+                _ => bm.top
+            }
         }
         // justify-self start / end are inline-start / inline-end: in RTL measure from the area's right edge
         let (j_ms, j_me) = if s_is_rtl { (bm.right, bm.left) } else { (bm.left, bm.right) }

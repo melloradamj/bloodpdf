@@ -6678,3 +6678,21 @@ test "html stray end p: the empty paragraph's margin separates the next block" {
     let y = lt_must_id(lo, "n").rect.y
     assert lt_approx(y, (16.0 + 20.0 + 16.0 + 10.0 + 20.0 + 16.0) * 0.75, 0.01)
 }
+
+// Auto block-axis margins on a grid item take the free space of its area: the item keeps its
+// content height and sits at the end (margin-top: auto), the start, or the middle (both).
+test "grid item auto block margins align it in its area instead of stretching it" {
+    let html = """
+    <html><head><style>body { margin: 0 } .g { display: grid; grid-template-columns: repeat(4, 100px) } .g > div { height: auto }</style></head><body>
+      <div class="g"><div style="height: 100px"></div><div id="t" style="margin-top: auto"><div style="height: 20px"></div></div><div id="b" style="margin-bottom: auto"><div style="height: 20px"></div></div><div id="c" style="margin: auto 0"><div style="height: 20px"></div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let t = lt_must_id(lo, "t").rect
+    let b = lt_must_id(lo, "b").rect
+    let c = lt_must_id(lo, "c").rect
+    assert lt_approx(t.h, 15.0, 0.01) && lt_approx(b.h, 15.0, 0.01) && lt_approx(c.h, 15.0, 0.01)
+    assert lt_approx(t.y, 60.0, 0.01)
+    assert lt_approx(b.y, 0.0, 0.01)
+    assert lt_approx(c.y, 30.0, 0.01)
+}

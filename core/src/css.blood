@@ -6863,7 +6863,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             // cascade knows -webkit-box-orient (css_apply_matched_list)
             let wk_box = d_val == "-webkit-box" || d_val == "-webkit-inline-box"
             if wk_box || packed_str_idx(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;table-row-group;table-header-group;table-footer-group;table-row;table-cell;table-column;table-column-group;table-caption;list-item;flow-root;none;inline-table;contents;", d_val) >= 0 {
-                style.webkit_box = wk_box
+                style.line_clamp = if wk_box { style.line_clamp | LINE_CLAMP_WEBKIT_BOX } else { style.line_clamp & ~LINE_CLAMP_WEBKIT_BOX }
             }
             if wk_box {
                 style.display = if d_val == "-webkit-box" { Display.Block } else { Display.InlineBlock }
@@ -7371,16 +7371,17 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         }
         // -webkit-line-clamp (172): a positive integer or none
         172 => {
+            let flags = style.line_clamp & ~LINE_CLAMP_N
             if v_lower == "none" {
-                style.line_clamp = 0u32
+                style.line_clamp = flags
             } else if css_parse_f64(v_lower) is .Some(n) {
-                if n >= 1.0 && n == std.f64.floor(n) { style.line_clamp = if n > 100000.0 { 100000u32 } else { n.to_u32() } }
+                if n >= 1.0 && n == std.f64.floor(n) { style.line_clamp = flags | (if n > 100000.0 { 100000u32 } else { n.to_u32() }) }
             }
         }
         // -webkit-box-orient (173)
         173 => match packed_str_idx(";vertical;block-axis;horizontal;inline-axis;", v_lower) {
-            0 | 1 => style.box_orient_vertical = true
-            2 | 3 => style.box_orient_vertical = false
+            0 | 1 => style.line_clamp = style.line_clamp | LINE_CLAMP_VERTICAL
+            2 | 3 => style.line_clamp = style.line_clamp & ~LINE_CLAMP_VERTICAL
             _ => {}
         }
         // text-underline-offset (171)
@@ -8070,9 +8071,11 @@ priv fn css_apply_matched_list(
 // flow of its own (the line clamp counts its lines), a horizontal one as a row flexbox.
 // -webkit-line-clamp does nothing on any other box.
 priv fn css_resolve_webkit_box(mut style: ComputedStyle) {
-    if style.webkit_box && style.display != Display.None {
+    let webkit_box = (style.line_clamp & LINE_CLAMP_WEBKIT_BOX) != 0u32
+    let vertical = (style.line_clamp & LINE_CLAMP_VERTICAL) != 0u32
+    if webkit_box && style.display != Display.None {
         let inline = style.display == Display.InlineBlock || style.display == Display.InlineFlex
-        style.display = if style.box_orient_vertical {
+        style.display = if vertical {
             if inline { Display.InlineBlock } else { Display.FlowRoot }
         } else if inline {
             Display.InlineFlex
@@ -8080,9 +8083,7 @@ priv fn css_resolve_webkit_box(mut style: ComputedStyle) {
             Display.Flex
         }
     }
-    if !(style.webkit_box && style.box_orient_vertical) {
-        style.line_clamp = 0u32
-    }
+    style.line_clamp = if webkit_box && vertical { style.line_clamp & LINE_CLAMP_N } else { 0u32 }
 }
 
 // A pseudo-element's declarations. Its custom properties are worked out on top of the element's

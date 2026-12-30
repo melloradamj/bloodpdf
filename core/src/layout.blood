@@ -196,6 +196,8 @@ priv struct LayoutState {
     clamp_left: u32 = 0
     clamp_budget: u32 = 0
     clamp_more_after: bool = false
+    // The clamp state around each line clamp box being laid out: (its node, clamp_root, clamp_left)
+    clamp_saved: Vec<(u32, u32, u32)> = []
     // Ids of the document's SVG elements, for an <svg> that uses another one's (svg.blood)
     svg_doc_ids: SvgDocIds = SvgDocIds.new()
     // The natural sizes of the SVG pictures CSS url()s name, by image-cache key
@@ -9673,10 +9675,6 @@ priv struct BlockFrame {
     float_boxes: u64
     // Floats met after inline content still in pending_inline
     inline_floats: Vec<InlineFloat> = []
-    // A -webkit-line-clamp box: the clamp state of the box around it, put back when it ends
-    is_clamp_root: bool = false
-    saved_clamp_root: u32 = 0xFFFF_FFFFu32
-    saved_clamp_left: u32 = 0
     // prev_margin_bottom holds the margins of a self-collapsing child with clearance (and of
     // self-collapsing siblings after it): they do not collapse with the parent's bottom margin
     // (CSS 2.1 §8.3.1)
@@ -10047,10 +10045,7 @@ priv fn push_block_frame_or_leaf(
     })
     let clamp_n = state.styled.pool.styles[sid.to_u64()].line_clamp
     if clamp_n > 0u32 {
-        let fi = frames.len() - 1u64
-        frames[fi].is_clamp_root = true
-        frames[fi].saved_clamp_root = state.clamp_root
-        frames[fi].saved_clamp_left = state.clamp_left
+        state.clamp_saved.push((node_id, state.clamp_root, state.clamp_left))
         state.clamp_root = node_id
         state.clamp_left = clamp_n
     }
@@ -11159,14 +11154,17 @@ priv fn layout_block_push_into(
         for lb in move frame.legend_boxes {
             frame.children_boxes.push(move lb)
         }
-        if frame.is_clamp_root {
+        if !state.clamp_saved.is_empty() && state.clamp_saved[state.clamp_saved.len() - 1u64].0 == frame.node_id {
             // -webkit-line-clamp: the box ends at the bottom of its last line; what follows is
             // laid out but outside (Tailwind's line-clamp-N sets overflow: hidden)
             if clamp_line_bottom(frame.children_boxes.view_of()) is .Some(cb) {
                 frame.cursor_y = cb
             }
-            state.clamp_root = frame.saved_clamp_root
-            state.clamp_left = frame.saved_clamp_left
+            let top = state.clamp_saved.len() - 1u64
+            let (_, saved_root, saved_left) = state.clamp_saved[top]
+            state.clamp_saved.truncate(top)
+            state.clamp_root = saved_root
+            state.clamp_left = saved_left
         }
 
         let saved_d = state.layout_depth

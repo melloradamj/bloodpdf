@@ -10425,7 +10425,11 @@ priv fn css_values_use_ch(matched: [CssMatchedDecl]) -> bool {
                 let b = v.byte(i - 1)
                 if std.text.is_ascii_digit(b) || b == '.' { return true }
             }
-            if c == '(' && i >= 3 && std.text.eq_ignore_ascii_case(css_slice(v, i - 3, i), "var") { return true }
+            // byte compare: slicing at i - 3 could cut a multi-byte character
+            if c == '(' && i >= 3
+                && (v.byte(i - 3) == 'v' || v.byte(i - 3) == 'V')
+                && (v.byte(i - 2) == 'a' || v.byte(i - 2) == 'A')
+                && (v.byte(i - 1) == 'r' || v.byte(i - 1) == 'R') { return true }
             i += 1
         }
     }

@@ -2545,7 +2545,8 @@ test "css ch unit uses the registered font's zero advance" {
             body { font-family: TnumSynth, sans-serif; font-size: 10pt }
             .w { width: 10ch }
             .v { --cw: 4ch; width: var(--cw) }
-        </style></head><body><div id="w" class="w">x</div><div id="v" class="v">y</div><p id="n" style="font-family: Helvetica; width: 10ch">z</p></body></html>
+            .u { font-family: "→x(1)", TnumSynth; width: 3ch }
+        </style></head><body><div id="u" class="u">u</div><div id="w" class="w">x</div><div id="v" class="v">y</div><p id="n" style="font-family: Helvetica; width: 10ch">z</p></body></html>
     """
     let dom = parse_html(html)
     let sheet = merge_stylesheets([parse_stylesheet(dom.styles[0])])
@@ -2557,6 +2558,8 @@ test "css ch unit uses the registered font's zero advance" {
     assert std.f64.abs(w.width.value - 10.0 * zero) < 0.02
     let v = st.style_of(css_find_id(dom, "v"))
     assert std.f64.abs(v.width.value - 4.0 * zero) < 0.02
+    // a multi-byte character three bytes before "(" (it used to trap the var( check)
+    assert std.f64.abs(st.style_of(css_find_id(dom, "u")).width.value - 3.0 * zero) < 0.02
     // Helvetica resolves to the registered sans-serif face, as FontRegistry.resolve does
     let n = st.style_of(css_find_id(dom, "n"))
     assert std.f64.abs(n.width.value - 10.0 * zero) < 0.02

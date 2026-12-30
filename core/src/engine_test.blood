@@ -3335,3 +3335,11 @@ priv fn engine_test_warning_prefix(warnings: [str], prefix: str) -> bool {
     }
     false
 }
+
+test "cross-fade() warns, in a style sheet and in style=\"\"" {
+    let opts = RenderOptions.default()
+    let a = render_html_to_pdf("<html><head><style>p { background-image: -webkit-cross-fade(url(a.png), url(b.png), 50%) }</style></head><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(a.warnings.view_of(), "unsupported CSS value: cross-fade()")
+    let b = render_html_to_pdf("<html><body><p style=\"background: cross-fade(url(a.png) 30%, url(b.png))\">x</p></body></html>", opts)
+    assert engine_test_warning_prefix(b.warnings.view_of(), "unsupported CSS value: cross-fade()")
+}

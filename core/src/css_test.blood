@@ -3297,3 +3297,18 @@ test "light-dark(), contrast-color(), system colours and color-scheme as Chrome 
     // `light dark`: the light preference wins.
     assert css_test_sty(st, tree, "ld").background_color == Color.rgb(255, 204, 0)
 }
+
+test "image-set() picks the image Chrome prints: 1x, a supported type, else the largest" {
+    assert css_resolve_image_set("image-set(url(a.png) 1x, url(b.png) 2x)") == "url(a.png)"
+    assert css_resolve_image_set("-webkit-image-set(url(b.png) 2x, url(a.png) 1x)") == "url(a.png)"
+    assert css_resolve_image_set("image-set(\"a.png\" 1x)") == "url(\"a.png\")"
+    assert css_resolve_image_set("image-set(url(a.png) 0.5x, url(b.png) 1.5x, url(c.png) 3x)") == "url(b.png)"
+    assert css_resolve_image_set("image-set(url(a.png) 0.5x, url(b.png) 0.75x)") == "url(b.png)"
+    assert css_resolve_image_set("image-set(url(a.png) 1dppx, url(b.png) 192dpi)") == "url(a.png)"
+    assert css_resolve_image_set("image-set(url(a.foo) type(\"image/foo\"), url(b.png) type(\"image/png\"))") == "url(b.png)"
+    assert css_resolve_image_set("image-set(linear-gradient(red, blue) 1x, url(b.png) 2x) no-repeat") == "linear-gradient(red, blue) no-repeat"
+    assert css_resolve_image_set("url(x.png)") == "url(x.png)"
+    let tree = parse_html("<html><body><div id=\"a\" style=\"background-image: image-set(url(bloodpdf://mr-img-0) 1x, url(bloodpdf://mr-img-1) 2x)\">x</div></body></html>")
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_sty(st, tree, "a").background_image_url == "bloodpdf://mr-img-0"
+}

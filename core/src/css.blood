@@ -4150,6 +4150,75 @@ priv fn css_color_scheme_dark(v_lower: str) -> Option<bool> {
     .Some(dark && !light)
 }
 
+// image-set() and -webkit-image-set() in a value replaced by the image Chrome prints: of the
+// options whose type() Chrome decodes, the one with the smallest resolution of at least 1x
+// (printing is at 1 device pixel per CSS px), else the largest; a string is a url().
+priv fn css_resolve_image_set(val: str) -> str {
+    let lower = std.text.ascii_lower_str(val)
+    let out = std.bytes.Bytes.with_capacity(val.len())
+    let n = val.len()
+    let i: u64 = 0
+    while i < n {
+        let at_fn = lower.byte(i) == 'i' || lower.byte(i) == '-'
+        let fn_len: u64 = if at_fn && css_slice(lower, i, std.num.min(n, i + 10)) == "image-set(" {
+            10
+        } else if at_fn && css_slice(lower, i, std.num.min(n, i + 18)) == "-webkit-image-set(" {
+            18
+        } else {
+            0
+        }
+        if fn_len > 0 && (i == 0 || !css_is_ident_char(lower.byte(i - 1))) {
+            let close = css_scan_balanced(val, i + fn_len, ')', false)
+            let inner = css_slice(val, i + fn_len, close)
+            let best = ""
+            let best_res: f64 = -1.0
+            for opt in css_split_top_level(inner, ',') {
+                let toks = css_split_ws_tokens(opt)
+                if toks.is_empty() { continue }
+                let img = toks[0].clone()
+                let res: f64 = 1.0
+                let type_ok = true
+                for ti in 1..toks.len() {
+                    let tl = std.text.ascii_lower_str(toks[ti])
+                    if tl.starts_with("type(") && tl.ends_with(")") {
+                        let mime = css_strip_quotes(css_slice(tl, 5, tl.len() - 1))
+                        type_ok = packed_str_has(";image/png;image/jpeg;image/jpg;image/gif;image/webp;image/avif;image/svg+xml;image/bmp;image/x-icon;image/apng;", mime)
+                    } else if css_dimension_has_unit(tl, ";x;dppx;") {
+                        res = css_parse_f64(css_slice(tl, 0, tl.len() - (if tl.ends_with("dppx") { 4u64 } else { 1u64 }))) ?? 1.0
+                    } else if css_dimension_has_unit(tl, ";dpi;") {
+                        res = (css_parse_f64(css_slice(tl, 0, tl.len() - 3)) ?? 96.0) / 96.0
+                    } else if css_dimension_has_unit(tl, ";dpcm;") {
+                        res = (css_parse_f64(css_slice(tl, 0, tl.len() - 4)) ?? 37.8) * 2.54 / 96.0
+                    }
+                }
+                if !type_ok || res <= 0.0 { continue }
+                // Smallest resolution >= 1, else the largest.
+                let better = if best_res < 0.0 {
+                    true
+                } else if best_res >= 1.0 {
+                    res >= 1.0 && res < best_res
+                } else {
+                    res > best_res
+                }
+                if better {
+                    best_res = res
+                    best = if img.starts_with("\"") || img.starts_with("'") { "url($img)" } else { img.clone() }
+                }
+            }
+            if best.is_empty() {
+                out.push_str("none")
+            } else {
+                out.push_str(best)
+            }
+            i = if close < n { close + 1 } else { n }
+            continue
+        }
+        out.push_byte(val.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 // A container-type value: normal, size or inline-size (scroll-state may be added; it queries
 // nothing bloodpdf draws).
 priv fn css_parse_container_type(v_lower: str) -> Option<u8> {
@@ -8967,7 +9036,8 @@ priv fn css_apply_matched_list(
         }
         let val0 = css_resolve_var_chain_depth(matched[i].value, tree, node_id, node_props, 0)
         let val1 = if node_props.cq_on { css_resolve_cq_units(val0, tree, node_props, node_id, node_props.cq_pseudo, vw_pt, vh_pt) } else { val0 }
-        let val = if style.dark_scheme { css_dark_scheme_value(val1) } else { val1 }
+        let val2 = if style.dark_scheme { css_dark_scheme_value(val1) } else { val1 }
+        let val = if val2.contains("image-set(") || val2.contains("Image-set(") || val2.contains("IMAGE-SET(") { css_resolve_image_set(val2) } else { val2 }
         if val.is_empty() {
             continue
         }
@@ -11024,6 +11094,17 @@ priv fn css_note_unsupported(prop: str, svg: bool, mut checked: Vec<str>, mut wa
     warnings.push(move msg)
 }
 
+// Values bloodpdf cannot draw like Chrome: cross-fade() (Chrome blends the two images).
+priv fn css_note_unsupported_values(v: str, mut warnings: Vec<str>) {
+    if v.contains("cross-fade(") || v.contains("Cross-fade(") {
+        let msg = "unsupported CSS value: cross-fade()"
+        for w in warnings {
+            if w == msg { return }
+        }
+        warnings.push(msg)
+    }
+}
+
 // The property names of a style="" value (with no comment), checked without parsing the values.
 priv fn css_note_inline_prop_names(text: str, svg: bool, mut checked: Vec<str>, mut warnings: Vec<str>) {
     let n = text.len()
@@ -11081,6 +11162,7 @@ pub fn CssStyleSession.warn_unsupported_props(mut s: CssStyleSession, mut warnin
         if s.index.rules[i].is_ua { continue }
         for d in s.index.rules[i].declarations {
             css_note_unsupported(d.property, true, mut checked, mut warnings)
+            css_note_unsupported_values(d.value, mut warnings)
         }
     }
 }
@@ -11111,6 +11193,7 @@ pub fn css_warn_unsupported_inline_props(dom: DomTree, from_node: u64, mut warni
                 if seen { continue }
                 if seen_texts.len() < 32 { seen_texts.push(text.to_owned()) }
             }
+            css_note_unsupported_values(text, mut warnings)
             if text.contains("/*") {
                 for d in parse_inline_declarations(text) {
                     if n.is_svg {

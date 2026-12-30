@@ -6105,8 +6105,11 @@ priv fn layout_inline_atoms_floats_ex(
     let strut_bot = block_descent + strut_desc_lead
     let (fl_asc_lead, fl_desc_lead) = blink_leading_space(fonts.is_truetype(fl_font_id), fl_lh, fl_ascent, fl_descent)
     let block_strut = (strut_top, strut_bot, block_lh)
-    let sub_shift_pt = bs_font_size * 0.2 + 0.75
-    let super_shift_pt = -(bs_font_size / 3.0 + 0.75)
+    // Blink: font-size / 5 + 1 px down and font-size / 3 + 1 px up, as a LayoutUnit (truncated to
+    // 1/64 px: a 16px parent shifts a <sub> 4.1875px, not 4.2px)
+    let bs_fs_px = bs_font_size * (4.0 / 3.0)
+    let sub_shift_pt = std.f64.floor((bs_fs_px / 5.0 + 1.0) * 64.0 + 1.0e-6) / 64.0 * 0.75
+    let super_shift_pt = -(std.f64.floor((bs_fs_px / 3.0 + 1.0) * 64.0 + 1.0e-6) / 64.0 * 0.75)
     // vertical-align: middle puts a box's midpoint half the parent's x-height above the baseline
     let parent_xh = fonts.ex_pt(block_font_id, bs_font_size)
 
@@ -9675,7 +9678,9 @@ priv fn list_item_first_baseline(state: LayoutState, b: LayoutBox, font_size: f6
         return .None
     }
     let first = b.children[0]
-    if first.kind != BoxKind.TextLine {
+    // a block laid out as one text leaf (layout_block_fast_leaf_text) holds its line's run itself
+    let leaf = first.kind != BoxKind.TextLine && first.children.is_empty() && first.run_len > 0u16
+    if first.kind != BoxKind.TextLine && !leaf {
         return list_item_first_baseline(state, first, font_size, depth + 1u32)
     }
     let rs = first.run_start.to_u64()
@@ -9690,7 +9695,7 @@ priv fn list_item_first_baseline(state: LayoutState, b: LayoutBox, font_size: f6
             return .Some(r.y)
         }
     }
-    if depth > 0u32 { .Some(state.runs.get(rs).y) } else { .None }
+    if depth > 0u32 || leaf { .Some(state.runs.get(rs).y) } else { .None }
 }
 
 // Content rect of a list item's first text line (x = where the aligned line content starts, w = its width)

@@ -6003,3 +6003,36 @@ test "layout text-wrap balance evens the lines and pretty avoids a one-word last
     let l = lt_line_texts(lt_must_id(lo, "long"), lo)
     assert l.len() > 6u64
 }
+
+test "layout sub and sup shift the baseline by a LayoutUnit like Blink" {
+    let html = """
+    <html><head><style>body { margin: 0; font-family: Helvetica; font-size: 12pt; }</style></head><body>
+      <p id="sub">H<sub>2</sub>O</p>
+      <p id="sup">x<sup>2</sup>y</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // 16px parent: 16 / 5 + 1 = 4.2px, a LayoutUnit of 4.1875px = 3.140625pt down
+    let r = lt_runs(lt_must_id(lo, "sub").children[0], lo)
+    assert r.len() == 3u64
+    assert lt_approx(r[1].y - r[0].y, 3.140625, 0.0001)
+    // 16 / 3 + 1 = 6.333px, a LayoutUnit of 6.328125px = 4.74609375pt up
+    let u = lt_runs(lt_must_id(lo, "sup").children[0], lo)
+    assert u.len() == 3u64
+    assert lt_approx(u[0].y - u[1].y, 4.74609375, 0.0001)
+}
+
+
+test "layout list marker sits on the baseline of a heading that starts the item" {
+    let html = "<html><body style=\"margin:0;font-family:Helvetica;font-size:12pt\"><ol><li id=\"li\"><h1 id=\"h\">Numbered heading</h1></li><li id=\"li2\"><h3 id=\"h3\">Third</h3></li></ol></body></html>"
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // the marker run is the item's own run; the heading is laid out as one text leaf
+    let li = lt_must_id(lo, "li")
+    let h = lt_must_id(lo, "h")
+    let mr = lo.run_pool.get(li.run_start.to_u64())
+    let hr = lo.run_pool.get(h.run_start.to_u64())
+    assert lt_approx(mr.y, hr.y, 0.01)
+    let li2 = lt_must_id(lo, "li2")
+    let h3 = lt_must_id(lo, "h3")
+    assert lt_approx(lo.run_pool.get(li2.run_start.to_u64()).y, lo.run_pool.get(h3.run_start.to_u64()).y, 0.01)
+}

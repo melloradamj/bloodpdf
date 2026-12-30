@@ -8471,7 +8471,10 @@ priv fn layout_atomic_inline(
         let nat_inner = std.f64.max(iw.min_w, iw.max_w) - h_margin
         let border_box_nat = std.f64.max(0.0, nat_inner) + (if nat_inner > pad.left + pad.right + border.left + border.right + 0.001 { 0.05 } else { 0.0 })
         let max_avail = std.f64.max(1.0, avail_w - h_margin)
-        let fit_box = std.f64.min(border_box_nat, max_avail)
+        // CSS 2 §10.3.9 shrink-to-fit: min(max(min-content, available), max-content), so a box
+        // whose longest word and padding pass the line keeps its min-content width.
+        let min_box = std.f64.max(0.0, iw.min_w - h_margin)
+        let fit_box = std.f64.max(std.f64.min(min_box, border_box_nat), std.f64.min(border_box_nat, max_avail))
         let cw = clamp_content_width(
             s,
             std.f64.max(0.0, fit_box - pad.left - pad.right - border.left - border.right),
@@ -9015,7 +9018,10 @@ priv fn layout_float_box(
         let hm = std.f64.max(0.0, fl_margin.left) + std.f64.max(0.0, fl_margin.right)
         let fl_chrome = fl_pad.left + fl_pad.right + fl_border.left + fl_border.right
         let slack = if iw.max_w - hm > fl_chrome + 0.001 { 0.05 } else { 0.0 }
-        std.f64.min(std.f64.max(0.0, iw.max_w - hm) + slack, std.f64.max(1.0, flow_w - hm))
+        let nat = std.f64.max(0.0, iw.max_w - hm) + slack
+        // shrink-to-fit (CSS 2 §10.3.5): never under the min-content width
+        let min_box = std.f64.min(std.f64.max(0.0, iw.min_w - hm), nat)
+        std.f64.max(min_box, std.f64.min(nat, std.f64.max(1.0, flow_w - hm)))
     }
     layout_element(mut state, mut fonts, cid, flow_w, child_avail_h, href, .Some(fl_w))
 }

@@ -6696,3 +6696,20 @@ test "grid item auto block margins align it in its area instead of stretching it
     assert lt_approx(b.y, 0.0, 0.01)
     assert lt_approx(c.y, 30.0, 0.01)
 }
+
+// Shrink-to-fit (CSS 2 §10.3.5, §10.3.9) is min(max(min-content, available), max-content): an
+// inline-block or float whose longest word plus padding pass the line keeps that width, so its
+// other words are not broken narrower than the longest one.
+test "shrink-to-fit inline-block and float never go under their min-content width" {
+    let html = """
+    <html><head><style>body { margin: 0; font-family: T; font-size: 10px } .c { width: 60px }
+      .n { display: inline-block; padding: 0 20px } .f { float: left; padding: 0 20px }</style></head><body>
+      <div class="c"><div class="n" id="ib">aaaaaa bb cc</div></div>
+      <div class="c"><div class="f" id="fl">aaaaaa bb cc</div></div>
+    </body></html>
+    """
+    let lo = lt_layout_with_font(html, "T", lt_build_avg_width_ttf(500u16, 1000u16))
+    // min-content: "aaaaaa" 30px + 40px padding = 70px (over the 60px line); "bb cc" fits beside
+    assert lt_approx(lt_must_id(lo, "ib").rect.w, 70.0 * 0.75, 0.1)
+    assert lt_approx(lt_must_id(lo, "fl").rect.w, 70.0 * 0.75, 0.1)
+}

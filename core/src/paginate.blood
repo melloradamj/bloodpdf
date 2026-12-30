@@ -5158,7 +5158,12 @@ priv fn Paginator.place_table(
         && !first_row_avoid
         && first_tb_avoid_h <= 0.0
         && row_can_fragment_in(p, body_rows[0], avail_for_first_row)
-    if !p.page_is_empty
+    // A <thead> too tall to repeat (over a quarter of the page) may end the page alone, the
+    // rows starting on the next one: Chrome breaks between it and the first row then. (It
+    // breaks before the table when the header repeats: the next page shows it anyway.)
+    let head_may_end_page = thead_h > 0.0 && repeat_thead_h <= 0.0
+        && top_cap_h + table_top_inset + head_spacing + thead_h <= p.remaining_h() + FRAG_EPS
+    if !p.page_is_empty && !head_may_end_page
         && ((first_tb_avoid_h > 0.0
                 && (top_cap_h + table_top_inset + thead_h + first_tb_avoid_h) > p.remaining_h() + FRAG_EPS)
             || (first_need_h > p.remaining_h() + FRAG_EPS

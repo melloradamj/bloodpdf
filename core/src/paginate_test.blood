@@ -1971,6 +1971,23 @@ test "paginate grid row break: a stretched item's pushed line does not lengthen 
     assert pt_approx(pt_fills_bottom(green1.view_of()), red_b, 0.5)
 }
 
+// A header over a quarter of the page does not repeat, and Chrome lets it end a page alone when
+// the first row (break-inside: avoid) does not fit after it; a header that repeats moves with
+// the rows to the next page instead.
+test "paginate table: a header too tall to repeat stays on the page, the rows go to the next" {
+    let rows = "<tr><td style=\"height: 220pt\">ROW-A</td></tr><tr><td style=\"height: 220pt\">ROW-B</td></tr>"
+    let tall = pt_frag_html("<div style=\"height: 450pt\"></div><table style=\"border-collapse: collapse\"><thead><tr><th style=\"height: 220pt\">TALL-HEAD</th></tr></thead><tbody>$rows</tbody></table><style>tr { break-inside: avoid }</style>")
+    let out = pt_run_paginate(tall, RenderOptions.default())
+    assert pt_page_contains_text(out.pages[0], "TALL-HEAD")
+    assert !pt_page_contains_text(out.pages[0], "ROW-A")
+    assert pt_page_contains_text(out.pages[1], "ROW-A")
+    assert !pt_page_contains_text(out.pages[1], "TALL-HEAD")
+    let small = pt_frag_html("<div style=\"height: 600pt\"></div><table style=\"border-collapse: collapse\"><thead><tr><th style=\"height: 100pt\">SMALL-HEAD</th></tr></thead><tbody>$rows</tbody></table><style>tr { break-inside: avoid }</style>")
+    let out2 = pt_run_paginate(small, RenderOptions.default())
+    assert !pt_page_contains_text(out2.pages[0], "SMALL-HEAD")
+    assert pt_page_contains_text(out2.pages[1], "SMALL-HEAD") && pt_page_contains_text(out2.pages[1], "ROW-A")
+}
+
 test "paginate bottom-anchored absolute child of a fragmented block lands on its last page" {
     let html = pt_frag_html("<div style=\"position: relative; height: 900pt; border-bottom: 10pt solid #0000ff\"><p>ABS-TOP</p><div style=\"position: absolute; bottom: 20pt; left: 0\"><p>ABS-BOTTOM</p></div></div>")
     let out = pt_run_paginate(html, RenderOptions.default())

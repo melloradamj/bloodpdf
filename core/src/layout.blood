@@ -7901,6 +7901,10 @@ priv fn same_inline_atom_group(
         && cur.props.letter_spacing == run_props.letter_spacing
         && cur.props.word_spacing == run_props.word_spacing
         && cur.props.vertical_align == run_props.vertical_align
+        // vertical-align: <length> / <percentage> shifts the run (run_vertical_offset)
+        && cur.props.vertical_align_offset.kind == run_props.vertical_align_offset.kind
+        && cur.props.vertical_align_offset.value == run_props.vertical_align_offset.value
+        && cur.props.vertical_align_offset.pct == run_props.vertical_align_offset.pct
         && cur.link_href == run_href
         && cur.has_span_chrome == run_chrome
         && cur.props.text_underline == run_props.text_underline

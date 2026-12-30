@@ -6745,5 +6745,19 @@ test "layout min-content and max-content widths are rounded up to a LayoutUnit l
     assert lt_approx(lt_must_id(lo, "c").rect.w, 2133.0 * 0.75 / 64.0, 0.0005)
 }
 
+test "layout vertical-align length and percentage shift their own run" {
+    // "raised" follows "Base " in the same font: it is drawn 5px (3.75pt) higher, in a run of its own
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 1.4; }
+    </style></head><body><p id="p">Base <span style="vertical-align: 5px">raised</span> text <span style="vertical-align: -50%">low</span> end</p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let base = lt_run_with(lo, "Base")
+    assert !base.text.contains("raised")
+    assert lt_approx(lt_run_with(lo, "raised").y, base.y - 3.75, 0.01)
+    // -50% of the line height (14pt): 7pt lower
+    assert lt_approx(lt_run_with(lo, "low").y, base.y + 7.0, 0.01)
+}
 
 

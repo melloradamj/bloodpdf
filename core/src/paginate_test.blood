@@ -2157,6 +2157,29 @@ test "paginate a table caption that fits stays on the page with its header and f
     assert !pt_page_contains_text(out2.pages[1], "CAP-T")
 }
 
+// A table with collapsed borders and no <thead> that breaks: its first row on the next page
+// draws the top border its cells gave up to the row above, and starts at the page top (no
+// half border above it there), as Chrome draws it.
+test "paginate a collapsed-border table continues with its first row's top border at the page top" {
+    let rows = ""
+    for i in 0..60 {
+        rows.push("<tr><td>ROW</td></tr>")
+    }
+    let html = pt_frag_html("<style>table { border-collapse: collapse; width: 100% } td { border: 1px solid #ff0000; padding: 4px }</style><table>$rows</table>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() >= 2u64
+    let red0 = pt_page_fills(out.pages[0], 255u8, 0u8, 0u8)
+    let red1 = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    assert !red1.is_empty()
+    // The top border at the page top, as on the first page
+    assert pt_approx(pt_fills_top(red1.view_of()), pt_fills_top(red0.view_of()), 0.1)
+    // The first row on the first page is half a border (0.5px) below the table's top; on the
+    // next page it starts at the page top
+    let .Some(r0) = pt_page_find_text_run(out.pages[0], "ROW") else { assert false; return }
+    let .Some(r1) = pt_page_find_text_run(out.pages[1], "ROW") else { assert false; return }
+    assert pt_approx(r1.y, r0.y - 0.375, 0.05)
+}
+
 // A box with nothing to draw that runs past the last page's end still makes the next page, as
 // in Chrome (only a page the flow did not reach, after a margin, is left out).
 test "paginate an invisible box running past the end makes a last page" {

@@ -4349,10 +4349,13 @@ priv fn place_table_restore_cont_border(
     table_bdr_collapse: BorderCollapse,
     thead_h: f64,
 ) -> () {
+    // The first row on a later page draws the top border its cells gave up to the row above
+    // (collapsed borders are drawn once), with or without a repeated <thead> above it: Chrome
+    // draws the border there.
+    let _ = thead_h
     if !is_first_table_page
         && rows_on_page == 0u64
         && table_bdr_collapse == BorderCollapse.Collapse
-        && thead_h > 0.0
     {
         for ci in 0..row.children.len() {
             let csid = row.children[ci].style_id.to_u64()
@@ -4427,10 +4430,11 @@ priv fn table_break_after_advance(
     slice_start_y = p.cursor_y
     slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
     rows_on_page = 0u64
-    if table_bdr_collapse == BorderCollapse.Collapse && table_top_border > 0.0 {
+    let head_repeats = table_group_repeats(thead_h, p.page_content_h())
+    if table_bdr_collapse == BorderCollapse.Collapse && table_top_border > 0.0 && head_repeats {
         p.cursor_y = p.cursor_y + table_top_border
     }
-    if table_group_repeats(thead_h, p.page_content_h()) {
+    if head_repeats {
         emit_table_group_list(mut p, headers, x_offset, spacing_v, false)
     }
 }

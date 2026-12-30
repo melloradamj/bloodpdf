@@ -3468,6 +3468,10 @@ priv struct InlineAtom {
     // Style the atom was made with (push_text_atoms), STYLE_NONE for other atoms: a ::first-line
     // measures the atoms of the first line again with their first-line style
     src_sid: u32 = 0xFFFF_FFFFu32
+    // Downward shift of the inline boxes with `position: relative` and top / bottom around it
+    // (summed): drawn there, laid out where it was (CSS 2.1 §9.4.3). Tailwind's preflight
+    // places <sub> and <sup> this way.
+    rel_dy: f64 = 0.0
 }
 
 priv fn inline_has_chrome(s: ComputedStyle) -> bool {
@@ -4431,6 +4435,7 @@ priv fn collect_inline_atoms_inner(
         push_empty_inline_strut(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], sid, href, state.dom.quirks, avail_w)
     }
     add_inline_box_margins(mut atoms, first_atom, state.styled.pool.styles[sid.to_u64()], avail_w)
+    add_inline_relative_shift(mut atoms, first_atom, state.styled.pool.styles[sid.to_u64()])
     if !bidi_close.is_empty() {
         push_bidi_ctrl_atom(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], bidi_close)
     }
@@ -4492,6 +4497,28 @@ priv fn atom_before_struts(atoms: [InlineAtom], i: u64) -> u64 {
         }
     }
     atoms.len()
+}
+
+// A relatively positioned inline element's top / bottom (top wins; a percentage of an auto-height
+// containing block is 0) shifts the atoms of its content down / up when they are drawn.
+// left / right are not applied to inline elements.
+priv fn add_inline_relative_shift(mut atoms: Vec<InlineAtom>, first_atom: u64, s: ComputedStyle) -> () {
+    if s.position != Position.Relative {
+        return
+    }
+    let dy = if !s.top.is_auto() {
+        s.top.resolve(0.0)
+    } else if !s.bottom.is_auto() {
+        -s.bottom.resolve(0.0)
+    } else {
+        0.0
+    }
+    if dy == 0.0 {
+        return
+    }
+    for i in first_atom..atoms.len() {
+        atoms[i].rel_dy = atoms[i].rel_dy + dy
+    }
 }
 
 // An inline element's left and right margins (auto is 0) go on the first and last atoms of its
@@ -5709,6 +5736,7 @@ priv fn layout_inline_atoms_floats_ex(
                         let run_pad_t = a.span_pad_top
                         let run_pad_b = a.span_pad_bottom
                         let run_lh = a.line_height
+                        let run_rel_dy = a.rel_dy
 
                         let txt = ""
                         let run_w = 0.0
@@ -5728,7 +5756,7 @@ priv fn layout_inline_atoms_floats_ex(
                             if k > run_first_k && (cur.span_margin_left != 0.0 || atoms[k - 1u64].span_margin_right != 0.0) {
                                 break
                             }
-                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome) {
+                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, run_rel_dy) {
                                 break
                             }
                             if run_chrome && (!txt.is_empty() || !justified_chrome_segs.is_empty()) && cur.span_pad_left > 0.0 {
@@ -5806,7 +5834,7 @@ priv fn layout_inline_atoms_floats_ex(
                             let span_ascent = fonts.ascent_pt(run_font, run_props.font_size)
                             let span_descent = -fonts.descent_pt(run_font, run_props.font_size)
                             let text_y = baseline_y + compute_span_y_offset(
-                                fonts.is_truetype(run_font), run_props, span_ascent, span_descent, run_lh, emit_ctx
+                                fonts.is_truetype(run_font), run_props, run_rel_dy, span_ascent, span_descent, run_lh, emit_ctx
                             )
                             let sp_r_start = state.runs.len().to_u32()
                             let sp_r_len: u16 = 0u16
@@ -5852,6 +5880,7 @@ priv fn layout_inline_atoms_floats_ex(
                                     pad_b: run_pad_b
                                     lh: run_lh
                                     est_w: run_w
+                                    rel_dy: run_rel_dy
                                 },
                                 run_start_x, emit_ctx, mut line_children, mut line_run_indices,
                             )
@@ -5950,6 +5979,8 @@ priv struct InlineSpanGeom {
     pad_b: f64
     lh: f64
     est_w: f64
+    // InlineAtom.rel_dy of the run's atoms
+    rel_dy: f64 = 0.0
 }
 
 @derive(Copy)
@@ -6000,6 +6031,7 @@ priv fn same_inline_atom_group(
     run_props: InlineTextProps,
     run_href: str,
     run_chrome: bool,
+    run_rel_dy: f64,
 ) -> bool {
     cur.font_id == run_font
         && cur.props.font_size == run_props.font_size
@@ -6014,6 +6046,7 @@ priv fn same_inline_atom_group(
         && cur.props.shadow_sid == run_props.shadow_sid
         && cur.props.text_overline == run_props.text_overline
         && cur.props.num_set == run_props.num_set
+        && cur.rel_dy == run_rel_dy
 }
 
 priv fn emit_atomic_inline_atom(
@@ -6038,7 +6071,7 @@ priv fn emit_atomic_inline_atom(
         } else {
             0.0
         }
-        shift_box_tree(mut state, mut ab, box_x - ab.rect.x, (box_y + va_off) - ab.rect.y)
+        shift_box_tree(mut state, mut ab, box_x - ab.rect.x, (box_y + va_off + a.rel_dy) - ab.rect.y)
         line_children.push(move ab)
         return pen_x + a.width
     }
@@ -6048,6 +6081,7 @@ priv fn emit_atomic_inline_atom(
 priv fn compute_span_y_offset(
     is_ttf: bool,
     run_props: InlineTextProps,
+    rel_dy: f64,
     span_ascent: f64,
     span_descent: f64,
     run_lh: f64,
@@ -6066,7 +6100,7 @@ priv fn compute_span_y_offset(
     if !run_props.vertical_align_offset.is_auto() {
         y_off = y_off - run_props.vertical_align_offset.resolve(run_lh)
     }
-    y_off
+    y_off + rel_dy
 }
 
 // The padding, border and background of an inline box with no content (an Strut atom): a box as
@@ -6084,7 +6118,7 @@ priv fn emit_empty_inline_box(
     }
     let span_ascent = fonts.ascent_pt(a.font_id, a.props.font_size)
     let span_descent = -fonts.descent_pt(a.font_id, a.props.font_size)
-    let text_y = ctx.baseline_y + compute_span_y_offset(fonts.is_truetype(a.font_id), a.props, span_ascent, span_descent, a.line_height, ctx)
+    let text_y = ctx.baseline_y + compute_span_y_offset(fonts.is_truetype(a.font_id), a.props, a.rel_dy, span_ascent, span_descent, a.line_height, ctx)
     let span_w = a.span_pad_left + a.span_pad_right
     push_inline_span_box(
         mut state, a.span_style_id, a.link_href, pen_x, pen_x + a.span_pad_left, text_y, span_ascent, span_descent,
@@ -6223,7 +6257,7 @@ priv fn emit_inline_text_run_shaped(
     let span_descent = -fonts.descent_pt(run_font, run_props.font_size)
     let text_x = run_start_x + (if geom.has_chrome { geom.pad_l } else { 0.0 })
     let text_y = ctx.baseline_y + compute_span_y_offset(
-        fonts.is_truetype(run_font), run_props, span_ascent, span_descent, geom.lh, ctx
+        fonts.is_truetype(run_font), run_props, geom.rel_dy, span_ascent, span_descent, geom.lh, ctx
     )
     let do_snap = !(ctx.line_has_sub_sup
         || run_props.vertical_align == VerticalAlign.Super
@@ -6504,6 +6538,7 @@ priv fn emit_bidi_line_atoms(
         let run_pad_t = a.span_pad_top
         let run_pad_b = a.span_pad_bottom
         let run_lh = a.line_height
+        let run_rel_dy = a.rel_dy
         let txt = ""
         let est_w = 0.0
         let own_s = run_pad_l > 0.0
@@ -6520,7 +6555,7 @@ priv fn emit_bidi_line_atoms(
             if extra_space_w > 0.0 && (cur.kind is InlineAtomKind.Space { .. }) && !cur.has_span_chrome {
                 break
             }
-            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome) {
+            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, run_rel_dy) {
                 break
             }
             let seg_pl = if cs.byte_start == 0u64 { cur.span_pad_left } else { 0.0 }
@@ -6570,6 +6605,7 @@ priv fn emit_bidi_line_atoms(
                         pad_b: run_pad_b
                         lh: run_lh
                         est_w
+                        rel_dy: run_rel_dy
                     }
                 }
             })
@@ -8734,57 +8770,6 @@ priv struct BlockLayoutSetup {
     has_after: bool
 }
 
-priv fn build_block_style_id(mut state: LayoutState, node_id: u32, avail_w: f64) -> u32 {
-    let sid = state.styled.node_style_id(node_id)
-    if state.dom.node_tag_is(node_id, "fieldset") {
-        let s = state.styled.pool.styles[sid.to_u64()]
-        if border_side_w(s.border_top) == 0.0
-            && border_side_w(s.border_right) == 0.0
-            && border_side_w(s.border_bottom) == 0.0
-            && border_side_w(s.border_left) == 0.0
-        {
-            let ms = state.styled.pool.get(sid)
-            let fs_b = BorderSide { width: 0.75, style: BorderStyle.Solid, color: Color.rgb(148u8, 163u8, 184u8) }
-            ms.border_top = fs_b
-            ms.border_right = fs_b
-            ms.border_bottom = fs_b
-            ms.border_left = fs_b
-            if ms.padding_top.resolve(avail_w) == 0.0 && ms.padding_left.resolve(avail_w) == 0.0 {
-                ms.padding_top = Length.pt(8.0)
-                ms.padding_right = Length.pt(10.0)
-                ms.padding_bottom = Length.pt(8.0)
-                ms.padding_left = Length.pt(10.0)
-            }
-            return state.styled.pool.intern(move ms)
-        }
-    } else if state.dom.node_tag_is(node_id, "button") {
-        let s = state.styled.pool.styles[sid.to_u64()]
-        if s.background_color.is_transparent()
-            && s.background_gradient.is_none()
-            && border_side_w(s.border_top) == 0.0
-        {
-            let ms = state.styled.pool.get(sid)
-            ms.background_color = Color.rgb(241u8, 245u8, 249u8)
-            let bt_b = BorderSide { width: 0.75, style: BorderStyle.Solid, color: Color.rgb(100u8, 116u8, 139u8) }
-            ms.border_top = bt_b
-            ms.border_right = bt_b
-            ms.border_bottom = bt_b
-            ms.border_left = bt_b
-            if ms.border_radius.is_zero() {
-                ms.border_radius = CornerRadii.uniform(3.0)
-            }
-            if ms.padding_top.resolve(avail_w) == 0.0 && ms.padding_left.resolve(avail_w) == 0.0 {
-                ms.padding_top = Length.pt(3.5)
-                ms.padding_right = Length.pt(8.0)
-                ms.padding_bottom = Length.pt(3.5)
-                ms.padding_left = Length.pt(8.0)
-            }
-            return state.styled.pool.intern(move ms)
-        }
-    }
-    sid
-}
-
 priv fn compute_block_setup(
     state: LayoutState,
     node_id: u32,
@@ -8799,22 +8784,6 @@ priv fn compute_block_setup(
     let pad = resolve_padding(s, avail_w)
     let border = resolve_border(s)
     let margin = resolve_margin(s, avail_w)
-
-    if tag == "fieldset" {
-        if border.top == 0.0 && border.right == 0.0 && border.bottom == 0.0 && border.left == 0.0 {
-            border = EdgeValues { top: 0.75, right: 0.75, bottom: 0.75, left: 0.75 }
-            if pad.top == 0.0 && pad.left == 0.0 {
-                pad = EdgeValues { top: 8.0, right: 10.0, bottom: 8.0, left: 10.0 }
-            }
-        }
-    } else if tag == "button" {
-        if s.background_color.is_transparent() && s.background_gradient.is_none() && border.top == 0.0 {
-            border = EdgeValues { top: 0.75, right: 0.75, bottom: 0.75, left: 0.75 }
-            if pad.top == 0.0 && pad.left == 0.0 {
-                pad = EdgeValues { top: 3.5, right: 8.0, bottom: 3.5, left: 8.0 }
-            }
-        }
-    }
 
     let v_chrome = pad.top + pad.bottom + border.top + border.bottom
     let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, true, block_cb_is_rtl(state, node_id, s), mut margin)
@@ -8939,7 +8908,7 @@ priv fn layout_block_push_hr(
     href: str,
     mut out: Vec<LayoutBox>,
 ) -> () {
-    let sid = build_block_style_id(mut state, node_id, setup.box_w)
+    let sid = state.styled.node_style_id(node_id)
     let b = layout_block_hr(
         mut state, node_id, sid, setup.pad, setup.border, setup.margin,
         setup.box_w, setup.cw, avail_h, setup.content_x, href,
@@ -8958,7 +8927,7 @@ priv fn layout_block_try_fast_leaf(
     mut out: Vec<LayoutBox>,
 ) -> bool {
     let only_cid = state.dom.first_child(node_id)
-    let sid = build_block_style_id(mut state, node_id, avail_w)
+    let sid = state.styled.node_style_id(node_id)
     if layout_block_fast_leaf_text(
         mut state, mut fonts, node_id, only_cid, sid, setup.pad, setup.border, setup.margin,
         setup.box_w, setup.cw, avail_h, setup.content_x, setup.content_y, setup.v_chrome, href,
@@ -9557,7 +9526,7 @@ priv fn layout_block_finalize_push(
     move children_boxes: Vec<LayoutBox>,
     mut out: Vec<LayoutBox>,
 ) -> () {
-    let sid = build_block_style_id(mut state, node_id, avail_w)
+    let sid = state.styled.node_style_id(node_id)
     let cursor_y = cursor_y_in
     let col_rules: Vec<Rect> = []
     let mc_flow: Vec<LayoutBox> = []
@@ -13579,7 +13548,19 @@ priv fn layout_table_box_impl(
         let target_w = if table_has_explicit_w {
             std.f64.max(avail_cols_w, guess_min)
         } else {
-            std.f64.clamp(avail_cols_w, guess_min, std.f64.max(guess_min, guess_max))
+            // An auto-width table is as wide as its columns want, within its container, then
+            // within its max-width and min-width (min-width wins; never below the columns'
+            // minimum): Tailwind's `min-w-full` table fills its container.
+            let eff_border = EdgeValues { top: eff_border_t, right: eff_border_r, bottom: eff_border_b, left: eff_border_l }
+            let spacing_all = spacing_h * (num_cols + 1u64).to_f64()
+            let t = std.f64.clamp(avail_cols_w, guess_min, std.f64.max(guess_min, guess_max))
+            if s.max_width.resolve_opt(avail_w) is .Some(mx) {
+                t = std.f64.max(guess_min, std.f64.min(t, to_content_w(s, mx, eff_pad, eff_border) - spacing_all))
+            }
+            if s.min_width.resolve_opt(avail_w) is .Some(mn) {
+                t = std.f64.max(t, to_content_w(s, mn, eff_pad, eff_border) - spacing_all)
+            }
+            t
         }
 
         if target_w <= guess_min + 0.001 {

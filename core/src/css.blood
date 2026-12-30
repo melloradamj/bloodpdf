@@ -2558,7 +2558,10 @@ pub fn parse_inline_declarations(style_attr: str) -> Vec<CssDeclaration> {
             css_webkit_alias(std.text.ascii_lower_str(raw_prop))
         }
         let raw_val = css_slice(trimmed, colon + 1, trimmed.len()).trim()
-        if prop.is_empty() || raw_val.is_empty() {
+        // A custom property may be empty (`--tw-ring-inset: ;`, CSS Variables 2 §2): var()
+        // then substitutes nothing. Tailwind v3 starts its ring and shadow values with one.
+        let is_custom = prop.starts_with("--")
+        if prop.is_empty() || (raw_val.is_empty() && !is_custom) {
             continue
         }
         let important = false
@@ -2571,7 +2574,7 @@ pub fn parse_inline_declarations(style_attr: str) -> Vec<CssDeclaration> {
                 val = css_slice(before_imp, 0, before_imp.len() - 1).trim()
             }
         }
-        if !val.is_empty() {
+        if !val.is_empty() || is_custom {
             decls.push(CssDeclaration { property: prop, value: val, important })
         }
     }
@@ -6301,7 +6304,7 @@ priv fn css_prop_is_inherited(prop: str) -> bool {
     packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;list-style-image;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;font-variant-numeric;font-feature-settings;text-underline-offset;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;list-style-image;text-underline-offset;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;list-style-image;text-underline-offset;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;"
 
 priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_parent: bool, prop: str) -> bool {
     let pid = packed_str_idx(CSS_COPY_PROPS, prop)
@@ -6371,6 +6374,20 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         60 => { dst.font_feat_on = src.font_feat_on; dst.font_feat_off = src.font_feat_off }
         61 => dst.list_style_image_url = src.list_style_image_url.clone()
         62 => dst.text_underline_offset = src.text_underline_offset
+        // `text-decoration: inherit` (Tailwind's preflight on <a>) takes the parent's own lines,
+        // dropping the UA underline when the parent has none.
+        63 => {
+            dst.text_underline = src.text_underline
+            dst.text_line_through = src.text_line_through
+            dst.text_overline = src.text_overline
+            dst.text_decoration_color = src.text_decoration_color
+            dst.text_decoration_style = src.text_decoration_style
+            dst.text_decoration_thickness = src.text_decoration_thickness
+        }
+        64 => { dst.text_underline = src.text_underline; dst.text_line_through = src.text_line_through; dst.text_overline = src.text_overline }
+        65 => dst.text_decoration_color = src.text_decoration_color
+        66 => dst.text_decoration_style = src.text_decoration_style
+        67 => dst.text_decoration_thickness = src.text_decoration_thickness
         _ => return false
     }
     true
@@ -8749,6 +8766,16 @@ priv fn css_apply_legacy_block_align(mut s: ComputedStyle, parent: ComputedStyle
     }
 }
 
+// Marks the rules in `ids` as matched by an element (CssStyleSession.rule_hit).
+priv fn css_mark_rule_hits(mut rule_hit: Vec<u8>, ids: [u32]) {
+    for id in ids {
+        let i = id.to_u64()
+        if i < rule_hit.len() && rule_hit[i] == RULE_HIT_NONE {
+            rule_hit[i] = RULE_HIT_NEW
+        }
+    }
+}
+
 priv fn css_compute_single_element(
     tree: DomTree,
     dom: CssDomIndex,
@@ -8779,6 +8806,7 @@ priv fn css_compute_single_element(
     mut matched_marker: Vec<CssMatchedDecl>,
     mut matched_line_letter: Vec<CssMatchedDecl>,
     ch_faces: [FontChFace],
+    mut rule_hit: Vec<u8>,
 ) -> bool {
     let idx = node_id.to_u64()
     let parent_sid = node_style[parent_id.to_u64()]
@@ -8905,6 +8933,11 @@ priv fn css_compute_single_element(
     if !index.universal.is_empty() {
         css_collect_matching_rule_ids(index.universal.view_of(), tree, dom, index, node_id, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut line_letter_ids, mut any_custom_prop)
     }
+    css_mark_rule_hits(mut rule_hit, main_ids.view_of())
+    css_mark_rule_hits(mut rule_hit, before_ids.view_of())
+    css_mark_rule_hits(mut rule_hit, after_ids.view_of())
+    css_mark_rule_hits(mut rule_hit, marker_ids.view_of())
+    css_mark_rule_hits(mut rule_hit, line_letter_ids.view_of())
 
     let style_span = css_node_find_attr_span(tree, node_id, dom.style_name_id)
     let has_inline_style = match style_span {
@@ -9169,10 +9202,19 @@ pub struct CssStyleSession {
     // The registered fonts' "0" advances, for the `ch` unit (set by the engine before styling;
     // empty: `ch` is 0.5em, 0.6em in a monospace family)
     pub ch_faces: Vec<FontChFace>
+    // Per rule of `index`: RULE_HIT_NONE until an element (or one of its pseudo-elements) matches
+    // it, then RULE_HIT_NEW until warn_unsupported_props has checked its declarations, then
+    // RULE_HIT_CHECKED. Only the rules a page uses warn about the properties they hold.
+    rule_hit: Vec<u8>
 }
+
+const RULE_HIT_NONE: u8 = 0u8
+const RULE_HIT_NEW: u8 = 1u8
+const RULE_HIT_CHECKED: u8 = 2u8
 
 pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: f64) -> CssStyleSession {
     let index = css_index_rules(ua_stylesheet(), stylesheet)
+    let rule_hit = Vec.filled<u8>(index.rules.len(), RULE_HIT_NONE)
     CssStyleSession {
         index
         pool: StylePool.new()
@@ -9200,6 +9242,7 @@ pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: 
         child_tmp: []
         quote_depth: 0
         ch_faces: []
+        rule_hit
     }
 }
 
@@ -9264,6 +9307,7 @@ priv fn css_session_walk_subtree(
             let doc_style = ComputedStyle.default()
             doc_style.display = Display.Block
             let doc_styled = false
+            let doc_hits: Vec<u32> = []
             if !has_html {
                 let h_matched: Vec<CssMatchedDecl> = []
                 if s.index.by_tag.lookup("html") is .Some(bi) {
@@ -9271,6 +9315,7 @@ priv fn css_session_walk_subtree(
                         let r = s.index.rules[rid.to_u64()]
                         if !r.is_ua && r.sel.compounds.len() == 1 && css_compound_is_plain(r.sel.compounds[0]) {
                             css_push_rule_decls(mut h_matched, r)
+                            doc_hits.push(rid)
                         }
                     }
                 }
@@ -9281,6 +9326,7 @@ priv fn css_session_walk_subtree(
                         && r.sel.compounds[0].id.is_empty() && r.sel.compounds[0].classes.is_empty()
                     {
                         css_push_rule_decls(mut h_matched, r)
+                        doc_hits.push(rid)
                     }
                 }
                 if !h_matched.is_empty() {
@@ -9303,6 +9349,7 @@ priv fn css_session_walk_subtree(
                         {
                             if !r.is_ua { has_author_body = true }
                             css_push_rule_decls(mut b_matched, r)
+                            doc_hits.push(rid)
                         }
                     }
                 }
@@ -9319,6 +9366,7 @@ priv fn css_session_walk_subtree(
             if doc_styled {
                 s.node_style[idx] = pool.intern(move doc_style)
             }
+            css_mark_rule_hits(mut s.rule_hit, doc_hits.view_of())
             if item.depth < CSS_MAX_DEPTH {
                 s.child_tmp.truncate(0)
                 let cid = tree.nodes[idx].first_child
@@ -9374,6 +9422,7 @@ priv fn css_session_walk_subtree(
             mut s.matched_marker,
             mut s.matched_line_letter,
             s.ch_faces.view_of(),
+            mut s.rule_hit,
         )
         let next_cp_scope = if defined_cp { item.node_id } else { item.cp_scope }
 
@@ -9885,18 +9934,30 @@ priv fn css_note_inline_prop_names(text: str, svg: bool, mut checked: Vec<str>, 
 }
 
 // Adds a warning "unsupported CSS property: <name>" (once per name) for each property the
-// engine does not read, in the rules and in the style="" attributes of the nodes from
-// `from_node` on, so a caller can render the page another way. Style sheets and SVG elements'
-// style="" may also hold SVG properties.
-pub fn css_warn_unsupported_props(rules: [CssRule], dom: DomTree, from_node: u64, mut warnings: Vec<str>) {
+// engine does not read in the author rules that an element or one of its pseudo-elements has
+// matched since the last call (rule_hit), in rule order, so a caller can render the page
+// another way. A rule no element matches (most of a framework's style sheet) draws nothing, in
+// Chrome too: it does not warn. Called after each styling pass (a streamed table's later rows
+// match rules too). Style sheets reach SVG shapes too (ComputedStyle.svg_props), so their SVG
+// properties are read.
+pub fn CssStyleSession.warn_unsupported_props(mut s: CssStyleSession, mut warnings: Vec<str>) {
     let checked: Vec<str> = []
-    let checked_svg: Vec<str> = []
-    // Style sheets reach SVG shapes too (ComputedStyle.svg_props), so their SVG properties are read.
-    for r in rules {
-        for d in r.declarations {
-            css_note_unsupported(d.property, true, mut checked_svg, mut warnings)
+    for i in 0..s.rule_hit.len() {
+        if s.rule_hit[i] != RULE_HIT_NEW { continue }
+        s.rule_hit[i] = RULE_HIT_CHECKED
+        if s.index.rules[i].is_ua { continue }
+        for d in s.index.rules[i].declarations {
+            css_note_unsupported(d.property, true, mut checked, mut warnings)
         }
     }
+}
+
+// Adds a warning "unsupported CSS property: <name>" (once per name) for each property the
+// engine does not read in the style="" attributes of the nodes from `from_node` on. SVG
+// elements' style="" may also hold SVG properties.
+pub fn css_warn_unsupported_inline_props(dom: DomTree, from_node: u64, mut warnings: Vec<str>) {
+    let checked: Vec<str> = []
+    let checked_svg: Vec<str> = []
     let seen_texts: Vec<str> = []
     let style_id = for k in 0..dom.tag_pool.len() { if dom.tag_pool[k] == "style" { break k } } else { dom.tag_pool.len() }
     if style_id >= dom.tag_pool.len() { return }

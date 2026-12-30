@@ -5693,3 +5693,81 @@ test "the anonymous flex item of a flex container's text does not repaint its ba
     }
     assert blue == 1
 }
+
+// Tailwind's preflight places <sub> and <sup> with position: relative and bottom / top (and
+// vertical-align: baseline): the text is drawn shifted, the line keeps its height.
+test "layout: a relatively positioned inline element is drawn at its top / bottom offset" {
+    let base = lt_run_layout("<html><body style=\"margin:0\"><p id=\"p\" style=\"margin:0;font-size:20px\">A B C</p></body></html>", 400.0, 400.0)
+    let html = """
+    <html><head><style>
+      sub, sup { vertical-align: baseline; position: relative; }
+      sup { top: -6pt } sub { bottom: -3pt }
+    </style></head><body style="margin:0"><p id="p" style="margin:0;font-size:20px">A <sup>B</sup> <sub>C</sub> <span style="position:relative;top:2pt"><b>D</b></span> <span style="position:relative;top:1pt"><span style="position:relative;bottom:-1pt">E</span></span></p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let ya = lt_run_with(lo, "A").y
+    assert lt_approx(lt_run_with(lo, "B").y - ya, -6.0, 0.01)
+    assert lt_approx(lt_run_with(lo, "C").y - ya, 3.0, 0.01)
+    assert lt_approx(lt_run_with(lo, "D").y - ya, 2.0, 0.01)
+    assert lt_approx(lt_run_with(lo, "E").y - ya, 2.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "p").rect.h, lt_must_id(base, "p").rect.h, 0.01)
+}
+
+// Tailwind's `min-w-full` on a table: an auto-width table is never narrower than its min-width.
+test "layout: an auto-width table grows to its min-width and stays within its max-width" {
+    let html = """
+    <html><body style="margin:0"><div style="width:400pt">
+      <table id="t" style="min-width:100%;border-spacing:0"><tr><td>a</td><td>b</td></tr></table>
+      <table id="u" style="max-width:120pt;border-spacing:0"><tr><td>one two three four five six seven eight nine ten</td></tr></table>
+    </div></body></html>
+    """
+    let lo = lt_run_layout(html, 600.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "t").rect.w, 400.0, 0.01)
+    assert lt_must_id(lo, "u").rect.w <= 120.01
+}
+
+// Tailwind's preflight removes the borders and padding of <fieldset> (and button borders and
+// backgrounds): Chrome draws none, so bloodpdf adds no default ones either.
+test "layout: a fieldset or button whose borders the page removes draws none" {
+    let html = """
+    <html><head><style>
+      *, ::before, ::after { box-sizing: border-box; border: 0 solid #e5e7eb }
+      fieldset { margin: 0; padding: 0 } button { padding: 0; background-color: transparent }
+    </style></head><body style="margin:0">
+      <fieldset id="f"><div id="c">x</div></fieldset>
+      <button id="b" style="display:block">btn</button>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let f = lt_must_id(lo, "f").rect
+    let c = lt_must_id(lo, "c").rect
+    assert lt_approx(c.x, f.x, 0.01) && lt_approx(c.y, f.y, 0.01)
+    assert lt_approx(f.h, c.h, 0.01)
+    let b = lt_must_id(lo, "b")
+    assert lt_approx(lt_run_with(lo, "btn").x, b.rect.x, 0.01)
+    let page = lt_paint_single_page(html, 400.0, 400.0)
+    assert lt_count_fill_color(page, Color.rgb(148u8, 163u8, 184u8)) == 0u32
+}
+
+// Tailwind v3's ring is `inset 0 0 0 0px #fff, inset 0 0 0 1px <color>` with ring-inset: the
+// 0px shadow paints nothing and the 1px one is 1px (0.75pt) wide.
+test "paint: an inset box-shadow band is as wide as its spread" {
+    let html = """
+    <html><body style="margin:0"><div style="width:100pt;height:50pt;box-shadow:inset 0 0 0 0px #00ff00, inset 0 0 0 1px #ff0000"></div></body></html>
+    """
+    let page = lt_paint_single_page(html, 400.0, 400.0)
+    assert lt_count_fill_color(page, Color.rgb(0u8, 255u8, 0u8)) == 0u32
+    let n: u32 = 0u32
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { rect, color, .. } => {
+                if color == Color.rgb(255u8, 0u8, 0u8) {
+                    n += 1u32
+                    assert lt_approx(std.f64.min(rect.w, rect.h), 0.75, 0.001)
+                }
+            }
+            _ => ()
+        }
+    }
+    assert n == 4u32
+}

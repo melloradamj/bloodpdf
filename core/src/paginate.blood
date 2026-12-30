@@ -5533,7 +5533,9 @@ priv fn paint_inset_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: C
         let base_alpha = sh.color.alpha_f64()
         for step in 0..steps {
             let t = (step + 1u32).to_f64() / steps.to_f64()
-            let band = std.f64.max(1.0, sh.spread + sh.blur * t * 0.65)
+            // The band is the spread (plus some blur), offset to one side: `inset 0 0 0 0px`
+            // (Tailwind v3's ring offset shadow) paints nothing, and a 1px ring is 1px wide.
+            let band = sh.spread + sh.blur * t * 0.65
             let layer_a = if steps == 1u32 { base_alpha } else { base_alpha * (1.0 - t * 0.55) / 2.2 }
             let alpha_u8 = std.f64.clamp(layer_a * 255.0, 1.0, 255.0).to_u8()
             let col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, alpha_u8)

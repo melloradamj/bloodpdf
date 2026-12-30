@@ -101,6 +101,9 @@ pub struct LayoutOutput {
     pub images: Vec<DecodedImage>
     pub warnings: Vec<str>
     pub lazy_ctx: Option<LazyTableContext>
+    // The query containers' content box sizes (pt), by node: the next styling pass evaluates
+    // @container rules and cq units with them
+    pub cq_sizes: Map<u32, ContainerSize> = Map.new()
 }
 
 @derive(Copy)
@@ -206,6 +209,8 @@ priv struct LayoutState {
     edge_mru_a_id: u32
     edge_mru_b: BoxEdges
     edge_mru_b_id: u32
+    // The query containers' content box sizes (pt), by node (container queries)
+    cq_sizes: Map<u32, ContainerSize> = Map.new()
 }
 
 priv struct SvgNaturalEntry {
@@ -1730,6 +1735,14 @@ priv fn empty_box_sid(kind: BoxKind, style_id: u32) -> LayoutBox {
 }
 
 priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: u32, inherited_href: str) -> () {
+    // A query container's content box size, for the next styling pass (container queries).
+    if state.styled.pool.styles[b.style_id.to_u64()].container_type != CONTAINER_NONE {
+        let e = state.edges.edges[b.edges_id.to_u64()]
+        state.cq_sizes.insert(node_id, ContainerSize {
+            w: std.f64.max(0.0, b.rect.w - e.border.left - e.border.right - e.padding.left - e.padding.right)
+            h: std.f64.max(0.0, b.rect.h - e.border.top - e.border.bottom - e.padding.top - e.padding.bottom)
+        })
+    }
     let z = state.styled.pool.styles[b.style_id.to_u64()].z_index
     let nidx = node_id.to_u64()
     let has_attrs = nidx < state.dom.nodes.len()
@@ -2104,6 +2117,12 @@ priv fn measure_node_intrinsic(
     if s.width.kind == LengthKind.Pt {
         let cw = to_content_w(s, s.width.value, pad, border)
         let outer = cw + h_chrome + h_margin
+        return IntrinsicWidths { min_w: outer, max_w: outer }
+    }
+    // A query container (container-type inline-size or size) has inline-size containment: its
+    // min- and max-content widths are those of an empty box (CSS Contain 2 §3.2).
+    if s.container_type != CONTAINER_NONE && s.display != Display.Inline {
+        let outer = h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
     }
 
@@ -8876,6 +8895,7 @@ priv fn compute_block_setup(
         && state.dom.nodes[fc.to_u64()].kind == NodeKind.Text
 
     let can_fast_leaf = !has_parent_floats
+        && s.container_type == CONTAINER_NONE
         && s.first_line_sid == 0u32
         && state.fl_target != node_id
         && is_single_text_child
@@ -9579,8 +9599,9 @@ priv fn layout_block_finalize_push(
         mc_info = .Some(info)
     }
 
-    let auto_ch = std.f64.max(0.0, cursor_y - setup.content_y)
     let s = state.styled.pool.styles[sid.to_u64()]
+    // container-type: size has size containment: its auto height is that of an empty box.
+    let auto_ch = if s.container_type == CONTAINER_SIZE { 0.0 } else { std.f64.max(0.0, cursor_y - setup.content_y) }
     let is_cell = is_table_cell_node(state.dom, node_id, s)
     let final_ch = resolve_block_final_ch(is_cell, s, auto_ch, setup.cw, avail_h, setup.pad, setup.border, false)
     if is_cell && final_ch > auto_ch {
@@ -17737,6 +17758,7 @@ priv fn layout_state_finish(move state: LayoutState, move root_box: LayoutBox, m
         images: move state.images
         warnings: move state.warnings
         lazy_ctx: move lazy_ctx
+        cq_sizes: move state.cq_sizes
     }
 }
 

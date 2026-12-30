@@ -5911,3 +5911,31 @@ test "text-overflow ellipsis rounds its width like Chrome and applies to pre tex
     assert lt_text_of(lo, "b").ends_with(ell)
     assert lt_text_of(lo, "c").contains(ell)
 }
+
+test "query containers: independent formatting context, inline-size and size containment, sizes reported" {
+    let html = """
+        <html><head><style>
+        body { margin: 0 }
+        .c { container-type: inline-size }
+        .c h2 { margin: 20px 0; font-size: 20px; line-height: 20px }
+        .f { float: left; container-type: inline-size; padding: 4px }
+        .s { clear: both; container-type: size; padding: 2px }
+        </style></head><body>
+        <div id="c" class="c"><h2 id="h">heading</h2></div>
+        <div id="f" class="f">float text</div>
+        <div id="s" class="s">size container</div>
+        </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // The heading's margins stay inside the container (15pt + 15pt line + 15pt).
+    let c = lt_must_id(lo, "c")
+    assert lt_approx(c.rect.h, 45.0, 0.1)
+    // A float container's width ignores its content: only its padding (8px = 6pt).
+    let f = lt_must_id(lo, "f")
+    assert lt_approx(f.rect.w, 6.0, 0.1)
+    // container-type: size: an auto height ignores the content (padding 4px = 3pt).
+    let s = lt_must_id(lo, "s")
+    assert lt_approx(s.rect.h, 3.0, 0.1)
+    // The containers' content box sizes are reported for container queries.
+    assert lo.cq_sizes.len() == 3u64
+}

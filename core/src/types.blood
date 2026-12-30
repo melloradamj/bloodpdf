@@ -1444,6 +1444,18 @@ pub struct ContainerCond {
     pub parent: u32
 }
 
+pub const CONTAINER_NONE: u8 = 0u8
+pub const CONTAINER_INLINE_SIZE: u8 = 1u8
+pub const CONTAINER_SIZE: u8 = 2u8
+
+// A query container's content box size (pt) from a layout, by node id: the next styling pass
+// evaluates @container rules and cq units with it.
+@derive(Copy)
+pub struct ContainerSize {
+    pub w: f64
+    pub h: f64
+}
+
 pub struct Stylesheet {
     pub rules: Vec<CssRule>
     pub page_rules: Vec<PageRule>
@@ -1657,6 +1669,10 @@ pub struct ComputedStyle {
     // p, h1-h6, ul, ol, dl, menu, dir, blockquote, pre, listing, xmp, plaintext), which Blink
     // drops where it collapses into the start of the body or a table cell.
     pub margin_top_quirk: bool = false
+    // container-type: CONTAINER_NONE (normal), CONTAINER_INLINE_SIZE or CONTAINER_SIZE, and the
+    // container-name idents (space-separated; empty: none)
+    pub container_type: u8 = 0u8
+    pub container_name: str = ""
     pub text_indent_pct: f64
     // display: contents (with display Inline): the element makes no box of its own; the layout's
     // DOM fixup lays its children out in its place (contents_fixup_dom)
@@ -2256,6 +2272,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.background_repeat != b.background_repeat
         || !len_eq(a.vertical_align_offset, b.vertical_align_offset)
         || a.margin_top_quirk != b.margin_top_quirk || a.transform_3d != b.transform_3d
+        || a.container_type != b.container_type || a.container_name != b.container_name
     {
         return false
     }

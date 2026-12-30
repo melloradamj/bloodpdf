@@ -3239,3 +3239,27 @@ test "@property registers custom properties: initial value, inherits false, synt
         assert css_test_approx(st.pool.get(bsid.to_owned()).width.value, 90.0)
     }
 }
+
+test "container query features: min-/max-, range syntax, orientation, aspect-ratio, preludes" {
+    // A 300 x 100 pt container (400 x 133.33px).
+    assert css_cq_eval_feature("min-width: 400px", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    assert css_cq_eval_feature("max-width: 399px", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_FALSE
+    assert css_cq_eval_feature("width > 399px", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    assert css_cq_eval_feature("400px <= width < 500px", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    assert css_cq_eval_feature("500px > inline-size >= 401px", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_FALSE
+    assert css_cq_eval_feature("100pt < height", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_FALSE
+    assert css_cq_eval_feature("orientation: landscape", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    assert css_cq_eval_feature("aspect-ratio > 2/1", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    // em is the container's font size (12pt here: 25em = 300pt).
+    assert css_cq_eval_feature("width >= 25em", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    assert css_cq_eval_feature("color", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_UNKNOWN
+    assert css_cq_needed_type("(min-width: 1px) and (height > 2px)") == CONTAINER_SIZE
+    assert css_cq_needed_type("style(--x: 1)") == CONTAINER_NONE
+    assert css_cq_needed_type("(width > 1px) or style(--x)") == CONTAINER_INLINE_SIZE
+    assert css_parse_container_prelude("card (min-width: 1px)") == .Some(("card", "(min-width: 1px)"))
+    assert css_parse_container_prelude("not (min-width: 1px)") == .Some(("", "not (min-width: 1px)"))
+    assert css_parse_container_type("inline-size") == .Some(CONTAINER_INLINE_SIZE)
+    assert css_parse_container_type("bogus") is .None
+    assert css_parse_container_names("a b") == .Some("a b")
+    assert css_parse_container_names("none") == .Some("")
+}

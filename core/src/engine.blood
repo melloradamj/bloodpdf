@@ -108,6 +108,25 @@ priv fn sheet_add_late_styles(
         ord = o
     }
     let late_sheet = merge_stylesheets(parsed)
+    // Their @property registrations, and their @container conditions after the sheet's.
+    for pr in late_sheet.properties {
+        setup.sheet.properties.push(pr.clone())
+    }
+    let cq_base = setup.sheet.containers.len().to_u32()
+    for cc in late_sheet.containers {
+        setup.sheet.containers.push(ContainerCond {
+            name: cc.name.clone()
+            query: cc.query.clone()
+            parent: if cc.parent == 0u32 { 0u32 } else { cc.parent + cq_base }
+        })
+    }
+    if cq_base > 0u32 {
+        for lr in mut late_sheet.rules {
+            if lr.container != 0u32 {
+                lr.container = lr.container + cq_base
+            }
+        }
+    }
     let old = std.mem.take(mut setup.sheet.rules)
     let at = std.num.min(setup.doc_rules, old.len())
     let rules: Vec<CssRule> = Vec.with_capacity<CssRule>(old.len() + late_sheet.rules.len())
@@ -259,6 +278,14 @@ priv fn render_dom_with_sheet(
     let content_h = setup.content_h
     let sess = CssStyleSession.new(sheet, viewport_w, viewport_h)
     sess.ch_faces = fonts.ch_faces()
+    // Container queries need the containers' sizes, which only a layout gives: lay the
+    // document out, style it again with the sizes, and repeat while they change (nested
+    // containers whose sizes depend on outer queries), from a copy of the DOM and options.
+    let cq: Option<(DomTree, RenderOptions, Vec<CssRule>)> = if sess.has_container_queries() {
+        .Some((dom.clone(), options.clone(), sheet.rules.clone()))
+    } else {
+        .None
+    }
     sess.style_initial(dom)
     sess.warn_unsupported_props(mut warnings)
     css_warn_unsupported_inline_props(dom, 0u64, mut warnings)
@@ -279,6 +306,35 @@ priv fn render_dom_with_sheet(
         sheet,
         mut options,
     )
+    if move cq is .Some((dom0, opts0, rules0)) {
+        let used: Map<u32, ContainerSize> = Map.new()
+        let pass: u32 = 0
+        while pass < CQ_MAX_PASSES && !cq_sizes_equal(used, layout_out.cq_sizes) {
+            pass += 1
+            used = std.mem.replace(mut layout_out.cq_sizes, Map.new<u32, ContainerSize>())
+            let pass_sheet = sheet.clone()
+            pass_sheet.rules = rules0.clone()
+            let s2 = CssStyleSession.new(pass_sheet, viewport_w, viewport_h)
+            s2.ch_faces = fonts.ch_faces()
+            s2.set_container_sizes(used.clone())
+            s2.style_initial(dom0)
+            s2.warn_unsupported_props(mut warnings)
+            let styled2 = s2.into_styled_tree()
+            options = opts0.clone()
+            layout_out = layout_document_fit_pages_and_cache(
+                dom0.clone(),
+                move styled2,
+                mut fonts,
+                mut ext_images,
+                content_w,
+                content_h,
+                viewport_w,
+                viewport_h,
+                sheet,
+                mut options,
+            )
+        }
+    }
     for w in move layout_out.warnings {
         warnings.push(move w)
     }
@@ -332,6 +388,23 @@ priv fn render_dom_with_sheet(
         page_count
         warnings: move warnings
     }
+}
+
+// Styling and layout passes for container queries after the first.
+const CQ_MAX_PASSES: u32 = 3u32
+
+// Whether two layouts gave the query containers the same sizes (to a hundredth of a pt).
+priv fn cq_sizes_equal(a: Map<u32, ContainerSize>, b: Map<u32, ContainerSize>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for (k, v) in b.entries() {
+        let .Some(x) = a.lookup(k) else { return false }
+        if std.f64.abs(x.w - v.w) > 0.01 || std.f64.abs(x.h - v.h) > 0.01 {
+            return false
+        }
+    }
+    true
 }
 
 // ============================================================================
@@ -435,6 +508,12 @@ priv fn sr_process_batch(
         r.meta = build_doc_meta(dom, r.options)
 
         let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
+        if css.has_container_queries() {
+            // Container queries style the document again after a layout: render it whole.
+            r.parser.return_dom_whole(move dom)
+            r.whole_doc = .Some(WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules })
+            return
+        }
         css.ch_faces = fonts.ch_faces()
         css.more_rows_parent = more_rows_parent
         css.more_rows = more_rows

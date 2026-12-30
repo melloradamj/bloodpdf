@@ -3285,3 +3285,36 @@ test "engine streamed table rows match tr:last-child only at the table's end" {
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "1 0 0 rg") == 1u32
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0 1 0 rg") == 1u32
 }
+
+test "container queries: @container rules and cq units use the container's laid-out size" {
+    let html = """
+        <html><head><style>
+        .c { container-type: inline-size; width: 300px }
+        .w { container: card / inline-size; width: 500px }
+        @container (min-width: 250px) { .a { background: #ff0000 } }
+        @container (min-width: 350px) { .a { background: #0000ff } }
+        @container card (width > 400px) { .b { background: #00ff00 } }
+        @container card (width > 600px) { .b { color: #00ffff } }
+        @container style(--t: x) { .d { background: #ffff00 } }
+        .u { width: 50cqw; height: 10px; background: #ff00ff }
+        </style></head><body>
+        <div class="c"><div class="a">a</div><div class="u"></div></div>
+        <div class="w"><div class="b">b</div></div>
+        <div style="--t: x"><div class="d">d</div></div>
+        </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    // 300px container: (min-width: 250px) holds, (min-width: 350px) does not.
+    assert engine_test_bytes_contains_ascii(b, "1 0 0 rg")
+    assert !engine_test_bytes_contains_ascii(b, "0 0 1 rg")
+    // The named container is 500px wide.
+    assert engine_test_bytes_contains_ascii(b, "0 1 0 rg")
+    assert !engine_test_bytes_contains_ascii(b, "0 1 1 rg")
+    // A style query on the parent's custom property.
+    assert engine_test_bytes_contains_ascii(b, "1 1 0 rg")
+    // 50cqw of the 300px container: 150px = 112.5pt.
+    assert engine_test_bytes_contains_ascii(b, " 112.5 7.5 re")
+}

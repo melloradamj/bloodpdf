@@ -1992,6 +1992,59 @@ test "paginate content overflowing a set-height box at the page end continues on
     assert pt_page_find_text_run(out.pages[1], "BOTTOM-OVERFLOW") is .Some(_)
 }
 
+test "paginate set-height block keeps its height when a break pushes its content down" {
+    // A 100pt box from 700pt down: its 80pt break-inside: avoid child does not fit before the
+    // page end (about 757pt) and moves to page 2. The box still ends 100pt after its start
+    // (about 43pt down page 2, the child overflowing it) and the next paragraph follows there,
+    // as in Chrome; it used to grow to hold the child.
+    let html = pt_frag_html("<div style=\"height: 700pt\"></div><div style=\"height: 100pt; background: #ff0000\"><p>FX-TOP</p><div style=\"break-inside: avoid; height: 80pt; background: #0000ff\"></div></div><p>FX-AFTER</p>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let left0 = out.pages[0].height - 42.52 - (42.52 + 700.0)
+    let red1 = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    assert !red1.is_empty()
+    assert pt_approx(pt_fills_bottom(red1.view_of()), 42.52 + 100.0 - left0, 1.0)
+    let blue1 = pt_page_fills(out.pages[1], 0u8, 0u8, 255u8)
+    assert pt_approx(pt_fills_bottom(blue1.view_of()), 42.52 + 80.0, 1.0)
+    let .Some(after) = pt_page_find_text_run(out.pages[1], "FX-AFTER") else { assert false; return }
+    assert after.y > 42.52 + 100.0 - left0 && after.y < 42.52 + 100.0 - left0 + 14.0
+}
+
+test "paginate set-height row flex box keeps its height and clips what a break pushes past it" {
+    // A ticket: a 124pt (120pt + borders) row flex box with overflow: hidden from 700pt down;
+    // its right item centres an 80pt unbreakable block above a code line. The block does not
+    // fit before the page end and moves to page 2: the box still ends 124pt after its start, so
+    // the code line now falls below it and is clipped away (Chrome leaves it out of the PDF),
+    // and the next paragraph follows the box.
+    let html = pt_frag_html("<div style=\"height: 700pt\"></div><div style=\"display: flex; height: 120pt; overflow: hidden; border: 2pt solid #000000\"><div style=\"flex: 1; background: #ffff00\"><p>TK-LEFT</p></div><div style=\"width: 100pt; display: flex; flex-direction: column; justify-content: center; background: #00ff00\"><div style=\"break-inside: avoid; height: 80pt; background: #0000ff\"></div><p>TK-CODE</p></div></div><p>TK-AFTER</p>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let left0 = out.pages[0].height - 42.52 - (42.52 + 700.0)
+    let end1 = 42.52 + 124.0 - left0
+    let green1 = pt_page_fills(out.pages[1], 0u8, 255u8, 0u8)
+    assert !green1.is_empty()
+    assert pt_fills_bottom(green1.view_of()) < end1 - 1.0
+    assert pt_approx(pt_fills_top(pt_page_fills(out.pages[1], 0u8, 0u8, 255u8).view_of()), 42.52, 1.0)
+    assert pt_page_contains_text(out.pages[0], "TK-LEFT")
+    assert !pt_page_contains_text(out.pages[0], "TK-CODE")
+    assert !pt_page_contains_text(out.pages[1], "TK-CODE")
+    let .Some(after) = pt_page_find_text_run(out.pages[1], "TK-AFTER") else { assert false; return }
+    assert after.y > end1 && after.y < end1 + 14.0
+}
+
+test "paginate set-height row flex box moved whole to the next page keeps all its height" {
+    // The row cannot break (its left item starts with an 80pt unbreakable block), so the whole
+    // 124pt box moves to page 2 and is as tall there as anywhere else.
+    let html = pt_frag_html("<div style=\"height: 700pt\"></div><div style=\"display: flex; height: 120pt; border: 2pt solid #000000\"><div style=\"flex: 1\"><div style=\"break-inside: avoid; height: 80pt; background: #ff0000\"></div></div><div style=\"width: 100pt; background: #00ff00\"><p>MW-RIGHT</p></div></div><p>MW-AFTER</p>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "MW-RIGHT")
+    let green1 = pt_page_fills(out.pages[1], 0u8, 255u8, 0u8)
+    assert pt_approx(pt_fills_bottom(green1.view_of()) - pt_fills_top(green1.view_of()), 120.0, 1.0)
+    let .Some(after) = pt_page_find_text_run(out.pages[1], "MW-AFTER") else { assert false; return }
+    assert after.y > 42.52 + 124.0 && after.y < 42.52 + 124.0 + 14.0
+}
+
 priv fn pt_synth_font_run(text: str, x: f64, y: f64) -> (FontRegistry, TextRun) {
     let fonts = FontRegistry.new()
     let fid: u32 = try {

@@ -2010,6 +2010,35 @@ priv fn box_is_fill_driven(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     cr.y + cr.h > content_end + 1.0
 }
 
+// True when a block's border-box height is set by `height` (not auto) and its content fits in
+// it. Fragmented, such a box keeps that height in all (CSS Fragmentation 3 §4.1, as Chrome):
+// content that a break pushes down (a monolithic item moved to the next page, lines moved by
+// orphans/widows) overflows the box's last fragment instead of making the box taller. A
+// percentage height counts only when the box is taller than its content (a percentage of an
+// indefinite height behaves as auto).
+priv fn box_has_fixed_block_size(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, extras: [LayoutExtra]) -> bool {
+    let h = style_pool.styles[b.style_id.to_u64()].height
+    if h.kind == LengthKind.Auto || h.kind == LengthKind.None || is_atomic_kind(b.kind) || is_table_box(b.kind) {
+        return false
+    }
+    let cr = box_content_rect(b, edge_pool, extras)
+    let content_end = cr.y
+    for i in 0..b.children.len() {
+        let c = b.children[i]
+        let cpos = style_pool.styles[c.style_id.to_u64()].position
+        if cpos == Position.Absolute || cpos == Position.Fixed {
+            continue
+        }
+        let mb = std.f64.max(0.0, edge_pool.edges[c.edges_id.to_u64()].margin.bottom)
+        content_end = std.f64.max(content_end, c.rect.y + c.rect.h + mb)
+    }
+    if content_end > cr.y + cr.h + 0.5 {
+        return false
+    }
+    let pct_free = h.kind == LengthKind.Pt || (h.kind == LengthKind.Calc && h.pct == 0.0)
+    pct_free || cr.y + cr.h > content_end + 1.0
+}
+
 // Block space used since (start_page, start_y): a page left at a break counts as filled to its
 // end, as a fragment that breaks takes the rest of its page (CSS Fragmentation 3 §4.3).
 priv fn Paginator.flow_used_since(p: Paginator, start_page: u32, start_y: f64) -> f64 {
@@ -2102,11 +2131,15 @@ priv fn collapsed_top_margin_depth(b: LayoutBox, style_pool: StylePool, edge_poo
 // child's bottom margin, and the bottom border/padding.
 priv fn Paginator.finish_frame_block_end(mut p: Paginator, frame: PlaceFrame) -> () {
     let bot = frame.bot_inset
-    if frame.fill_driven {
+    if frame.fill_driven || frame.fixed_size {
         let used = p.flow_used_since(frame.slice_start_page, frame.slice_start_y)
         let fill = frame.box_h - used - bot
         if fill > 0.0 {
             p.advance_cursor_sliced(fill)
+        } else if fill < 0.0 && frame.fixed_size {
+            // Content pushed down by a break overflows a set height: the box ends where its
+            // height does (not on an earlier page than the cursor).
+            p.cursor_y = std.f64.max(0.0, p.cursor_y + fill)
         }
         p.place_block_end_inset(bot)
         return
@@ -2632,6 +2665,8 @@ priv struct PlaceFrame {
     // The border-box height alone (box_h also covers in-flow content that overflows it)
     own_h: f64
     fill_driven: bool
+    // its height is set (box_has_fixed_block_size): it ends own_h after its start in all
+    fixed_size: bool
     last_flow_idx: u64
     end_reserve: f64
     abs_token: u32
@@ -3046,10 +3081,12 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let frame_box_h = box_h
     let frame_own_h = box_h
     let fill_driven = false
+    let fixed_size = false
     let border_bottom = 0.0
     let first_piece_h = 0.0
     if slot is .Some(box) {
         fill_driven = box_is_fill_driven(box, p.style_pool, p.edge_pool, p.extras.view_of())
+        fixed_size = box_has_fixed_block_size(box, p.style_pool, p.edge_pool, p.extras.view_of())
         border_bottom = p.edge_pool.edges[box.edges_id.to_u64()].border.bottom
         frame_own_h = box.rect.h
         if !p.page_is_empty {
@@ -3129,6 +3166,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         box_h: frame_box_h
         own_h: frame_own_h
         fill_driven
+        fixed_size
         last_flow_idx
         end_reserve
         abs_token
@@ -3425,7 +3463,7 @@ priv fn emit_block_container_chrome(
                 mut p.style_pool, mut p.edge_pool, mut p.extras,
             )
             let insert_at = if pg == slice_start_page { slice_box_start_idx } else { 0u64 }
-            insert_box_at(mut p.pages[pg_u].boxes, insert_at, move chrome_box)
+            insert_chrome_shell(mut p.pages[pg_u].boxes, insert_at, move chrome_box, p.style_pool)
         }
     }
 }
@@ -3514,6 +3552,33 @@ priv fn insert_box_at(mut v: Vec<LayoutBox>, idx: u64, move item: LayoutBox) -> 
     v = move out
 }
 
+// Inserts the shell (border and background) of one fragment of a container at idx. When the
+// container clips its overflow (overflow: hidden), the boxes placed on the page from idx on (its
+// content there) become the shell's children, so they are clipped to the fragment as they are
+// to the whole box when it does not break.
+priv fn insert_chrome_shell(
+    mut v: Vec<LayoutBox>,
+    idx: u64,
+    move shell: LayoutBox,
+    style_pool: StylePool,
+) -> () {
+    if style_pool.styles[shell.style_id.to_u64()].overflow != Overflow.Hidden || is_table_box(shell.kind) || idx >= v.len() {
+        insert_box_at(mut v, idx, move shell)
+        return
+    }
+    let old = std.mem.take(mut v)
+    let k: u64 = 0
+    for b in move old {
+        if k < idx {
+            v.push(move b)
+        } else {
+            shell.children.push(move b)
+        }
+        k = k + 1u64
+    }
+    v.push(move shell)
+}
+
 // ============================================================================
 // Banded Container Pagination (CSS Grid & Row Flexbox)
 // ============================================================================
@@ -3558,6 +3623,8 @@ priv fn banded_break_slice(
 
 priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, x_offset: f64) -> () {
     let fill_driven = box_is_fill_driven(box, p.style_pool, p.edge_pool, p.extras.view_of())
+    let fixed_size = box_has_fixed_block_size(box, p.style_pool, p.edge_pool, p.extras.view_of())
+    let content_box = box_content_rect(box, p.edge_pool, p.extras.view_of())
     let children = std.mem.take(mut box.children)
     if children.is_empty() {
         p.place_atomic(move box, x_offset)
@@ -3679,6 +3746,11 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
         let piece_guard = 0u32
         while !items.is_empty() && piece_guard < 4096u32 {
             piece_guard = piece_guard + 1u32
+            if is_first_slice {
+                // Nothing placed yet: a break here moved the whole box to the next page.
+                box_start_page = slice_start_page
+                box_start_y = slice_start_y
+            }
             let cur_h = 0.0
             for k in 0..items.len() {
                 if items[k] is .Some(it) {
@@ -3790,10 +3862,20 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
                     }
                 }
             }
+            // The only row of a container with a set height is as tall as its content box:
+            // its next fragment is what is left of it, and so are its stretched items (content
+            // a break pushed down overflows them, like Chrome).
+            let fixed_row = fixed_size
+                && band_start_y <= content_box.y + 0.5
+                && band_end_y >= content_box.y + content_box.h - 0.5
+                && pos == 0u64
+                && end_pos >= n
             for k in 0..next_items.len() {
                 if next_stretch[k] {
                     if std.mem.take(mut next_items[k]) is .Some(it) {
-                        if row_h > it.rect.h {
+                        if fixed_row {
+                            set_box_slice_edges(mut p, mut it, true, true, std.f64.max(0.0, cur_h - avail))
+                        } else if row_h > it.rect.h {
                             set_box_slice_edges(mut p, mut it, true, true, row_h)
                         }
                         next_items[k] = .Some(move it)
@@ -3828,9 +3910,19 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
 
     // A fixed-height grid / flex container keeps its height across pages: its empty part below
     // the last row is breakable space, then its block-end border/padding (moved whole).
-    if fill_driven {
+    if fill_driven || fixed_size {
+        if is_first_slice {
+            box_start_page = slice_start_page
+            box_start_y = slice_start_y
+        }
         let used = p.flow_used_since(box_start_page, box_start_y)
         let fill = box.rect.h - used - bot_inset
+        if fill < 0.0 && fixed_size {
+            // Rows a break pushed down overflow a set height: the box ends where its height
+            // does (not above this page's part of it).
+            let floor_y = if is_first_slice { slice_start_y + top_inset } else { slice_start_y }
+            p.cursor_y = std.f64.max(std.f64.min(p.cursor_y, floor_y), p.cursor_y + fill)
+        }
         let guard = 0u32
         while fill > p.remaining_h() + FRAG_EPS && guard < 100000u32 {
             guard = guard + 1u32
@@ -4310,6 +4402,7 @@ priv fn split_parallel_box(
     let top_inset = ce.border.top + ce.padding.top
     let bot_inset = ce.border.bottom + ce.padding.bottom
     let box_cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
+    let fixed_size = box_has_fixed_block_size(box, p.style_pool, p.edge_pool, p.extras.view_of())
     let cut = avail_h
     let push_from = box.rect.h
     // A box that cannot move (allow_empty_head) breaks every crossing item where it is.
@@ -4387,7 +4480,12 @@ priv fn split_parallel_box(
     head.run_start = box.run_start
     head.run_len = box.run_len
     let consumed = if pushing && !force_progress { push_from } else { cut }
-    let tail_h = std.f64.max(tail_end + bot_inset, box.rect.h - consumed)
+    let tail_h = if fixed_size {
+        // A set height: what the first part left of it (pushed items overflow it).
+        std.f64.max(bot_inset, box.rect.h - cut)
+    } else {
+        std.f64.max(tail_end + bot_inset, box.rect.h - consumed)
+    }
     let tail_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: tail_h }
     let tail_cr = Rect { x: box_cr.x, y: box.rect.y, w: box_cr.w, h: std.f64.max(0.0, tail_h - bot_inset) }
     let tail = clone_shell_box(
@@ -4510,6 +4608,7 @@ priv fn split_box_vertical(
     // In fill mode the empty part below the content of a fixed-height box is breakable, so the
     // last child need not fit together with it.
     let fill_driven = fill && box_is_fill_driven(box, p.style_pool, p.edge_pool, p.extras.view_of())
+    let fixed_size = fill && box_has_fixed_block_size(box, p.style_pool, p.edge_pool, p.extras.view_of())
     let is_text_only = all_children_are_text_lines(box)
     let all_kids = std.mem.take(mut box.children)
     let n = all_kids.len()
@@ -4672,7 +4771,10 @@ priv fn split_box_vertical(
         let last_t = tail_kids[tail_kids.len() - 1u64]
         tail_content_h = std.f64.max(0.0, (last_t.rect.y + last_t.rect.h) - box.rect.y) + bottom_margin_gap
     }
-    let tail_h = if fill {
+    let tail_h = if fixed_size {
+        // A set height: what the first part left of it (pushed content overflows it).
+        std.f64.max(bot_inset, box.rect.h - head_h)
+    } else if fill {
         std.f64.max(tail_content_h + bot_inset, box.rect.h - head_h)
     } else {
         tail_content_h + bot_inset
@@ -5354,7 +5456,7 @@ priv fn emit_table_chrome_slice(
         table, s_rect, s_content, is_first, is_last, move empty_kids,
         mut p.style_pool, mut p.edge_pool, mut p.extras,
     )
-    insert_box_at(mut p.pages[pg_u].boxes, insert_at, move chrome)
+    insert_chrome_shell(mut p.pages[pg_u].boxes, insert_at, move chrome, p.style_pool)
 }
 
 // ============================================================================

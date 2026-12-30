@@ -3162,3 +3162,22 @@ test "engine warns once for 3D transforms a flat page does not show" {
     let r2 = render_html_to_pdf(near, RenderOptions.default())
     assert engine_test_count_prefix(r2, "unsupported CSS value: ") == 1u64
 }
+
+test "engine registered svg picture is drawn as vectors at its natural ratio" {
+    let markup = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"20\"><rect width=\"10\" height=\"20\" fill=\"#ff0000\"/></svg>"
+    let bytes: Vec<u8> = []
+    for i in 0..markup.len() {
+        bytes.push(markup.byte(i))
+    }
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("logo", move bytes) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><body style=\"margin:0\"><img src=\"bloodpdf://logo\" width=\"40\"><div style=\"width:40px;height:40px;background:url(bloodpdf://logo) no-repeat\"></div></body></html>"
+    let r = render_html_to_pdf_with_registries(html, opts, mut fonts, mut imgs)
+    assert r.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r.pdf_bytes.view_of(), "1 0 0 rg")
+    assert !engine_test_bytes_contains_ascii(r.pdf_bytes.view_of(), "/Subtype /Image")
+    assert !engine_test_bytes_contains_ascii(r.pdf_bytes.view_of(), "is not registered")
+}

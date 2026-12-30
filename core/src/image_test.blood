@@ -1124,3 +1124,32 @@ test "png data uri with tRNS or alpha decodes to flate streams with an smask" {
         _ => assert false
     }
 }
+
+test "image cache registered svg picture resolves to its markup" {
+    let markup = "\u{FEFF}  <?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"20\"><rect width=\"10\" height=\"20\"/></svg>"
+    let bytes: Vec<u8> = []
+    for i in 0..markup.len() {
+        bytes.push(markup.byte(i))
+    }
+    let cache = ImageCache.new()
+    assert cache.register_named("logo", move bytes) == 1
+    let p = try { cache.resolve_src(5, "bloodpdf://logo")? } catch { PdfError { .. } => { assert false; return } }
+    match p {
+        .Some(DataUriPayload.Svg { source }) => assert source.contains("height=\"20\"")
+        _ => assert false
+    }
+    // Not an image: no stub of it is drawn as an image XObject
+    assert cache.lookup_named("logo", 6).is_none()
+    // Other bytes still have to decode
+    let junk: Vec<u8> = [60u8, 112u8, 62u8, 104u8, 105u8]
+    assert cache.register_named("junk", move junk) == -1
+}
+
+test "image data uri svg head decodes the start of an svg picture only" {
+    let pct = "data:image/svg+xml;utf8,%3Csvg%20width%3D%2210%22%3E%3C%2Fsvg%3E"
+    let head = data_uri_svg_head(pct, 22u64) ?? ""
+    assert head == "<svg width=\"10"
+    let b64 = "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTAiPjwvc3ZnPg=="
+    assert (data_uri_svg_head(b64, 4096u64) ?? "") == "<svg width=\"10\"></svg>"
+    assert data_uri_svg_head("data:image/png;base64,AAAA", 4096u64).is_none()
+}

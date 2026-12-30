@@ -2618,6 +2618,13 @@ pub struct DecodedImage {
     // Its own streams and palette are then empty: the PDF writer writes the registered entry's,
     // so a render never copies a registered picture. 0 for any other image.
     pub named_ref: u32 = 0u32
+    // An SVG picture at one size (format Svg; never written as an image XObject): its draw
+    // commands in a svg_w x svg_h pt box at (0, 0). CSS backgrounds and list markers use it.
+    pub svg_cmds: Vec<DrawCommand> = []
+    pub svg_w: f64 = 0.0
+    pub svg_h: f64 = 0.0
+    // Whether svg_cmds need PDF objects of the writer (gradients, groups, patterns)
+    pub svg_needs_writer: bool = false
 }
 
 pub struct NamedImageEntry {
@@ -2625,6 +2632,8 @@ pub struct NamedImageEntry {
     pub hash: u64
     pub raw_len: u64
     pub image: DecodedImage
+    // A registered SVG picture: its markup (`image` is then an empty stub).
+    pub svg: str = ""
 }
 
 pub struct CachedImageEntry {

@@ -148,13 +148,16 @@ priv fn svg_parse_length(s: str, ref_size: f64, font_size: f64) -> Option<f64> {
     if trimmed.is_empty() { return .None }
     let .Some((val, next_pos)) = svg_read_number(trimmed, 0) else { return .None }
     let unit = svg_lower_ascii(trimmed[next_pos..trimmed.len()].trim())
-    match packed_str_idx(";px;pt;in;cm;mm;em;%;", unit) {
+    match packed_str_idx(";px;pt;in;cm;mm;em;%;pc;q;ex;", unit) {
         1 => .Some(val * (96.0 / 72.0))
         2 => .Some(val * 96.0)
         3 => .Some(val * (96.0 / 2.54))
         4 => .Some(val * (96.0 / 25.4))
         5 => .Some(val * font_size)
         6 => .Some((val / 100.0) * ref_size)
+        7 => .Some(val * 16.0)
+        8 => .Some(val * (96.0 / 101.6))
+        9 => .Some(val * font_size * 0.5)
         _ => .Some(val)
     }
 }
@@ -1361,6 +1364,97 @@ priv fn svg_parse_viewbox(dom: DomTree, node_id: u32) -> Option<(f64, f64, f64, 
     }
 }
 
+// The natural dimensions of an SVG picture (CSS Images 3 §2.1, SVG 2 §8.2), in pt: width and
+// height from the root's width / height when they are absolute lengths in any unit (< 0: none,
+// as for a percentage or auto), and the natural ratio: width / height when both are given, else
+// the viewBox's (0: none).
+@derive(Copy)
+pub struct SvgNatural {
+    pub width: f64 = -1.0
+    pub height: f64 = -1.0
+    pub ratio: f64 = 0.0
+}
+
+// A root width / height as a natural dimension in pt: an absolute length (em relative to the
+// picture's 16px default font), not a percentage or auto.
+priv fn svg_natural_length_pt(dom: DomTree, node_id: u32, name: str) -> f64 {
+    if svg_get_attr_ci(dom, node_id, name) is .Some(raw) {
+        if !raw.trim().ends_with("%") {
+            if svg_parse_length(raw, 0.0, 16.0) is .Some(px) {
+                if px >= 0.0 { return px * 0.75 }
+            }
+        }
+    }
+    -1.0
+}
+
+pub fn svg_natural_size(dom: DomTree, svg_node_id: u32) -> SvgNatural {
+    if svg_node_id.to_u64() >= dom.nodes.len() {
+        return SvgNatural {}
+    }
+    let w = svg_natural_length_pt(dom, svg_node_id, "width")
+    let h = svg_natural_length_pt(dom, svg_node_id, "height")
+    let ratio = if w > 0.0 && h > 0.0 {
+        w / h
+    } else if svg_parse_viewbox(dom, svg_node_id) is .Some((_, _, vbw, vbh)) {
+        vbw / vbh
+    } else {
+        0.0
+    }
+    SvgNatural { width: w, height: h, ratio }
+}
+
+// The natural dimensions of SVG markup (a picture in a data: URI or registered).
+// SVG markup parsed for drawing as a picture: its tree and root <svg>, if any.
+pub fn svg_parse_picture(markup: str) -> (DomTree, Option<u32>) {
+    svg_parse_mini_dom(markup)
+}
+
+pub fn svg_markup_natural_size(markup: str) -> SvgNatural {
+    let (dom, root_opt) = svg_parse_mini_dom(markup)
+    if root_opt is .Some(r) { svg_natural_size(dom, r) } else { SvgNatural {} }
+}
+
+// CSS Images 3 §5.3 default sizing algorithm: the concrete size of a picture with natural
+// dimensions `nat`, a specified width and / or height (< 0: auto) and the default object size
+// def_w x def_h. All in the same unit.
+pub fn svg_default_sizing(nat: SvgNatural, spec_w: f64, spec_h: f64, def_w: f64, def_h: f64) -> (f64, f64) {
+    let r = nat.ratio
+    if spec_w >= 0.0 && spec_h >= 0.0 {
+        return (spec_w, spec_h)
+    }
+    if spec_w >= 0.0 {
+        let h = if r > 0.0 { spec_w / r } else if nat.height >= 0.0 { nat.height } else { def_h }
+        return (spec_w, h)
+    }
+    if spec_h >= 0.0 {
+        let w = if r > 0.0 { spec_h * r } else if nat.width >= 0.0 { nat.width } else { def_w }
+        return (w, spec_h)
+    }
+    if nat.width >= 0.0 && nat.height >= 0.0 {
+        return (nat.width, nat.height)
+    }
+    if nat.width >= 0.0 {
+        return (nat.width, if r > 0.0 { nat.width / r } else { def_h })
+    }
+    if nat.height >= 0.0 {
+        return (if r > 0.0 { nat.height * r } else { def_w }, nat.height)
+    }
+    if r > 0.0 {
+        return svg_contain_size(r, def_w, def_h, false)
+    }
+    (def_w, def_h)
+}
+
+// The largest (contain) or smallest (cover) size of ratio `r` that fits in / covers w x h.
+pub fn svg_contain_size(r: f64, w: f64, h: f64, cover: bool) -> (f64, f64) {
+    if r <= 0.0 || h <= 0.0 {
+        return (w, h)
+    }
+    let wider = w / h > r
+    if wider != cover { (h * r, h) } else { (w, w / r) }
+}
+
 // The natural size of SVG markup (a picture in a data: URI).
 pub fn svg_markup_intrinsic_size(markup: str) -> SvgIntrinsicSize {
     let (dom, root_opt) = svg_parse_mini_dom(markup)
@@ -1746,34 +1840,54 @@ priv fn svg_emit_image(
     mut cmds: Vec<DrawCommand>,
 ) {
     let .Some(img) = defs.images.lookup(node_id) else { return }
-    let nested: Option<(DomTree, u32)> = if img.svg.is_empty() {
-        .None
-    } else {
-        let (ndom, nroot) = svg_parse_mini_dom(img.svg)
-        if nroot is .Some(r) { .Some((ndom, r)) } else { .None }
-    }
-    let (iw, ih): (f64, f64) = if nested is .Some((ndom, r)) {
-        let sz = svg_intrinsic_size(ndom, r)
-        (sz.width / 0.75, sz.height / 0.75)
-    } else {
-        (img.width, img.height)
-    }
-    if iw <= 0.0 || ih <= 0.0 {
-        return
-    }
     let x = svg_attr_len(dom, node_id, "x", vb_w, st.font_size)
     let y = svg_attr_len(dom, node_id, "y", vb_h, st.font_size)
     let w_opt = svg_attr_len_opt(dom, node_id, "width", vb_w, st.font_size)
     let h_opt = svg_attr_len_opt(dom, node_id, "height", vb_h, st.font_size)
+    let par = svg_get_attr_ci(dom, node_id, "preserveaspectratio") ?? "xMidYMid meet"
+    let alpha = std.f64.clamp(st.opacity, 0.0, 1.0)
+    if !img.svg.is_empty() {
+        // An SVG picture: width / height auto by the CSS default sizing algorithm (300 x 150
+        // default object size, SVG 2 §5.7), drawn with the <image>'s viewport and
+        // preserveAspectRatio (render_svg_picture_node).
+        let (ndom, nroot) = svg_parse_mini_dom(img.svg)
+        let .Some(r) = nroot else { return }
+        let n = svg_natural_size(ndom, r)
+        let nat_px = SvgNatural {
+            width: if n.width >= 0.0 { n.width / 0.75 } else { -1.0 }
+            height: if n.height >= 0.0 { n.height / 0.75 } else { -1.0 }
+            ratio: n.ratio
+        }
+        let (w, h) = svg_default_sizing(nat_px, w_opt ?? -1.0, h_opt ?? -1.0, 300.0, 150.0)
+        if w <= 0.0 || h <= 0.0 {
+            return
+        }
+        let warnings: Vec<str> = []
+        // A picture of its own: currentColor is black there
+        let sub = render_svg_picture_node(ndom, r, Rect { x, y, w, h }, mut reg, Color.black(), par, mut warnings)
+        cmds.push(DrawCommand.SaveState)
+        if alpha < 1.0 {
+            cmds.push(DrawCommand.SetOpacity { fill_alpha: alpha, stroke_alpha: alpha })
+        }
+        cmds.push(DrawCommand.Transform { matrix: st.ctm })
+        for c in move sub {
+            cmds.push(move c)
+        }
+        cmds.push(DrawCommand.RestoreState)
+        return
+    }
+    let iw = img.width
+    let ih = img.height
+    if iw <= 0.0 || ih <= 0.0 {
+        return
+    }
     let w = w_opt ?? (if h_opt is .Some(hv) { hv * iw / ih } else { iw })
     let h = h_opt ?? (if w_opt is .Some(wv) { wv * ih / iw } else { ih })
     if w <= 0.0 || h <= 0.0 {
         return
     }
-    let par = svg_get_attr_ci(dom, node_id, "preserveaspectratio") ?? "xMidYMid meet"
     let place = svg_viewbox_matrix(0.0, 0.0, iw, ih, Rect { x, y, w, h }, par)
     let slice = svg_lower_ascii(par).contains("slice")
-    let alpha = std.f64.clamp(st.opacity, 0.0, 1.0)
     cmds.push(DrawCommand.SaveState)
     if alpha < 1.0 {
         cmds.push(DrawCommand.SetOpacity { fill_alpha: alpha, stroke_alpha: alpha })
@@ -1783,14 +1897,7 @@ priv fn svg_emit_image(
         cmds.push(DrawCommand.ClipRect { rect: Rect { x, y, w, h }, radii: CornerRadii.zero() })
     }
     cmds.push(DrawCommand.Transform { matrix: place })
-    if nested is .Some((ndom, r)) {
-        let sub = render_svg_node(ndom, r, Rect { x: 0.0, y: 0.0, w: iw, h: ih }, mut reg, st.color)
-        for c in move sub {
-            cmds.push(move c)
-        }
-    } else {
-        cmds.push(DrawCommand.DrawImage { image_id: img.image_id, rect: Rect { x: 0.0, y: 0.0, w: iw, h: ih } })
-    }
+    cmds.push(DrawCommand.DrawImage { image_id: img.image_id, rect: Rect { x: 0.0, y: 0.0, w: iw, h: ih } })
     cmds.push(DrawCommand.RestoreState)
 }
 
@@ -2192,18 +2299,68 @@ pub fn render_svg_node_in_page(
     move images: Map<u32, SvgImageRef>,
     mut warnings: Vec<str>,
 ) -> Vec<DrawCommand> {
+    svg_render_root(dom, svg_node_id, target, mut reg, inherited_color, node_style, styles, mut doc_ids, move images, mut warnings, false, "")
+}
+
+// An SVG picture (an <img>, a CSS url() or an <image> of another SVG) drawn into its concrete
+// object size `target`, like Chrome: with a viewBox, the viewport is `target` and the viewBox is
+// fitted by `par` (the <image>'s preserveAspectRatio; empty: the root's); without one, a picture
+// with a natural width and height is stretched to `target`, and any other is drawn 1:1 (a user
+// unit is a CSS px).
+pub fn render_svg_picture_node(
+    dom: DomTree,
+    svg_node_id: u32,
+    target: Rect,
+    mut reg: FontRegistry,
+    inherited_color: Color,
+    par: str,
+    mut warnings: Vec<str>,
+) -> Vec<DrawCommand> {
+    let no_styles: Vec<ComputedStyle> = []
+    let no_ids: Vec<u32> = []
+    let doc_ids = SvgDocIds.new()
+    svg_render_root(dom, svg_node_id, target, mut reg, inherited_color, no_ids.view_of(), no_styles.view_of(), mut doc_ids, Map.new<u32, SvgImageRef>(), mut warnings, true, par)
+}
+
+priv fn svg_render_root(
+    dom: DomTree,
+    svg_node_id: u32,
+    target: Rect,
+    mut reg: FontRegistry,
+    inherited_color: Color,
+    node_style: [u32],
+    styles: [ComputedStyle],
+    mut doc_ids: SvgDocIds,
+    move images: Map<u32, SvgImageRef>,
+    mut warnings: Vec<str>,
+    picture: bool,
+    par_override: str,
+) -> Vec<DrawCommand> {
     let cmds: Vec<DrawCommand> = []
     if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 {
         return cmds
     }
-    let (vb_x, vb_y, vb_w, vb_h): (f64, f64, f64, f64) = if svg_parse_viewbox(dom, svg_node_id) is .Some(vb) {
+    let par = if !par_override.is_empty() {
+        par_override.clone()
+    } else {
+        svg_get_attr_ci(dom, svg_node_id, "preserveaspectratio") ?? "xMidYMid meet"
+    }
+    let vb_opt = svg_parse_viewbox(dom, svg_node_id)
+    let (vb_x, vb_y, vb_w, vb_h): (f64, f64, f64, f64) = if vb_opt is .Some(vb) {
         vb
+    } else if picture {
+        let nat = svg_natural_size(dom, svg_node_id)
+        if nat.width > 0.0 && nat.height > 0.0 {
+            par = "none"
+            (0.0, 0.0, nat.width / 0.75, nat.height / 0.75)
+        } else {
+            (0.0, 0.0, target.w / 0.75, target.h / 0.75)
+        }
     } else {
         let w_u = if svg_get_attr_ci(dom, svg_node_id, "width") is .Some(ws) { svg_parse_length(ws, target.w, 12.0) ?? target.w } else { target.w }
         let h_u = if svg_get_attr_ci(dom, svg_node_id, "height") is .Some(hs) { svg_parse_length(hs, target.h, 12.0) ?? target.h } else { target.h }
         (0.0, 0.0, if w_u > 0.0 { w_u } else { target.w }, if h_u > 0.0 { h_u } else { target.h })
     }
-    let par = svg_get_attr_ci(dom, svg_node_id, "preserveaspectratio") ?? "xMidYMid meet"
     let base_ctm = svg_viewbox_matrix(vb_x, vb_y, vb_w, vb_h, target, par)
 
     let defs = svg_collect_defs(dom, svg_node_id)
@@ -2271,6 +2428,7 @@ priv fn svg_parse_mini_dom(markup: str) -> (DomTree, Option<u32>) {
     (dom, root_opt)
 }
 
+// SVG markup drawn as a picture into its concrete object size (render_svg_picture_node).
 pub fn render_svg_str(
     svg_markup: str,
     target: Rect,
@@ -2291,10 +2449,7 @@ pub fn render_svg_str_noting(
 ) -> Vec<DrawCommand> {
     let (dom, root_opt) = svg_parse_mini_dom(svg_markup)
     if root_opt is .Some(rid) {
-        let no_styles: Vec<ComputedStyle> = []
-        let no_ids: Vec<u32> = []
-        let doc_ids = SvgDocIds.new()
-        render_svg_node_in_page(dom, rid, target, mut reg, inherited_color, no_ids.view_of(), no_styles.view_of(), mut doc_ids, Map.new<u32, SvgImageRef>(), mut warnings)
+        render_svg_picture_node(dom, rid, target, mut reg, inherited_color, "", mut warnings)
     } else {
         []
     }

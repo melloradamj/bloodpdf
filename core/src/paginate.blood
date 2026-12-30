@@ -1100,7 +1100,7 @@ priv fn flush_ready_pages(
         order_floats_for_paint(mut boxes, p.style_pool)
         let needs_writer = !direct_sw
             && (p.stream_fixed_needs_writer
-                || box_tree_needs_writer_objects(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32))
+                || box_tree_needs_writer_objects(boxes.view_of(), p.style_pool, p.extras.view_of(), images, 0u32))
         p.stream_cmds.truncate(0u64)
         let pg_scale = p.pages[pg_u].scale
         if needs_writer {
@@ -5788,10 +5788,19 @@ priv fn paint_background_image(
     }
     let nat_w = rect.w
     let nat_h = rect.h
+    let svg_idx: Option<u64> = .None
     for i in 0..images.len() {
         if images[i].id == img_id {
-            nat_w = std.f64.max(1.0, images[i].width.to_f64() * 0.75)
-            nat_h = std.f64.max(1.0, images[i].height.to_f64() * 0.75)
+            if images[i].format == ImageFormat.Svg {
+                // An SVG picture, drawn by layout at its tile size: that is its size here
+                if images[i].svg_w <= 0.0 || images[i].svg_h <= 0.0 { return }
+                nat_w = images[i].svg_w
+                nat_h = images[i].svg_h
+                svg_idx = .Some(i)
+            } else {
+                nat_w = std.f64.max(1.0, images[i].width.to_f64() * 0.75)
+                nat_h = std.f64.max(1.0, images[i].height.to_f64() * 0.75)
+            }
             break
         }
     }
@@ -5803,6 +5812,11 @@ priv fn paint_background_image(
     let sy = if tl.step_y > 0.0 { tl.step_y } else { tl.h }
     cmds.push(DrawCommand.SaveState)
     cmds.push(DrawCommand.ClipRect { rect, radii })
+    if svg_idx is .Some(si) {
+        paint_svg_background_tiles(mut cmds, images[si], tl, sx, sy)
+        cmds.push(DrawCommand.RestoreState)
+        return
+    }
     for j in 0u32..tl.ny {
         let y = tl.y0 + j.to_f64() * sy
         if y >= rect.y + rect.h || y + tl.h <= rect.y { continue }
@@ -5813,6 +5827,68 @@ priv fn paint_background_image(
         }
     }
     cmds.push(DrawCommand.RestoreState)
+}
+
+// Draws picture `id` into `rect` of `cmds`: a raster image, or the draw commands of an SVG
+// picture (a list-style-image marker, which a box holds as a DrawImage until it is painted).
+priv fn push_picture_draw(images: [DecodedImage], mut cmds: Vec<DrawCommand>, id: u32, rect: Rect) -> () {
+    for i in 0..images.len() {
+        if images[i].id == id && images[i].format == ImageFormat.Svg {
+            if images[i].svg_w <= 0.0 || images[i].svg_h <= 0.0 { return }
+            cmds.push(DrawCommand.SaveState)
+            cmds.push(DrawCommand.Transform {
+                matrix: Matrix2D.mul(Matrix2D.translate(rect.x, rect.y), Matrix2D.scale(rect.w / images[i].svg_w, rect.h / images[i].svg_h))
+            })
+            for c in images[i].svg_cmds {
+                cmds.push(c.clone())
+            }
+            cmds.push(DrawCommand.RestoreState)
+            return
+        }
+    }
+    cmds.push(DrawCommand.DrawImage { image_id: id, rect })
+}
+
+// The tiles of an SVG background picture (its draw commands at nat_w x nat_h): one drawn as it
+// is, more as a PDF tiling pattern of one tile (and the gap of background-repeat: space).
+priv fn paint_svg_background_tiles(mut cmds: Vec<DrawCommand>, img: DecodedImage, tl: GradientTiles, sx: f64, sy: f64) -> () {
+    let fit = Matrix2D.scale(tl.w / img.svg_w, tl.h / img.svg_h)
+    let cell: Vec<DrawCommand> = []
+    cell.push(DrawCommand.SaveState)
+    cell.push(DrawCommand.Transform { matrix: fit })
+    for c in img.svg_cmds {
+        cell.push(c.clone())
+    }
+    cell.push(DrawCommand.RestoreState)
+    if tl.nx == 1u32 && tl.ny == 1u32 {
+        cmds.push(DrawCommand.SaveState)
+        cmds.push(DrawCommand.Transform { matrix: Matrix2D.translate(tl.x0, tl.y0) })
+        for c in move cell {
+            cmds.push(move c)
+        }
+        cmds.push(DrawCommand.RestoreState)
+        return
+    }
+    let x1 = tl.x0 + (tl.nx - 1u32).to_f64() * sx + tl.w
+    let y1 = tl.y0 + (tl.ny - 1u32).to_f64() * sy + tl.h
+    let ops: Vec<PathOp> = [
+        PathOp.MoveTo { x: tl.x0, y: tl.y0 },
+        PathOp.LineTo { x: x1, y: tl.y0 },
+        PathOp.LineTo { x: x1, y: y1 },
+        PathOp.LineTo { x: tl.x0, y: y1 },
+        PathOp.Close,
+    ]
+    cmds.push(DrawCommand.FillPattern {
+        fill: PatternFill {
+            ops
+            fill_rule: FillRule.NonZero
+            opacity: 1.0
+            cell
+            cell_w: sx
+            cell_h: sy
+            matrix: Matrix2D.translate(tl.x0, tl.y0)
+        }
+    })
 }
 
 // Whether a gradient background is drawn as tiles: a background-size, or a background-position
@@ -6646,7 +6722,11 @@ priv fn run_paint_stack(
                                 matrix: Matrix2D.translate(sx, sy)
                             })
                             for sc in move svg_cmds {
-                                cmds.push(move sc)
+                                if sc is DrawCommand.DrawImage { image_id, rect } {
+                                    push_picture_draw(images, mut cmds, image_id, rect)
+                                } else {
+                                    cmds.push(move sc)
+                                }
                             }
                             cmds.push(DrawCommand.RestoreState)
                         }
@@ -7481,7 +7561,7 @@ priv fn paginate_into_builders_impl(
     if enable_streaming {
         p.stream_active = true
         p.stream_compress = options.compress
-        p.stream_fixed_needs_writer = box_tree_needs_writer_objects(fixed_boxes, p.style_pool, p.extras.view_of(), 0u32)
+        p.stream_fixed_needs_writer = box_tree_needs_writer_objects(fixed_boxes, p.style_pool, p.extras.view_of(), images, 0u32)
         // Defer live flushing only if root has direct position:absolute children (which attach to page 0)
         for ci in 0..root_box.children.len() {
             if p.style_pool.styles[root_box.children[ci].style_id.to_u64()].position == Position.Absolute {
@@ -7601,6 +7681,7 @@ priv fn box_tree_needs_writer_objects(
     boxes: [LayoutBox],
     style_pool: StylePool,
     extras: [LayoutExtra],
+    images: [DecodedImage],
     depth: u32,
 ) -> bool {
     if depth >= MAX_PAGINATE_DEPTH {
@@ -7618,8 +7699,21 @@ priv fn box_tree_needs_writer_objects(
         }
         if boxes[i].extra_id != BOX_EXTRA_NONE {
             let eidx = boxes[i].extra_id.to_u64()
+            // An SVG background picture may be a tiling pattern, or hold gradients
+            if eidx < extras.len() && extras[eidx].background_image_id is .Some(bid) {
+                let rep = style_pool.styles[sid].background_repeat
+                let one_tile = rep.x == RepeatStyle.NoRepeat && rep.y == RepeatStyle.NoRepeat
+                for im in images {
+                    if im.id == bid && im.format == ImageFormat.Svg && (im.svg_needs_writer || !one_tile) { return true }
+                }
+            }
             if eidx < extras.len() && !extras[eidx].svg_commands.is_empty() {
                 for si in 0..extras[eidx].svg_commands.len() {
+                    if extras[eidx].svg_commands[si] is DrawCommand.DrawImage { image_id, .. } {
+                        for im in images {
+                            if im.id == image_id && im.svg_needs_writer { return true }
+                        }
+                    }
                     if extras[eidx].svg_commands[si] is DrawCommand.DrawPath { path } {
                         if path.fill_gradient.is_some() || path.fill_radial_gradient.is_some() {
                             return true
@@ -7631,7 +7725,7 @@ priv fn box_tree_needs_writer_objects(
             }
         }
         if !boxes[i].children.is_empty()
-            && box_tree_needs_writer_objects(boxes[i].children.view_of(), style_pool, extras, depth + 1u32)
+            && box_tree_needs_writer_objects(boxes[i].children.view_of(), style_pool, extras, images, depth + 1u32)
         {
             return true
         }

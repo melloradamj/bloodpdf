@@ -811,3 +811,74 @@ test "svg line never fills even without fill none attribute" {
         _ => assert false
     }
 }
+
+test "svg natural size reads absolute width / height and the ratio, not percentages" {
+    let n1 = svg_markup_natural_size("<svg width=\"1in\" height=\"0.5in\" viewBox=\"0 0 10 10\"></svg>")
+    // pt; both absolute: their ratio wins over the viewBox's (SVG 2)
+    assert std.f64.abs(n1.width - 72.0) < 1.0e-9 && std.f64.abs(n1.height - 36.0) < 1.0e-9 && std.f64.abs(n1.ratio - 2.0) < 1.0e-9
+    let n2 = svg_markup_natural_size("<svg width=\"50%\" viewBox=\"0 0 30 10\"></svg>")
+    assert n2.width < 0.0 && n2.height < 0.0 && std.f64.abs(n2.ratio - 3.0) < 1.0e-9
+    let n3 = svg_markup_natural_size("<svg width=\"3pc\"></svg>")
+    assert std.f64.abs(n3.width - 36.0) < 1.0e-9 && n3.height < 0.0 && n3.ratio == 0.0
+}
+
+test "svg default sizing algorithm follows css images 3" {
+    let none = SvgNatural {}
+    let ratio = SvgNatural { ratio: 2.0 }
+    let w_only = SvgNatural { width: 40.0 }
+    let full = SvgNatural { width: 10.0, height: 20.0, ratio: 0.5 }
+    let (a, b) = svg_default_sizing(none, -1.0, -1.0, 300.0, 150.0)
+    assert a == 300.0 && b == 150.0
+    // Only a ratio: contained in the default object size
+    let (c, d) = svg_default_sizing(ratio, -1.0, -1.0, 300.0, 300.0)
+    assert c == 300.0 && d == 150.0
+    let (e, f) = svg_default_sizing(w_only, -1.0, -1.0, 300.0, 150.0)
+    assert e == 40.0 && f == 150.0
+    let (g, h) = svg_default_sizing(full, 40.0, -1.0, 300.0, 150.0)
+    assert g == 40.0 && h == 80.0
+    let (i, j) = svg_default_sizing(w_only, -1.0, 30.0, 300.0, 150.0)
+    assert i == 40.0 && j == 30.0
+    let (k, l) = svg_contain_size(2.0, 100.0, 100.0, true)
+    assert k == 200.0 && l == 100.0
+}
+
+test "svg picture without a viewBox is stretched to its concrete size, with one fitted" {
+    let reg = FontRegistry.new()
+    let target = Rect { x: 0.0, y: 0.0, w: 40.0, h: 10.0 }
+    // Natural 10 x 10 drawn 40 x 10: stretched like Chrome (x 4, y 1, in pt per px)
+    let c1 = render_svg_str("<svg width=\"10\" height=\"10\"><rect width=\"5\" height=\"5\" fill=\"#000\"/></svg>", target, mut reg, Color.black())
+    let bb1 = svg_test_fill_bbox(c1.view_of())
+    assert std.f64.abs(bb1.w - 20.0) < 0.01 && std.f64.abs(bb1.h - 5.0) < 0.01
+    // With a viewBox: meet, centered
+    let c2 = render_svg_str("<svg width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><rect width=\"5\" height=\"5\" fill=\"#000\"/></svg>", target, mut reg, Color.black())
+    let bb2 = svg_test_fill_bbox(c2.view_of())
+    assert std.f64.abs(bb2.w - 5.0) < 0.01 && std.f64.abs(bb2.h - 5.0) < 0.01 && std.f64.abs(bb2.x - 15.0) < 0.01
+    // No size at all: drawn 1:1, a user unit being a CSS px (0.75pt)
+    let c3 = render_svg_str("<svg><rect width=\"8\" height=\"8\" fill=\"#000\"/></svg>", target, mut reg, Color.black())
+    let bb3 = svg_test_fill_bbox(c3.view_of())
+    assert std.f64.abs(bb3.w - 6.0) < 0.01 && std.f64.abs(bb3.h - 6.0) < 0.01
+}
+
+// The bounding box of the filled paths of `cmds` (their points, in target coordinates).
+priv fn svg_test_fill_bbox(cmds: [DrawCommand]) -> Rect {
+    let x0 = 1.0e9
+    let y0 = 1.0e9
+    let x1 = -1.0e9
+    let y1 = -1.0e9
+    for c in cmds {
+        if c is DrawCommand.DrawPath { path } {
+            for op in path.ops {
+                match op {
+                    PathOp.MoveTo { x, y } | PathOp.LineTo { x, y } | PathOp.CurveTo { x, y, .. } => {
+                        x0 = std.f64.min(x0, x)
+                        y0 = std.f64.min(y0, y)
+                        x1 = std.f64.max(x1, x)
+                        y1 = std.f64.max(y1, y)
+                    }
+                    PathOp.Close => ()
+                }
+            }
+        }
+    }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}

@@ -143,6 +143,39 @@ pub fn decode_data_uri_fast(id: u32, uri: str) -> DataUriPayload fails { PdfErro
     decode_data_uri_impl(id, uri, true)?
 }
 
+// The start of the markup of an SVG data: URI (at most `max` payload characters decoded), or
+// None when the URI is not an SVG picture. Enough to read the root's size cheaply.
+pub fn data_uri_svg_head(uri: str, max: u64) -> Option<str> {
+    let (ta, tb) = img_trim_bounds(uri)
+    let want = "data:image/svg"
+    if tb - ta < 19u64 {
+        return .None
+    }
+    for i in 0u64..14u64 {
+        let b = uri.byte(ta + i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lb != want.byte(i) { return .None }
+    }
+    let comma = for i in ta..tb {
+        if uri.byte(i) == 44 { break i }
+    } else {
+        return .None
+    }
+    let meta = img_ascii_lower_str(uri[ta..comma])
+    let end = std.num.min(tb, comma + 1u64 + max)
+    // Not inside a UTF-8 sequence (raw markup may hold any text)
+    while end < tb && end > comma + 1u64 && (uri.byte(end) & 192u8) == 128u8 {
+        end -= 1u64
+    }
+    let payload: view str = uri[(comma + 1u64)..end]
+    let raw: Vec<u8> = if meta.ends_with(";base64") {
+        try { decode_base64(payload)? } catch { PdfError { .. } => return .None }
+    } else {
+        img_percent_decode_bytes_lenient(payload)
+    }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
 priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> DataUriPayload fails { PdfError } {
     let (ta, tb) = img_trim_bounds(uri)
     let trimmed: view str = uri[ta..tb]
@@ -1665,7 +1698,7 @@ pub fn decoded_image_byte_cost(img: DecodedImage) -> u64 {
 }
 
 priv fn img_preencode_for_cache(mut img: DecodedImage) {
-    if img.format == ImageFormat.Jpeg {
+    if img.format == ImageFormat.Jpeg || img.format == ImageFormat.Svg {
         return
     }
     if !img.data_is_flate {
@@ -1713,20 +1746,65 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
     }
     let h = img_fnv1a_bytes(bytes.view_of())
     let rl = bytes.len()
-    let img = try {
-        decode_image_owned(0, move bytes, true)?
-    } catch {
-        PdfError { .. } => return -1
+    // An SVG picture is kept as its markup (drawn as vectors, sized by layout)
+    let svg = if img_bytes_look_svg(bytes.view_of()) { std.text.from_utf8_lossy(bytes.view_of()) } else { "" }
+    let img = if !svg.is_empty() {
+        img_empty_svg_stub()
+    } else {
+        try {
+            decode_image_owned(0, move bytes, true)?
+        } catch {
+            PdfError { .. } => return -1
+        }
     }
     img_preencode_for_cache(mut img)
     for i in 0..c.named.len() {
         if c.named[i].name == trimmed {
-            c.named[i] = NamedImageEntry { name: trimmed.clone(), hash: h, raw_len: rl, image: move img }
+            c.named[i] = NamedImageEntry { name: trimmed.clone(), hash: h, raw_len: rl, image: move img, svg: move svg }
             return c.named.len().to_i32()
         }
     }
-    c.named.push(NamedImageEntry { name: trimmed.clone(), hash: h, raw_len: rl, image: move img })
+    c.named.push(NamedImageEntry { name: trimmed.clone(), hash: h, raw_len: rl, image: move img, svg: move svg })
     c.named.len().to_i32()
+}
+
+// Whether image bytes are SVG markup: after a BOM and white space, a `<` (an XML declaration,
+// comment, doctype or the root), with an `<svg` in the first 4 KiB.
+priv fn img_bytes_look_svg(b: [u8]) -> bool {
+    let i: u64 = 0
+    if b.len() >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 { i = 3 }
+    while i < b.len() && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) { i += 1 }
+    if i >= b.len() || b[i] != 60 { return false }
+    let end = std.num.min(b.len(), i + 4096u64)
+    let k = i
+    while k + 4u64 <= end {
+        if b[k] == 60 && (b[k + 1] == 115 || b[k + 1] == 83) && (b[k + 2] == 118 || b[k + 2] == 86) && (b[k + 3] == 103 || b[k + 3] == 71) {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+priv fn img_empty_svg_stub() -> DecodedImage {
+    DecodedImage {
+        id: 0u32
+        format: ImageFormat.Svg
+        width: 0u32
+        height: 0u32
+        bits_per_component: 8u8
+        color_space: ImageColorSpace.DeviceRGB
+        data: []
+        alpha: []
+    }
+}
+
+// The markup of the registered SVG picture `src` names, or None.
+pub fn ImageCache.named_svg(c: ImageCache, src: str) -> Option<str> {
+    if c.named_index(src) is .Some(i) {
+        if !c.named[i].svg.is_empty() { return .Some(c.named[i].svg.clone()) }
+    }
+    .None
 }
 
 // The name in a `bloodpdf://name` image reference (scheme in any case, outer spaces ignored).
@@ -1770,6 +1848,7 @@ pub fn ImageCache.named_key(c: ImageCache, src: str) -> Option<str> {
 // The registered image `src` names, as a stub that shares the registered streams (no copy).
 pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<DecodedImage> {
     if c.named_index(src) is .Some(i) {
+        if !c.named[i].svg.is_empty() { return .None }
         return .Some(img_named_stub(c.named[i].image, id, i))
     }
     .None
@@ -1782,7 +1861,7 @@ priv fn img_cache_lookup_hash(c: ImageCache, h: u64, raw_len: u64, id: u32) -> O
         }
     }
     for i in 0..c.named.len() {
-        if c.named[i].hash == h && c.named[i].raw_len == raw_len {
+        if c.named[i].hash == h && c.named[i].raw_len == raw_len && c.named[i].svg.is_empty() {
             return .Some(img_named_stub(c.named[i].image, id, i))
         }
     }
@@ -1820,6 +1899,9 @@ priv fn img_cache_store(mut c: ImageCache, h: u64, raw_len: u64, move img: Decod
 }
 
 pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> Option<DataUriPayload> fails { PdfError } {
+    if c.named_svg(src) is .Some(markup) {
+        return .Some(DataUriPayload.Svg { source: markup })
+    }
     if c.lookup_named(src, assigned_id) is .Some(img) {
         return .Some(DataUriPayload.Image { image: img })
     }

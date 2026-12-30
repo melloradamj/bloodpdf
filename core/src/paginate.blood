@@ -5547,7 +5547,18 @@ priv fn Paginator.place_table(
     // breaks before the table when the header repeats: the next page shows it anyway.)
     let head_may_end_page = thead_h > 0.0 && repeat_thead_h <= 0.0
         && top_cap_h + table_top_inset + head_spacing + thead_h <= p.remaining_h() + FRAG_EPS
-    if !p.page_is_empty && !head_may_end_page
+    // A top caption that fits stays on this page (Chrome breaks inside the table after it, not
+    // before it): with the <thead> and the repeated <tfoot> when they fit too, the rows starting
+    // on the next page, even with no row on this one; alone when the <thead> does not fit, the
+    // grid starting on the next page. (When the <thead> fits but not the repeated <tfoot> as
+    // well, Chrome moves the whole table.)
+    let head_from_cap = top_cap_h + table_top_inset + head_spacing + thead_h
+    let caption_alone = !p.page_is_empty && top_cap_h > 0.0 && thead_h > 0.0
+        && top_cap_h <= p.remaining_h() + FRAG_EPS
+        && head_from_cap > p.remaining_h() + FRAG_EPS
+    let caption_holds_start = caption_alone
+        || (top_cap_h > 0.0 && head_from_cap + reserve_tfoot_h <= p.remaining_h() + FRAG_EPS)
+    if !p.page_is_empty && !head_may_end_page && !caption_holds_start
         && ((first_tb_avoid_h > 0.0
                 && (top_cap_h + table_top_inset + thead_h + first_tb_avoid_h) > p.remaining_h() + FRAG_EPS)
             || (first_need_h > p.remaining_h() + FRAG_EPS
@@ -5564,6 +5575,9 @@ priv fn Paginator.place_table(
 
     // Emit top <caption> boxes ABOVE <thead> on the first page of the table (CSS 2.1 §17.4)
     place_table_emit_captions(mut p, move top_captions, x_offset, false)
+    if caption_alone {
+        p.advance_page()
+    }
 
     let draw_table_chrome = has_visible_chrome(table, p.style_pool, p.edge_pool, p.extras.view_of())
     let table_started_on_empty_page = p.page_is_empty

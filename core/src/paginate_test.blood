@@ -2112,6 +2112,31 @@ test "paginate a clipping box that breaks ends with its height, not its hidden c
     assert after.y > top + rest && after.y < top + rest + 14.0
 }
 
+// A table whose first row does not fit after its top caption: Chrome breaks inside the table
+// after the caption, not before it. The caption stays with the <thead> and the repeated
+// <tfoot> when they fit (no row on the page), or alone when the <thead> does not fit.
+test "paginate a table caption that fits stays on the page with its header and footer" {
+    let rows = "<tr><td>ROW-1</td></tr><tr><td>ROW-2</td></tr><tr><td>ROW-3</td></tr>"
+    let st = "<style>td, th { height: 20pt; padding: 0 } caption { font-size: 10pt; line-height: 12pt }</style>"
+    let html = pt_frag_html("$st<div style=\"height: 690pt\"></div><table><caption>CAP-T</caption><thead><tr><th>HEAD-T</th></tr></thead><tfoot><tr><td>FOOT-T</td></tr></tfoot><tbody>$rows</tbody></table>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "CAP-T")
+    assert pt_page_contains_text(out.pages[0], "HEAD-T")
+    assert pt_page_contains_text(out.pages[0], "FOOT-T")
+    assert !pt_page_contains_text(out.pages[0], "ROW-1")
+    assert pt_page_contains_text(out.pages[1], "ROW-1")
+    assert !pt_page_contains_text(out.pages[1], "CAP-T")
+    // A <thead> too tall for the space left: the caption stays alone
+    let html2 = pt_frag_html("$st<div style=\"height: 690pt\"></div><table><caption>CAP-T</caption><thead><tr><th style=\"height: 60pt\">HEAD-T</th></tr></thead><tbody>$rows</tbody></table>")
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert out2.pages.len() == 2u64
+    assert pt_page_contains_text(out2.pages[0], "CAP-T")
+    assert !pt_page_contains_text(out2.pages[0], "HEAD-T")
+    assert pt_page_contains_text(out2.pages[1], "HEAD-T")
+    assert !pt_page_contains_text(out2.pages[1], "CAP-T")
+}
+
 // A box with nothing to draw that runs past the last page's end still makes the next page, as
 // in Chrome (only a page the flow did not reach, after a margin, is left out).
 test "paginate an invisible box running past the end makes a last page" {

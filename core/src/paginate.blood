@@ -7912,7 +7912,7 @@ priv fn sess_enter_wrappers(
             if p.style_pool.styles[csid].break_after == BreakValue.Avoid && i + 1u64 < n && !p.page_is_empty {
                 let next_gap = std.f64.max(0.0, start_ys[i + 1u64] - (child.rect.y + child.rect.h))
                 let keep_h = child.rect.h + next_gap + keep_hs[i + 1u64]
-                if keep_h > p.remaining_h() + 0.5 && keep_h <= p.page_content_h() + 0.5 {
+                if keep_h > p.remaining_h() + FRAG_EPS && keep_h <= p.page_content_h() + FRAG_EPS {
                     p.advance_page()
                 }
             }

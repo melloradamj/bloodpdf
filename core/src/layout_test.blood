@@ -5694,6 +5694,25 @@ test "the anonymous flex item of a flex container's text does not repaint its ba
     assert blue == 1
 }
 
+// Tailwind's preflight places <sub> and <sup> with position: relative and bottom / top (and
+// vertical-align: baseline): the text is drawn shifted, the line keeps its height.
+test "layout: a relatively positioned inline element is drawn at its top / bottom offset" {
+    let base = lt_run_layout("<html><body style=\"margin:0\"><p id=\"p\" style=\"margin:0;font-size:20px\">A B C</p></body></html>", 400.0, 400.0)
+    let html = """
+    <html><head><style>
+      sub, sup { vertical-align: baseline; position: relative; }
+      sup { top: -6pt } sub { bottom: -3pt }
+    </style></head><body style="margin:0"><p id="p" style="margin:0;font-size:20px">A <sup>B</sup> <sub>C</sub> <span style="position:relative;top:2pt"><b>D</b></span> <span style="position:relative;top:1pt"><span style="position:relative;bottom:-1pt">E</span></span></p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let ya = lt_run_with(lo, "A").y
+    assert lt_approx(lt_run_with(lo, "B").y - ya, -6.0, 0.01)
+    assert lt_approx(lt_run_with(lo, "C").y - ya, 3.0, 0.01)
+    assert lt_approx(lt_run_with(lo, "D").y - ya, 2.0, 0.01)
+    assert lt_approx(lt_run_with(lo, "E").y - ya, 2.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "p").rect.h, lt_must_id(base, "p").rect.h, 0.01)
+}
+
 // Tailwind v3's ring is `inset 0 0 0 0px #fff, inset 0 0 0 1px <color>` with ring-inset: the
 // 0px shadow paints nothing and the 1px one is 1px (0.75pt) wide.
 test "paint: an inset box-shadow band is as wide as its spread" {

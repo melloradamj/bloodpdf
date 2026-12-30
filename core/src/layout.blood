@@ -3468,6 +3468,10 @@ priv struct InlineAtom {
     // Style the atom was made with (push_text_atoms), STYLE_NONE for other atoms: a ::first-line
     // measures the atoms of the first line again with their first-line style
     src_sid: u32 = 0xFFFF_FFFFu32
+    // Downward shift of the inline boxes with `position: relative` and top / bottom around it
+    // (summed): drawn there, laid out where it was (CSS 2.1 §9.4.3). Tailwind's preflight
+    // places <sub> and <sup> this way.
+    rel_dy: f64 = 0.0
 }
 
 priv fn inline_has_chrome(s: ComputedStyle) -> bool {
@@ -4431,6 +4435,7 @@ priv fn collect_inline_atoms_inner(
         push_empty_inline_strut(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], sid, href, state.dom.quirks, avail_w)
     }
     add_inline_box_margins(mut atoms, first_atom, state.styled.pool.styles[sid.to_u64()], avail_w)
+    add_inline_relative_shift(mut atoms, first_atom, state.styled.pool.styles[sid.to_u64()])
     if !bidi_close.is_empty() {
         push_bidi_ctrl_atom(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], bidi_close)
     }
@@ -4492,6 +4497,28 @@ priv fn atom_before_struts(atoms: [InlineAtom], i: u64) -> u64 {
         }
     }
     atoms.len()
+}
+
+// A relatively positioned inline element's top / bottom (top wins; a percentage of an auto-height
+// containing block is 0) shifts the atoms of its content down / up when they are drawn.
+// left / right are not applied to inline elements.
+priv fn add_inline_relative_shift(mut atoms: Vec<InlineAtom>, first_atom: u64, s: ComputedStyle) -> () {
+    if s.position != Position.Relative {
+        return
+    }
+    let dy = if !s.top.is_auto() {
+        s.top.resolve(0.0)
+    } else if !s.bottom.is_auto() {
+        -s.bottom.resolve(0.0)
+    } else {
+        0.0
+    }
+    if dy == 0.0 {
+        return
+    }
+    for i in first_atom..atoms.len() {
+        atoms[i].rel_dy = atoms[i].rel_dy + dy
+    }
 }
 
 // An inline element's left and right margins (auto is 0) go on the first and last atoms of its
@@ -5709,6 +5736,7 @@ priv fn layout_inline_atoms_floats_ex(
                         let run_pad_t = a.span_pad_top
                         let run_pad_b = a.span_pad_bottom
                         let run_lh = a.line_height
+                        let run_rel_dy = a.rel_dy
 
                         let txt = ""
                         let run_w = 0.0
@@ -5728,7 +5756,7 @@ priv fn layout_inline_atoms_floats_ex(
                             if k > run_first_k && (cur.span_margin_left != 0.0 || atoms[k - 1u64].span_margin_right != 0.0) {
                                 break
                             }
-                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome) {
+                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, run_rel_dy) {
                                 break
                             }
                             if run_chrome && (!txt.is_empty() || !justified_chrome_segs.is_empty()) && cur.span_pad_left > 0.0 {
@@ -5806,7 +5834,7 @@ priv fn layout_inline_atoms_floats_ex(
                             let span_ascent = fonts.ascent_pt(run_font, run_props.font_size)
                             let span_descent = -fonts.descent_pt(run_font, run_props.font_size)
                             let text_y = baseline_y + compute_span_y_offset(
-                                fonts.is_truetype(run_font), run_props, span_ascent, span_descent, run_lh, emit_ctx
+                                fonts.is_truetype(run_font), run_props, run_rel_dy, span_ascent, span_descent, run_lh, emit_ctx
                             )
                             let sp_r_start = state.runs.len().to_u32()
                             let sp_r_len: u16 = 0u16
@@ -5852,6 +5880,7 @@ priv fn layout_inline_atoms_floats_ex(
                                     pad_b: run_pad_b
                                     lh: run_lh
                                     est_w: run_w
+                                    rel_dy: run_rel_dy
                                 },
                                 run_start_x, emit_ctx, mut line_children, mut line_run_indices,
                             )
@@ -5950,6 +5979,8 @@ priv struct InlineSpanGeom {
     pad_b: f64
     lh: f64
     est_w: f64
+    // InlineAtom.rel_dy of the run's atoms
+    rel_dy: f64 = 0.0
 }
 
 @derive(Copy)
@@ -6000,6 +6031,7 @@ priv fn same_inline_atom_group(
     run_props: InlineTextProps,
     run_href: str,
     run_chrome: bool,
+    run_rel_dy: f64,
 ) -> bool {
     cur.font_id == run_font
         && cur.props.font_size == run_props.font_size
@@ -6014,6 +6046,7 @@ priv fn same_inline_atom_group(
         && cur.props.shadow_sid == run_props.shadow_sid
         && cur.props.text_overline == run_props.text_overline
         && cur.props.num_set == run_props.num_set
+        && cur.rel_dy == run_rel_dy
 }
 
 priv fn emit_atomic_inline_atom(
@@ -6038,7 +6071,7 @@ priv fn emit_atomic_inline_atom(
         } else {
             0.0
         }
-        shift_box_tree(mut state, mut ab, box_x - ab.rect.x, (box_y + va_off) - ab.rect.y)
+        shift_box_tree(mut state, mut ab, box_x - ab.rect.x, (box_y + va_off + a.rel_dy) - ab.rect.y)
         line_children.push(move ab)
         return pen_x + a.width
     }
@@ -6048,6 +6081,7 @@ priv fn emit_atomic_inline_atom(
 priv fn compute_span_y_offset(
     is_ttf: bool,
     run_props: InlineTextProps,
+    rel_dy: f64,
     span_ascent: f64,
     span_descent: f64,
     run_lh: f64,
@@ -6066,7 +6100,7 @@ priv fn compute_span_y_offset(
     if !run_props.vertical_align_offset.is_auto() {
         y_off = y_off - run_props.vertical_align_offset.resolve(run_lh)
     }
-    y_off
+    y_off + rel_dy
 }
 
 // The padding, border and background of an inline box with no content (an Strut atom): a box as
@@ -6084,7 +6118,7 @@ priv fn emit_empty_inline_box(
     }
     let span_ascent = fonts.ascent_pt(a.font_id, a.props.font_size)
     let span_descent = -fonts.descent_pt(a.font_id, a.props.font_size)
-    let text_y = ctx.baseline_y + compute_span_y_offset(fonts.is_truetype(a.font_id), a.props, span_ascent, span_descent, a.line_height, ctx)
+    let text_y = ctx.baseline_y + compute_span_y_offset(fonts.is_truetype(a.font_id), a.props, a.rel_dy, span_ascent, span_descent, a.line_height, ctx)
     let span_w = a.span_pad_left + a.span_pad_right
     push_inline_span_box(
         mut state, a.span_style_id, a.link_href, pen_x, pen_x + a.span_pad_left, text_y, span_ascent, span_descent,
@@ -6223,7 +6257,7 @@ priv fn emit_inline_text_run_shaped(
     let span_descent = -fonts.descent_pt(run_font, run_props.font_size)
     let text_x = run_start_x + (if geom.has_chrome { geom.pad_l } else { 0.0 })
     let text_y = ctx.baseline_y + compute_span_y_offset(
-        fonts.is_truetype(run_font), run_props, span_ascent, span_descent, geom.lh, ctx
+        fonts.is_truetype(run_font), run_props, geom.rel_dy, span_ascent, span_descent, geom.lh, ctx
     )
     let do_snap = !(ctx.line_has_sub_sup
         || run_props.vertical_align == VerticalAlign.Super
@@ -6504,6 +6538,7 @@ priv fn emit_bidi_line_atoms(
         let run_pad_t = a.span_pad_top
         let run_pad_b = a.span_pad_bottom
         let run_lh = a.line_height
+        let run_rel_dy = a.rel_dy
         let txt = ""
         let est_w = 0.0
         let own_s = run_pad_l > 0.0
@@ -6520,7 +6555,7 @@ priv fn emit_bidi_line_atoms(
             if extra_space_w > 0.0 && (cur.kind is InlineAtomKind.Space { .. }) && !cur.has_span_chrome {
                 break
             }
-            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome) {
+            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, run_rel_dy) {
                 break
             }
             let seg_pl = if cs.byte_start == 0u64 { cur.span_pad_left } else { 0.0 }
@@ -6570,6 +6605,7 @@ priv fn emit_bidi_line_atoms(
                         pad_b: run_pad_b
                         lh: run_lh
                         est_w
+                        rel_dy: run_rel_dy
                     }
                 }
             })

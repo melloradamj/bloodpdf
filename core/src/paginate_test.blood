@@ -2010,6 +2010,21 @@ test "paginate picture taller than a page is sliced across pages" {
     assert after.y > top + rest && after.y < top + rest + 12.0
 }
 
+// A grid item aligned to the end of its row that would start past the page end makes Chrome
+// break before the whole row (it splits the row only when every item starts on the page).
+test "paginate grid row with an end-aligned item past the page end moves whole" {
+    let tall = "<p>T1</p><p>T2</p><p>T3</p><p>T4</p><p>T5</p><p>T6</p><p>T7</p><p>T8</p><p>T9</p><p>T10</p>"
+    let html = pt_frag_html("<div style=\"height: 700pt\"></div><div style=\"display: grid; grid-template-columns: 1fr 1fr\"><div>$tall</div><div style=\"align-self: end\"><p>END-ITEM</p></div></div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "T1")
+    assert pt_page_contains_text(out.pages[1], "T1") && pt_page_contains_text(out.pages[1], "END-ITEM")
+    // start-aligned, the row breaks inside the tall item
+    let html2 = pt_frag_html("<div style=\"height: 700pt\"></div><div style=\"display: grid; grid-template-columns: 1fr 1fr\"><div>$tall</div><div style=\"align-self: start\"><p>START-ITEM</p></div></div>")
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert pt_page_contains_text(out2.pages[0], "T1") && pt_page_contains_text(out2.pages[0], "START-ITEM")
+}
+
 test "paginate bottom-anchored absolute child of a fragmented block lands on its last page" {
     let html = pt_frag_html("<div style=\"position: relative; height: 900pt; border-bottom: 10pt solid #0000ff\"><p>ABS-TOP</p><div style=\"position: absolute; bottom: 20pt; left: 0\"><p>ABS-BOTTOM</p></div></div>")
     let out = pt_run_paginate(html, RenderOptions.default())

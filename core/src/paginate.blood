@@ -2014,6 +2014,20 @@ priv fn box_is_fill_driven(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     cr.y + cr.h > content_end + 1.0
 }
 
+// Whether a grid item sits lower in its area than its top: aligned to the end or the centre
+// (align-self, else the container's align-items), or with an auto top margin.
+priv fn grid_item_aligned_down(style_pool: StylePool, it: LayoutBox, container_align: AlignItems) -> bool {
+    let st = style_pool.styles[it.style_id.to_u64()]
+    if st.margin_top.is_auto() {
+        return true
+    }
+    match st.align_self {
+        AlignSelf.FlexEnd | AlignSelf.Center => true
+        AlignSelf.Auto => container_align == AlignItems.FlexEnd || container_align == AlignItems.Center
+        _ => false
+    }
+}
+
 // The height a block box needs for its in-flow children (with their block-end margins) and its
 // block-end padding and border: less than its height when it was stretched past its content.
 priv fn block_content_need(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool) -> f64 {
@@ -3682,6 +3696,8 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
         order[j] = key_idx
     }
 
+    let is_grid = box.kind == BoxKind.Grid
+    let grid_align = p.style_pool.styles[box.style_id.to_u64()].align_items
     let first_page = p.cur_page
     let first_y = p.page_origin_y() + p.cursor_y
     record_box_own_metadata(mut p, box, first_page, first_y)
@@ -3824,6 +3840,11 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
                     if items[k] is .Some(it) {
                         let a_k = avail - rels[k]
                         if a_k > 0.05 && rels[k] + it.rect.h > avail + FRAG_EPS && frag_min_first_h(p, it, 0u32, false, true) > a_k + FRAG_EPS {
+                            can_split = false
+                        }
+                        // A grid item moved down its area by its alignment (end, center) or an auto
+                        // top margin that starts past the page end: Chrome breaks before the row.
+                        if is_grid && rels[k] > 0.5 && rels[k] >= avail - 0.05 && grid_item_aligned_down(p.style_pool, it, grid_align) {
                             can_split = false
                         }
                     }

@@ -2505,14 +2505,43 @@ priv fn detach_overflow_below(mut b: LayoutBox, end_y: f64, style_pool: StylePoo
             // Not even its first line fits before the break: the box moves on whole.
             out.push(move c)
         } else if depth < 16u32 && overflow_fragmentable(c, style_pool) {
-            let cc = move c
-            detach_overflow_below(mut cc, end_y, style_pool, mut out, depth + 1u32)
-            keep.push(move cc)
+            // A block of lines keeps `orphans` lines before the break, else it moves on whole
+            // (Chrome; it does not hold back lines for `widows` in overflowing content).
+            if lines_overflow_cut_y(c, end_y, style_pool) is .Some(cut_y) {
+                let cc = move c
+                detach_overflow_below(mut cc, cut_y, style_pool, mut out, depth + 1u32)
+                keep.push(move cc)
+            } else {
+                out.push(move c)
+            }
         } else {
             keep.push(move c)
         }
     }
     b.children = move keep
+}
+
+// Where a box crossing a break at end_y is cut, honouring orphans when its children are lines:
+// end_y, or None when fewer than `orphans` lines would stay before the break (the box moves on
+// whole).
+priv fn lines_overflow_cut_y(b: LayoutBox, end_y: f64, style_pool: StylePool) -> Option<f64> {
+    if b.children.is_empty() || !all_children_are_text_lines(b) {
+        return .Some(end_y)
+    }
+    let n = b.children.len()
+    let k: u64 = 0
+    while k < n && b.children[k].rect.y + b.children[k].rect.h <= end_y + FRAG_EPS {
+        k = k + 1u64
+    }
+    if k >= n {
+        return .Some(end_y)
+    }
+    let st = style_pool.styles[b.style_id.to_u64()]
+    let orphans = if st.orphans > 1u32 { st.orphans.to_u64() } else { 1u64 }
+    if k < orphans {
+        return .None
+    }
+    .Some(end_y)
 }
 
 // Where the first line of a box ends (its first in-flow descendant line), or its own end.

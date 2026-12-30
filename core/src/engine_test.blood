@@ -3318,3 +3318,20 @@ test "container queries: @container rules and cq units use the container's laid-
     // 50cqw of the 300px container: 150px = 112.5pt.
     assert engine_test_bytes_contains_ascii(b, " 112.5 7.5 re")
 }
+
+test "a dark colour scheme on the root element warns" {
+    let opts = RenderOptions.default()
+    let a = render_html_to_pdf("<html style=\"color-scheme: dark\"><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(a.warnings.view_of(), "unsupported CSS value: color-scheme")
+    let b = render_html_to_pdf("<html><head><meta name=\"color-scheme\" content=\"dark\"></head><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(b.warnings.view_of(), "unsupported CSS value: color-scheme")
+    let c = render_html_to_pdf("<html style=\"color-scheme: light dark\"><body><p style=\"color-scheme: dark\">x</p></body></html>", opts)
+    assert !engine_test_warning_prefix(c.warnings.view_of(), "unsupported CSS")
+}
+
+priv fn engine_test_warning_prefix(warnings: [str], prefix: str) -> bool {
+    for w in warnings {
+        if w.starts_with(prefix) { return true }
+    }
+    false
+}

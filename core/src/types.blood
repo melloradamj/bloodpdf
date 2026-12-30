@@ -310,6 +310,8 @@ pub struct DocumentMeta {
     pub subject: str
     pub creator: str
     pub producer: str
+    // <meta name="color-scheme" content="...">
+    pub color_scheme: str = ""
 }
 
 pub fn DocumentMeta.default() -> DocumentMeta {
@@ -1673,6 +1675,9 @@ pub struct ComputedStyle {
     // container-name idents (space-separated; empty: none)
     pub container_type: u8 = 0u8
     pub container_name: str = ""
+    // color-scheme resolves to dark (inherited): light-dark() takes its dark colour and system
+    // colours their dark forms
+    pub dark_scheme: bool = false
     pub text_indent_pct: f64
     // display: contents (with display Inline): the element makes no box of its own; the layout's
     // DOM fixup lays its children out in its place (contents_fixup_dom)
@@ -2273,6 +2278,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !len_eq(a.vertical_align_offset, b.vertical_align_offset)
         || a.margin_top_quirk != b.margin_top_quirk || a.transform_3d != b.transform_3d
         || a.container_type != b.container_type || a.container_name != b.container_name
+        || a.dark_scheme != b.dark_scheme
     {
         return false
     }

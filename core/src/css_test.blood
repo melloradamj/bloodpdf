@@ -3263,3 +3263,37 @@ test "container query features: min-/max-, range syntax, orientation, aspect-rat
     assert css_parse_container_names("a b") == .Some("a b")
     assert css_parse_container_names("none") == .Some("")
 }
+
+test "light-dark(), contrast-color(), system colours and color-scheme as Chrome prints them" {
+    // Chrome prints in the light scheme.
+    assert parse_color("light-dark(#ffcc00, #003366)") == .Some(Color.rgb(255, 204, 0))
+    assert parse_color("contrast-color(#1e3a8a)") == .Some(Color.rgb(255, 255, 255))
+    assert parse_color("contrast-color(#fde68a)") == .Some(Color.rgb(0, 0, 0))
+    assert parse_color("contrast-color(#757575)") == .Some(Color.rgb(255, 255, 255))
+    assert parse_color("contrast-color(#767676)") == .Some(Color.rgb(0, 0, 0))
+    // Chrome does not support device-cmyk(): the declaration is invalid.
+    assert parse_color("device-cmyk(0 0.8 1 0)") is .None
+    assert parse_color("Canvas") == .Some(Color.rgb(255, 255, 255))
+    assert parse_color("ButtonFace") == .Some(Color.rgb(239, 239, 239))
+    assert parse_color("LinkText") == .Some(Color.rgb(0, 0, 238))
+    assert parse_color("Highlight") == .Some(Color.rgba(0, 65, 198, 204))
+    assert parse_color("GrayText") == .Some(Color.rgb(128, 128, 128))
+    let html = """
+        <html><body>
+        <div id="l" style="background: light-dark(#ffcc00, #003366)">l</div>
+        <div style="color-scheme: dark"><p id="d" style="background: light-dark(#ffcc00, #003366); color: CanvasText">d</p>
+        <p id="c" style="background: Canvas; color: LinkText">c</p></div>
+        <div style="color-scheme: light dark"><p id="ld" style="background: light-dark(#ffcc00, #003366)">x</p></div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_sty(st, tree, "l").background_color == Color.rgb(255, 204, 0)
+    // color-scheme: dark (inherited) picks the dark colours.
+    assert css_test_sty(st, tree, "d").background_color == Color.rgb(0, 51, 102)
+    assert css_test_sty(st, tree, "d").color == Color.rgb(255, 255, 255)
+    assert css_test_sty(st, tree, "c").background_color == Color.rgb(18, 18, 18)
+    assert css_test_sty(st, tree, "c").color == Color.rgb(158, 158, 255)
+    // `light dark`: the light preference wins.
+    assert css_test_sty(st, tree, "ld").background_color == Color.rgb(255, 204, 0)
+}

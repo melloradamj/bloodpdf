@@ -341,7 +341,89 @@ priv fn css_named_color(lower: str) -> Option<Color> {
         let b = idx.to_u64() * 3
         return .Some(Color.rgb(CSS_COLOR_RGB[b], CSS_COLOR_RGB[b + 1], CSS_COLOR_RGB[b + 2]))
     }
-    .None
+    css_system_color(lower, false)
+}
+
+// System colours (CSS Color 4 §6.2, and the deprecated ones of §6.3) as Chrome prints them, in
+// the light colour scheme or the dark one (an element under `color-scheme: dark`).
+const CSS_SYSTEM_COLORS: str = ";canvas;canvastext;linktext;visitedtext;activetext;buttonface;buttontext;buttonborder;field;fieldtext;highlight;highlighttext;selecteditem;selecteditemtext;mark;marktext;graytext;accentcolor;accentcolortext;activeborder;activecaption;appworkspace;background;buttonhighlight;buttonshadow;captiontext;inactiveborder;inactivecaption;inactivecaptiontext;infobackground;infotext;menu;menutext;scrollbar;threeddarkshadow;threedface;threedhighlight;threedlightshadow;threedshadow;window;windowframe;windowtext;-webkit-link;-webkit-activelink;-webkit-focus-ring-color;"
+// RGBA per name: light, then dark.
+const CSS_SYSTEM_RGBA_LIGHT: [u8; 180] = [
+    255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 238, 255, 85, 26, 139, 255, 255, 0, 0, 255,
+    239, 239, 239, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+    0, 65, 198, 204, 255, 255, 255, 255, 25, 103, 210, 255, 255, 255, 255, 255, 255, 255, 0, 255,
+    0, 0, 0, 255, 128, 128, 128, 255, 0, 117, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 239, 239, 239, 255, 239, 239, 239, 255,
+    0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 128, 128, 128, 255, 255, 255, 255, 255,
+    0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+    239, 239, 239, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 238, 255, 255, 0, 0, 255, 0, 0, 0, 255,
+]
+const CSS_SYSTEM_RGBA_DARK: [u8; 180] = [
+    18, 18, 18, 255, 255, 255, 255, 255, 158, 158, 255, 255, 208, 173, 240, 255, 255, 0, 0, 255,
+    107, 107, 107, 255, 255, 255, 255, 255, 255, 255, 255, 255, 59, 59, 59, 255, 255, 255, 255, 255,
+    0, 65, 198, 204, 255, 255, 255, 255, 153, 200, 255, 255, 59, 59, 59, 255, 255, 255, 0, 255,
+    0, 0, 0, 255, 128, 128, 128, 255, 0, 117, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    18, 18, 18, 255, 18, 18, 18, 255, 18, 18, 18, 255, 107, 107, 107, 255, 107, 107, 107, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 18, 18, 18, 255, 128, 128, 128, 255, 18, 18, 18, 255,
+    255, 255, 255, 255, 18, 18, 18, 255, 255, 255, 255, 255, 18, 18, 18, 255, 255, 255, 255, 255,
+    107, 107, 107, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 18, 18, 18, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 158, 158, 255, 255, 255, 158, 158, 255, 255, 158, 158, 255,
+]
+
+priv fn css_system_color(lower: str, dark: bool) -> Option<Color> {
+    let idx = packed_str_idx(CSS_SYSTEM_COLORS, lower)
+    if idx < 0 {
+        return .None
+    }
+    let b = idx.to_u64() * 4
+    if dark {
+        .Some(Color.rgba(CSS_SYSTEM_RGBA_DARK[b], CSS_SYSTEM_RGBA_DARK[b + 1], CSS_SYSTEM_RGBA_DARK[b + 2], CSS_SYSTEM_RGBA_DARK[b + 3]))
+    } else {
+        .Some(Color.rgba(CSS_SYSTEM_RGBA_LIGHT[b], CSS_SYSTEM_RGBA_LIGHT[b + 1], CSS_SYSTEM_RGBA_LIGHT[b + 2], CSS_SYSTEM_RGBA_LIGHT[b + 3]))
+    }
+}
+
+// A value with the colour scheme dark: light-dark(a, b) is b and system colours are their dark
+// forms (rgb()). Called only for elements under `color-scheme: dark`.
+priv fn css_dark_scheme_value(val: str) -> str {
+    let lower = std.text.ascii_lower_str(val)
+    let out = std.bytes.Bytes.with_capacity(val.len() + 8)
+    let n = val.len()
+    let i: u64 = 0
+    while i < n {
+        let c = lower.byte(i)
+        let starts_ident = (c >= 'a' && c <= 'z') || c == '-'
+        let prev_ok = i == 0 || !css_is_ident_char(lower.byte(i - 1))
+        if starts_ident && prev_ok {
+            let j = i
+            while j < n && css_is_ident_char(lower.byte(j)) { j += 1 }
+            let word = css_slice(lower, i, j)
+            if word == "light-dark" && j < n && lower.byte(j) == '(' {
+                let close = css_scan_balanced(val, j + 1, ')', false)
+                let args = css_split_top_level(css_slice(val, j + 1, close), ',')
+                if args.len() == 2 {
+                    out.push_str(css_dark_scheme_value(args[1]))
+                    i = if close < n { close + 1 } else { n }
+                    continue
+                }
+            }
+            if j >= n || lower.byte(j) != '(' {
+                if css_system_color(word, true) is .Some(dc) {
+                    let a = dc.a.to_f64() / 255.0
+                    out.push_str("rgb(${dc.r} ${dc.g} ${dc.b} / $a)")
+                    i = j
+                    continue
+                }
+            }
+            for x in i..j { out.push_byte(val.byte(x)) }
+            i = j
+            continue
+        }
+        out.push_byte(val.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn css_parse_alpha(s: str) -> Option<u8> {
@@ -438,6 +520,22 @@ priv fn css_parse_color_cur(raw: str, current: Option<Color>) -> Option<Color> {
     let t = std.text.ascii_lower_str(raw.trim())
     if t.is_empty() {
         return .None
+    }
+    // light-dark(): the light colour (Chrome prints in the light scheme; an element under
+    // color-scheme: dark has it replaced by the dark one before, css_dark_scheme_value).
+    if t.starts_with("light-dark(") && t.ends_with(")") {
+        let args = css_split_top_level(css_slice(t, 11, t.len() - 1), ',')
+        if args.len() != 2 { return .None }
+        return css_parse_color_cur(args[0], current)
+    }
+    // contrast-color(): white or black, whichever contrasts more with the colour (WCAG 2.1
+    // contrast ratio; Chrome picks black on a tie), its alpha ignored.
+    if t.starts_with("contrast-color(") && t.ends_with(")") {
+        let .Some(base) = css_parse_color_cur(css_slice(t, 15, t.len() - 1), current) else { return .None }
+        let lum = 0.2126 * css_srgb_to_lin(base.r.to_f64() / 255.0) + 0.7152 * css_srgb_to_lin(base.g.to_f64() / 255.0) + 0.0722 * css_srgb_to_lin(base.b.to_f64() / 255.0)
+        let vs_white = 1.05 / (lum + 0.05)
+        let vs_black = (lum + 0.05) / 0.05
+        return .Some(if vs_white > vs_black { Color.rgb(255, 255, 255) } else { Color.rgb(0, 0, 0) })
     }
     if t.ends_with(")") && !t.starts_with("rgb") && !t.starts_with("hsl") || t.contains("from ") || t.contains("none") {
         if css_color_fn(t, current) is .Some(f) {
@@ -4033,6 +4131,25 @@ priv fn css_dimension_has_unit(lower: str, units: str) -> bool {
     digits && i < n && packed_str_has(units, css_slice(lower, i, n))
 }
 
+// Whether a color-scheme value makes the element's used colour scheme dark: Chrome prints with
+// a light preference, so only a value that supports dark and not light (`dark`, `only dark`)
+// does. .None: not a valid value.
+priv fn css_color_scheme_dark(v_lower: str) -> Option<bool> {
+    let light = false
+    let dark = false
+    let any = false
+    for tok in css_split_ws_tokens(v_lower.trim()) {
+        if tok == "normal" { any = true }
+        else if tok == "light" { light = true; any = true }
+        else if tok == "dark" { dark = true; any = true }
+        else if tok == "only" { any = true }
+        else if !css_is_ident_token(tok) { return .None }
+        else { any = true }
+    }
+    if !any { return .None }
+    .Some(dark && !light)
+}
+
 // A container-type value: normal, size or inline-size (scroll-state may be added; it queries
 // nothing bloodpdf draws).
 priv fn css_parse_container_type(v_lower: str) -> Option<u8> {
@@ -7569,7 +7686,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;text-underline-offset;-webkit-line-clamp;-webkit-box-orient;container-type;container-name;container;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;text-underline-offset;-webkit-line-clamp;-webkit-box-orient;container-type;container-name;container;color-scheme;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -8133,6 +8250,8 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             2 | 3 => style.line_clamp = style.line_clamp & ~LINE_CLAMP_VERTICAL
             _ => {}
         }
+        // color-scheme: read before the colours (css_apply_matched_list)
+        177 => {}
         // container-type, container-name and the container shorthand (CSS Conditional 5 §3)
         174 => if css_parse_container_type(v_lower) is .Some(t) { style.container_type = t }
         175 => if css_parse_container_names(val) is .Some(nm) { style.container_name = nm }
@@ -8394,6 +8513,7 @@ priv fn css_cmp_matched_decl(x: CssMatchedDecl, y: CssMatchedDecl) -> Ordering {
 priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     let s = ComputedStyle.default()
     s.color = parent.color
+    s.dark_scheme = parent.dark_scheme
     if !parent.font_family.is_empty() {
         s.font_family = parent.font_family.clone()
     }
@@ -8778,11 +8898,25 @@ priv fn css_apply_matched_list(
         ch_pt: parent.font_size * 0.5
     }
     let fs_raw: Option<str> = .None
+    // color-scheme first: it picks light-dark() colours and system colours.
+    for i in 0..matched.len() {
+        if matched[i].property == "color-scheme" {
+            let v = std.text.ascii_lower_str(css_resolve_var_chain_depth(matched[i].value, tree, node_id, node_props, 0))
+            if v == "inherit" || v == "unset" {
+                style.dark_scheme = parent.dark_scheme
+            } else if v == "initial" {
+                style.dark_scheme = false
+            } else if css_color_scheme_dark(v) is .Some(d) {
+                style.dark_scheme = d
+            }
+        }
+    }
     for i in 0..matched.len() {
         let p = matched[i].property.clone()
         if packed_str_has(";font-size;font-family;color;font;direction;", p) {
             let val0 = css_resolve_var_chain_depth(matched[i].value, tree, node_id, node_props, 0)
-            let val = if node_props.cq_on { css_resolve_cq_units(val0, tree, node_props, node_id, node_props.cq_pseudo, vw_pt, vh_pt) } else { val0 }
+            let val1 = if node_props.cq_on { css_resolve_cq_units(val0, tree, node_props, node_id, node_props.cq_pseudo, vw_pt, vh_pt) } else { val0 }
+            let val = if style.dark_scheme { css_dark_scheme_value(val1) } else { val1 }
             if !val.is_empty() {
                 css_apply_declaration(mut style, parent, p, val, ctx_pre)
                 if p == "font-size" {
@@ -8832,7 +8966,8 @@ priv fn css_apply_matched_list(
             continue
         }
         let val0 = css_resolve_var_chain_depth(matched[i].value, tree, node_id, node_props, 0)
-        let val = if node_props.cq_on { css_resolve_cq_units(val0, tree, node_props, node_id, node_props.cq_pseudo, vw_pt, vh_pt) } else { val0 }
+        let val1 = if node_props.cq_on { css_resolve_cq_units(val0, tree, node_props, node_id, node_props.cq_pseudo, vw_pt, vh_pt) } else { val0 }
+        let val = if style.dark_scheme { css_dark_scheme_value(val1) } else { val1 }
         if val.is_empty() {
             continue
         }
@@ -10160,6 +10295,8 @@ pub struct CssStyleSession {
     // :last-of-type and :nth-last-of-type count those <tr>s too
     pub more_rows_parent: u32 = 0xFFFF_FFFFu32
     pub more_rows: u32 = 0
+    // The root element's colour scheme is dark (warn_unsupported_props warns)
+    dark_root: bool = false
 }
 
 const RULE_HIT_NONE: u8 = 0u8
@@ -10456,6 +10593,17 @@ pub fn CssStyleSession.style_initial(mut s: CssStyleSession, tree: DomTree) {
     let pool = std.mem.replace(mut s.pool, StylePool.new())
     css_session_walk_subtree(mut s, tree, dom, mut pool, mut work)
     s.pool = move pool
+    // A dark colour scheme on the root (color-scheme, or <meta name="color-scheme">) paints the
+    // page canvas dark and form controls in dark colours, which bloodpdf does not: it warns.
+    let meta_dark = css_color_scheme_dark(std.text.ascii_lower_str(tree.meta.color_scheme)) ?? false
+    let root_dark = for ci in 0..n {
+        if tree.nodes[ci].kind == NodeKind.Element && tree.node_tag(ci.to_u32()) == "html" {
+            break s.pool.styles[s.node_style[ci].to_u64()].dark_scheme
+        }
+    } else {
+        false
+    }
+    s.dark_root = meta_dark || root_dark
 }
 
 priv fn css_prepare_session_batch(
@@ -10920,6 +11068,12 @@ priv fn css_note_inline_prop_names(text: str, svg: bool, mut checked: Vec<str>, 
 // match rules too). Style sheets reach SVG shapes too (ComputedStyle.svg_props), so their SVG
 // properties are read.
 pub fn CssStyleSession.warn_unsupported_props(mut s: CssStyleSession, mut warnings: Vec<str>) {
+    if s.dark_root {
+        let msg = "unsupported CSS value: color-scheme: dark on the root element"
+        if !(for w in warnings { if w == msg { break true } } else { false }) {
+            warnings.push(msg)
+        }
+    }
     let checked: Vec<str> = []
     for i in 0..s.rule_hit.len() {
         if s.rule_hit[i] != RULE_HIT_NEW { continue }

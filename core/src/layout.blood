@@ -1290,6 +1290,21 @@ priv fn attach_bg_image(mut state: LayoutState, mut b: LayoutBox) -> () {
             state.extras[eidx].background_image_id = .Some(bg_id)
         }
     }
+    // The pictures of the layers below the first (decoded once per URL: layers and boxes that
+    // use the same picture share it).
+    let n_more = state.styled.pool.styles[b.style_id.to_u64()].bg_more_images.len()
+    let any_url = for k in 0..n_more {
+        if !state.styled.pool.styles[b.style_id.to_u64()].bg_more_images[k].url.is_empty() { break true }
+    } else { false }
+    if any_url {
+        let ids: Vec<u32> = []
+        for k in 0..n_more {
+            let u = state.styled.pool.styles[b.style_id.to_u64()].bg_more_images[k].url.clone()
+            ids.push(if u.is_empty() { 0u32 } else { decode_bg_image_url(mut state, u) ?? 0u32 })
+        }
+        let eidx = box_extra_ensure(mut b, mut state.extras)
+        state.extras[eidx].bg_more_image_ids = move ids
+    }
 }
 
 priv fn pseudo_box_has_visual(ps: ComputedStyle) -> bool {
@@ -1298,6 +1313,7 @@ priv fn pseudo_box_has_visual(ps: ComputedStyle) -> bool {
         || ps.background_radial_gradient.is_some()
         || ps.background_conic_gradient.is_some()
         || !ps.background_image_url.is_empty()
+        || !ps.bg_more_images.is_empty()
         || border_side_w(ps.border_top) > 0.0
         || border_side_w(ps.border_right) > 0.0
         || border_side_w(ps.border_bottom) > 0.0
@@ -2900,6 +2916,7 @@ priv struct InlineAtom {
 
 priv fn inline_has_chrome(s: ComputedStyle) -> bool {
     !s.background_color.is_transparent()
+        || !s.bg_more_images.is_empty()
         || s.background_gradient.is_some()
         || s.background_radial_gradient.is_some()
         || s.background_conic_gradient.is_some()
@@ -7591,11 +7608,13 @@ priv fn mc_split_box(
     if bx.extra_id != BOX_EXTRA_NONE && bx.extra_id.to_u64() < extras.len() {
         let src = bx.extra_id.to_u64()
         let bg = extras[src].background_image_id
+        let bg_more = extras[src].bg_more_image_ids.clone()
         let z = extras[src].z_index
         let href = extras[src].link_href.clone()
-        if bg.is_some() || z != 0 || !href.is_empty() || old_cr.is_some() {
+        if bg.is_some() || !bg_more.is_empty() || z != 0 || !href.is_empty() || old_cr.is_some() {
             let dst = box_extra_ensure(mut af, mut extras)
             extras[dst].background_image_id = bg
+            extras[dst].bg_more_image_ids = move bg_more
             extras[dst].z_index = z
             extras[dst].link_href = move href
             if old_cr is .Some(cr) {
@@ -13647,6 +13666,7 @@ priv fn try_layout_plain_table_cell(
         || s.direction != Direction.Ltr
         || s.word_break_all
         || !s.background_image_url.is_empty()
+        || !s.bg_more_images.is_empty()
         || s.z_index != 0
         || !s.height.is_auto()
         || s.min_height.resolve(avail_h) > 0.0

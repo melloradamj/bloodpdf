@@ -6009,7 +6009,7 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         21 => { dst.border_top = src.border_top; dst.border_right = src.border_right; dst.border_bottom = src.border_bottom; dst.border_left = src.border_left }
         22 => dst.border_radius = src.border_radius
         23 => dst.background_color = src.background_color
-        24 => { dst.background_color = src.background_color; dst.background_gradient = src.background_gradient.clone(); dst.background_radial_gradient = src.background_radial_gradient.clone(); dst.background_conic_gradient = src.background_conic_gradient.clone(); dst.background_image_url = src.background_image_url.clone() }
+        24 => { dst.background_color = src.background_color; dst.background_gradient = src.background_gradient.clone(); dst.background_radial_gradient = src.background_radial_gradient.clone(); dst.background_conic_gradient = src.background_conic_gradient.clone(); dst.background_image_url = src.background_image_url.clone(); dst.background_size = src.background_size; dst.background_position = src.background_position; dst.background_repeat = src.background_repeat; dst.bg_more_images = src.bg_more_images.clone(); dst.bg_more_sizes = src.bg_more_sizes.clone(); dst.bg_more_positions = src.bg_more_positions.clone(); dst.bg_more_repeats = src.bg_more_repeats.clone() }
         25 => dst.color = src.color
         26 => dst.font_family = src.font_family.clone()
         27 => dst.font_size = src.font_size
@@ -6112,23 +6112,216 @@ priv fn css_apply_corner_radius(mut cr: CornerRadii, val: str, ctx: CssEvalCtx, 
     }
 }
 
-priv fn css_apply_bg_image_source(mut style: ComputedStyle, val: str, ctx: CssEvalCtx) {
-    if css_parse_conic_gradient_with_current(val, style.color, ctx) is .Some(cg) {
-        style.background_conic_gradient = .Some(cg)
-        style.background_radial_gradient = .None
-        style.background_gradient = .None
-    } else if css_parse_radial_gradient_with_current(val, style.color, ctx) is .Some(rg) {
-        style.background_radial_gradient = .Some(rg)
-        style.background_gradient = .None
-        style.background_conic_gradient = .None
-    } else if css_parse_linear_gradient_with_current(val, style.color, ctx) is .Some(lg) {
-        style.background_gradient = .Some(lg)
-        style.background_radial_gradient = .None
-        style.background_conic_gradient = .None
-    } else {
-        let uri = css_extract_url_image(val)
-        if !uri.is_empty() { style.background_image_url = uri }
+// One background layer's image: a gradient or a url(); an empty BgLayerImage for `none` (or a
+// layer of the shorthand with no image); .None when it is neither (the declaration is invalid).
+priv fn css_parse_bg_layer_image(val: str, current: Color, ctx: CssEvalCtx) -> Option<BgLayerImage> {
+    let t = val.trim()
+    let lower = std.text.ascii_lower_str(t)
+    if lower == "none" || lower.is_empty() {
+        return .Some(BgLayerImage {})
     }
+    if lower.contains("conic-gradient(") {
+        if css_parse_conic_gradient_with_current(t, current, ctx) is .Some(cg) { return .Some(BgLayerImage { conic: .Some(cg) }) }
+        return .None
+    }
+    if lower.contains("radial-gradient(") {
+        if css_parse_radial_gradient_with_current(t, current, ctx) is .Some(rg) { return .Some(BgLayerImage { radial: .Some(rg) }) }
+        return .None
+    }
+    if lower.contains("linear-gradient(") {
+        if css_parse_linear_gradient_with_current(t, current, ctx) is .Some(lg) { return .Some(BgLayerImage { linear: .Some(lg) }) }
+        return .None
+    }
+    // A url() bloodpdf cannot load (not data: or bloodpdf://) is a layer with no picture.
+    if lower.starts_with("url(") {
+        return .Some(BgLayerImage { url: css_extract_url_image(t) })
+    }
+    .None
+}
+
+// The first layer's image goes to the single background fields.
+priv fn css_set_first_bg_image(mut style: ComputedStyle, move img: BgLayerImage) {
+    style.background_gradient = img.linear
+    style.background_radial_gradient = img.radial
+    style.background_conic_gradient = img.conic
+    style.background_image_url = img.url
+}
+
+// background-image: a comma list of layers, the first on top. A list with an image that cannot
+// be read is dropped whole (an invalid declaration), and the earlier value stays.
+priv fn css_apply_bg_image_source(mut style: ComputedStyle, val: str, ctx: CssEvalCtx) {
+    let layers = css_split_top_level(val, ',')
+    if layers.is_empty() { return }
+    let imgs: Vec<BgLayerImage> = []
+    for layer in layers {
+        let .Some(img) = css_parse_bg_layer_image(layer, style.color, ctx) else { return }
+        imgs.push(move img)
+    }
+    let more: Vec<BgLayerImage> = []
+    let first: Option<BgLayerImage> = .None
+    for img in move imgs {
+        if first.is_none() { first = .Some(move img) } else { more.push(move img) }
+    }
+    if first is .Some(f) { css_set_first_bg_image(mut style, f.clone()) }
+    style.bg_more_images = move more
+}
+
+// One axis keyword of background-repeat.
+priv fn css_bg_repeat_kw(tl: str) -> Option<RepeatStyle> {
+    match packed_str_idx(";repeat;space;round;no-repeat;", tl) {
+        0 => .Some(RepeatStyle.Repeat)
+        1 => .Some(RepeatStyle.Space)
+        2 => .Some(RepeatStyle.Round)
+        3 => .Some(RepeatStyle.NoRepeat)
+        _ => .None
+    }
+}
+
+// One layer of background-repeat: `repeat-x`, `repeat-y`, or one or two axis keywords
+// (one keyword is used for both axes).
+priv fn css_parse_bg_repeat(raw: str) -> Option<BackgroundRepeat> {
+    let toks = css_split_ws_tokens(std.text.ascii_lower_str(raw.trim()))
+    if toks.len() == 1 {
+        if toks[0] == "repeat-x" { return .Some(BackgroundRepeat { x: RepeatStyle.Repeat, y: RepeatStyle.NoRepeat }) }
+        if toks[0] == "repeat-y" { return .Some(BackgroundRepeat { x: RepeatStyle.NoRepeat, y: RepeatStyle.Repeat }) }
+        let .Some(k) = css_bg_repeat_kw(toks[0]) else { return .None }
+        return .Some(BackgroundRepeat { x: k, y: k })
+    }
+    if toks.len() == 2 {
+        let .Some(kx) = css_bg_repeat_kw(toks[0]) else { return .None }
+        let .Some(ky) = css_bg_repeat_kw(toks[1]) else { return .None }
+        return .Some(BackgroundRepeat { x: kx, y: ky })
+    }
+    .None
+}
+
+// background-repeat as a comma list (one item per layer).
+priv fn css_apply_bg_repeat_list(mut style: ComputedStyle, val: str) {
+    let items = css_split_top_level(val, ',')
+    let reps: Vec<BackgroundRepeat> = []
+    for it in items {
+        let .Some(r) = css_parse_bg_repeat(it) else { return }
+        reps.push(r)
+    }
+    if reps.is_empty() { return }
+    style.background_repeat = reps[0]
+    let more: Vec<BackgroundRepeat> = []
+    for i in 1..reps.len() { more.push(reps[i]) }
+    style.bg_more_repeats = move more
+}
+
+// background-size as a comma list.
+priv fn css_apply_bg_size_list(mut style: ComputedStyle, val: str, ctx: CssEvalCtx) {
+    let items = css_split_top_level(val, ',')
+    if items.is_empty() { return }
+    style.background_size = css_parse_background_size(items[0], ctx)
+    let more: Vec<BackgroundSize> = []
+    for i in 1..items.len() { more.push(css_parse_background_size(items[i], ctx)) }
+    style.bg_more_sizes = move more
+}
+
+// background-position as a comma list.
+priv fn css_apply_bg_position_list(mut style: ComputedStyle, val: str, ctx: CssEvalCtx) {
+    let items = css_split_top_level(val, ',')
+    if items.is_empty() { return }
+    let (bx, by) = css_parse_position_2d(items[0], ctx, 0.0)
+    style.background_position = BackgroundPosition { x: bx, y: by }
+    let more: Vec<BackgroundPosition> = []
+    for i in 1..items.len() {
+        let (mx, my) = css_parse_position_2d(items[i], ctx, 0.0)
+        more.push(BackgroundPosition { x: mx, y: my })
+    }
+    style.bg_more_positions = move more
+}
+
+// The `background` shorthand (CSS Backgrounds 3 §3.10): a comma list of layers, each
+// `<image> || <position> [ / <size> ] || <repeat>`, and a colour in the final layer only. The
+// longhands it leaves out go back to their initial values.
+priv fn css_apply_bg_shorthand(mut style: ComputedStyle, val: str, v_lower: str, ctx: CssEvalCtx) {
+    let layers = css_split_top_level(val, ',')
+    let images: Vec<BgLayerImage> = []
+    let sizes: Vec<BackgroundSize> = []
+    let positions: Vec<BackgroundPosition> = []
+    let repeats: Vec<BackgroundRepeat> = []
+    let color = Color.transparent()
+    if layers.is_empty() || packed_str_has(";none;transparent;", v_lower) {
+        images.push(BgLayerImage {})
+        sizes.push(BackgroundSize.auto())
+        positions.push(BackgroundPosition.zero())
+        repeats.push(BackgroundRepeat.repeat())
+    }
+    let li: u64 = 0
+    for layer in layers {
+        if packed_str_has(";none;transparent;", v_lower) { break }
+        let is_last = li + 1u64 == layers.len()
+        li += 1u64
+        // `<position> [ / <bg-size> ]`, e.g. `center/cover` or `10px 20px / 50px auto`
+        let pos_toks: Vec<str> = []
+        let size_toks: Vec<str> = []
+        let rep_toks: Vec<str> = []
+        let img = BgLayerImage {}
+        let after_slash = false
+        for tok in css_split_ws_tokens(css_space_top_level_slashes(layer)) {
+            let tl = std.text.ascii_lower_str(tok)
+            if tl == "/" {
+                after_slash = true
+                continue
+            }
+            if tl.contains("gradient(") || tl.starts_with("url(") {
+                if css_parse_bg_layer_image(tok, style.color, ctx) is .Some(li_img) { img = li_img }
+                after_slash = false
+                continue
+            }
+            if tl == "none" {
+                after_slash = false
+                continue
+            }
+            let is_len = css_len(tok, ctx).is_some()
+            if packed_str_has(";repeat;repeat-x;repeat-y;no-repeat;space;round;", tl) {
+                rep_toks.push(tl.clone())
+                after_slash = false
+            } else if after_slash && size_toks.len() < 2u64 && (is_len || packed_str_has(";cover;contain;auto;", tl)) {
+                size_toks.push(tok.clone())
+            } else if !after_slash && (is_len || packed_str_has(";left;right;top;bottom;center;", tl)) {
+                pos_toks.push(tok.clone())
+            } else if is_last && css_parse_color_with_current(tok, style.color) is .Some(c) {
+                color = c
+                after_slash = false
+            } else {
+                after_slash = false
+            }
+        }
+        images.push(move img)
+        if pos_toks.is_empty() {
+            positions.push(BackgroundPosition.zero())
+        } else {
+            let (bx, by) = css_parse_position_2d(css_join_ws(pos_toks.view_of()), ctx, 0.0)
+            positions.push(BackgroundPosition { x: bx, y: by })
+        }
+        sizes.push(if size_toks.is_empty() { BackgroundSize.auto() } else { css_parse_background_size(css_join_ws(size_toks.view_of()), ctx) })
+        repeats.push(css_parse_bg_repeat(css_join_ws(rep_toks.view_of())) ?? BackgroundRepeat.repeat())
+    }
+    style.background_color = color
+    let first = true
+    let more_i: Vec<BgLayerImage> = []
+    for img in move images {
+        if first { css_set_first_bg_image(mut style, move img); first = false } else { more_i.push(move img) }
+    }
+    style.bg_more_images = move more_i
+    style.background_size = sizes[0]
+    style.background_position = positions[0]
+    style.background_repeat = repeats[0]
+    let more_s: Vec<BackgroundSize> = []
+    let more_p: Vec<BackgroundPosition> = []
+    let more_r: Vec<BackgroundRepeat> = []
+    for i in 1..sizes.len() {
+        more_s.push(sizes[i])
+        more_p.push(positions[i])
+        more_r.push(repeats[i])
+    }
+    style.bg_more_sizes = move more_s
+    style.bg_more_positions = move more_p
+    style.bg_more_repeats = move more_r
 }
 
 priv fn css_apply_grid_end_line(mut gp: GridPlacement, lower: str, allow_neg_one: bool) {
@@ -6379,76 +6572,11 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         32 => css_apply_corner_radius(mut style.border_radius, val, ctx, 2u8)
         33 => css_apply_corner_radius(mut style.border_radius, val, ctx, 3u8)
         34 => { if css_parse_color_with_current(val, style.color) is .Some(c) { style.background_color = c } }
-        35 => {
-            if v_lower == "none" {
-                style.background_gradient = .None; style.background_radial_gradient = .None; style.background_conic_gradient = .None; style.background_image_url = ""
-            } else {
-                css_apply_bg_image_source(mut style, val, ctx)
-            }
-        }
-        36 => style.background_size = css_parse_background_size(val, ctx)
-        37 => { let (bx, by) = css_parse_position_2d(val, ctx, 0.0); style.background_position = BackgroundPosition { x: bx, y: by } }
-        38 => {
-            let ri = packed_str_idx(";repeat;repeat-x;repeat-y;no-repeat;", v_lower)
-            if ri >= 0 {
-                style.background_repeat = match ri { 0 => BackgroundRepeat.Repeat, 1 => BackgroundRepeat.RepeatX, 2 => BackgroundRepeat.RepeatY, _ => BackgroundRepeat.NoRepeat }
-            }
-        }
-        39 => {
-            style.background_gradient = .None; style.background_radial_gradient = .None; style.background_conic_gradient = .None; style.background_image_url = ""
-            // The shorthand sets every background longhand: those it leaves out go back to initial
-            style.background_size = BackgroundSize.auto()
-            style.background_position = BackgroundPosition.zero()
-            style.background_repeat = BackgroundRepeat.Repeat
-            if packed_str_has(";none;transparent;", v_lower) {
-                style.background_color = Color.transparent()
-            } else {
-                css_apply_bg_image_source(mut style, val, ctx)
-                // Layered backgrounds: a colour is only allowed in (and taken from) the
-                // final layer, e.g. `repeating-linear-gradient(...), #fd0`.
-                let layers = css_split_top_level(val, ',')
-                let last_layer = if layers.is_empty() { val } else { layers[layers.len() - 1u64] }
-                // `<position> [ / <bg-size> ]`, e.g. `center/cover` or `10px 20px / 50px auto`
-                let pos_toks: Vec<str> = []
-                let size_toks: Vec<str> = []
-                let after_slash = false
-                for tok in css_split_ws_tokens(css_space_top_level_slashes(last_layer)) {
-                    let tl = std.text.ascii_lower_str(tok)
-                    if tl == "/" {
-                        after_slash = true
-                        continue
-                    }
-                    if tl.contains("(") && !tl.starts_with("calc(") {
-                        // url(), a gradient or a colour function
-                        if css_parse_color_with_current(tok, style.color) is .Some(c) { style.background_color = c }
-                        after_slash = false
-                        continue
-                    }
-                    let is_len = css_len(tok, ctx).is_some()
-                    let ri = packed_str_idx(";repeat;repeat-x;repeat-y;no-repeat;", tl)
-                    if ri >= 0 {
-                        style.background_repeat = match ri { 0 => BackgroundRepeat.Repeat, 1 => BackgroundRepeat.RepeatX, 2 => BackgroundRepeat.RepeatY, _ => BackgroundRepeat.NoRepeat }
-                        after_slash = false
-                    } else if after_slash && size_toks.len() < 2u64 && (is_len || packed_str_has(";cover;contain;auto;", tl)) {
-                        size_toks.push(tok.clone())
-                    } else if !after_slash && (is_len || packed_str_has(";left;right;top;bottom;center;", tl)) {
-                        pos_toks.push(tok.clone())
-                    } else if css_parse_color_with_current(tok, style.color) is .Some(c) {
-                        style.background_color = c
-                        after_slash = false
-                    } else {
-                        after_slash = false
-                    }
-                }
-                if !pos_toks.is_empty() {
-                    let (bx, by) = css_parse_position_2d(css_join_ws(pos_toks.view_of()), ctx, 0.0)
-                    style.background_position = BackgroundPosition { x: bx, y: by }
-                }
-                if !size_toks.is_empty() {
-                    style.background_size = css_parse_background_size(css_join_ws(size_toks.view_of()), ctx)
-                }
-            }
-        }
+        35 => css_apply_bg_image_source(mut style, val, ctx)
+        36 => css_apply_bg_size_list(mut style, val, ctx)
+        37 => css_apply_bg_position_list(mut style, val, ctx)
+        38 => css_apply_bg_repeat_list(mut style, val)
+        39 => css_apply_bg_shorthand(mut style, val, v_lower, ctx)
         40 => style.box_shadows = css_parse_box_shadows(val, style.color, ctx)
         41 => style.transforms = css_parse_transforms(val, ctx)
         42 => { let (ox, oy) = css_parse_position_2d(val, ctx, 50.0); style.transform_origin = TransformOrigin { x: ox, y: oy } }

@@ -844,12 +844,28 @@ pub enum StringPolicy {
     FirstExcept
 }
 
+// One axis of background-repeat (CSS Backgrounds 3 §3.4).
 @derive(Copy, Eq, Show)
-pub enum BackgroundRepeat {
+pub enum RepeatStyle {
     Repeat
-    RepeatX
-    RepeatY
+    Space
+    Round
     NoRepeat
+}
+
+// background-repeat: one style per axis (`repeat-x` is repeat no-repeat).
+@derive(Copy, Eq, Show)
+pub struct BackgroundRepeat {
+    pub x: RepeatStyle
+    pub y: RepeatStyle
+}
+
+pub fn BackgroundRepeat.repeat() -> BackgroundRepeat {
+    BackgroundRepeat { x: RepeatStyle.Repeat, y: RepeatStyle.Repeat }
+}
+
+pub fn BackgroundRepeat.no_repeat() -> BackgroundRepeat {
+    BackgroundRepeat { x: RepeatStyle.NoRepeat, y: RepeatStyle.NoRepeat }
 }
 
 @derive(Copy, Eq, Show)
@@ -881,6 +897,14 @@ pub fn BackgroundPosition.zero() -> BackgroundPosition {
     BackgroundPosition { x: Length.percent(0.0), y: Length.percent(0.0) }
 }
 
+// The image of one background layer after the first: at most one of the gradients, or a url().
+pub struct BgLayerImage {
+    pub linear: Option<LinearGradient> = .None
+    pub radial: Option<RadialGradient> = .None
+    pub conic: Option<ConicGradient> = .None
+    pub url: str = ""
+}
+
 pub struct BackgroundImage {
     pub url: str
     pub size: BackgroundSize
@@ -893,7 +917,7 @@ pub fn BackgroundImage.none() -> BackgroundImage {
         url: ""
         size: BackgroundSize.auto()
         position: BackgroundPosition.zero()
-        repeat: BackgroundRepeat.Repeat
+        repeat: BackgroundRepeat.repeat()
     }
 }
 
@@ -1205,6 +1229,9 @@ pub struct GradientTiles {
     pub h: f64
     pub nx: u32
     pub ny: u32
+    // Distance from one tile to the next (background-repeat: space); 0 means the tile size.
+    pub step_x: f64 = 0.0
+    pub step_y: f64 = 0.0
     pub linear: Option<LinearGradient> = .None
     pub radial: Option<RadialGradient> = .None
     pub conic: Option<ConicGradient> = .None
@@ -1557,6 +1584,14 @@ pub struct ComputedStyle {
     pub background_size: BackgroundSize
     pub background_position: BackgroundPosition
     pub background_repeat: BackgroundRepeat
+    // Layered backgrounds (CSS Backgrounds 3 §2.2): the fields above are the first (top) layer;
+    // these hold the images of the layers after it, and the items after the first of the
+    // background-size / -position / -repeat lists (a list shorter than the layers repeats).
+    // All empty for one layer.
+    pub bg_more_images: Vec<BgLayerImage> = []
+    pub bg_more_sizes: Vec<BackgroundSize> = []
+    pub bg_more_positions: Vec<BackgroundPosition> = []
+    pub bg_more_repeats: Vec<BackgroundRepeat> = []
     pub vertical_align_offset: Length
     // Quirks mode: margin-top is the UA stylesheet's quirky margin (Chromium html.css `__qem`:
     // p, h1-h6, ul, ol, dl, menu, dir, blockquote, pre, listing, xmp, plaintext), which Blink
@@ -1723,7 +1758,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         background_image_url: ""
         background_size: BackgroundSize.auto()
         background_position: BackgroundPosition.zero()
-        background_repeat: BackgroundRepeat.Repeat
+        background_repeat: BackgroundRepeat.repeat()
         vertical_align_offset: Length.auto()
         text_indent_pct: 0.0
     }
@@ -2140,6 +2175,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     }
     if a.grid_area != b.grid_area || a.lang != b.lang || a.page_name != b.page_name
         || a.background_image_url != b.background_image_url
+        || !bg_layers_eq(a, b)
     {
         return false
     }
@@ -2162,6 +2198,33 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         && counter_ops_eq(a.counter_increment.view_of(), b.counter_increment.view_of())
 }
 
+priv fn bg_layers_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
+    if a.bg_more_images.len() != b.bg_more_images.len() || a.bg_more_sizes.len() != b.bg_more_sizes.len()
+        || a.bg_more_positions.len() != b.bg_more_positions.len() || a.bg_more_repeats.len() != b.bg_more_repeats.len()
+    {
+        return false
+    }
+    for i in 0..a.bg_more_images.len() {
+        let x = a.bg_more_images[i]
+        let y = b.bg_more_images[i]
+        if x.url != y.url || !opt_lin_grad_eq(x.linear, y.linear) || !opt_rad_grad_eq(x.radial, y.radial) || !opt_conic_grad_eq(x.conic, y.conic) {
+            return false
+        }
+    }
+    for i in 0..a.bg_more_sizes.len() {
+        let x = a.bg_more_sizes[i]
+        let y = b.bg_more_sizes[i]
+        if x.kind != y.kind || !len_eq(x.width, y.width) || !len_eq(x.height, y.height) { return false }
+    }
+    for i in 0..a.bg_more_positions.len() {
+        if !len_eq(a.bg_more_positions[i].x, b.bg_more_positions[i].x) || !len_eq(a.bg_more_positions[i].y, b.bg_more_positions[i].y) { return false }
+    }
+    for i in 0..a.bg_more_repeats.len() {
+        if a.bg_more_repeats[i] != b.bg_more_repeats[i] { return false }
+    }
+    true
+}
+
 priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     let h: u64 = 0xCBF29CE484222325u64
     let disp_u: u64 = match s.display {
@@ -2175,6 +2238,7 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     h = fnv_mix_u64(h, disp_u)
     h = fnv_mix_color(h, s.color)
     h = fnv_mix_color(h, s.background_color)
+    h = fnv_mix_u64(h, s.bg_more_images.len())
     h = fnv_mix_f64(h, s.font_size)
     h = fnv_mix_u64(h, s.font_weight.to_u64())
     h = fnv_mix_f64(h, s.line_height)
@@ -3451,6 +3515,8 @@ pub struct LayoutExtra {
     pub content_rect_override: Option<Rect>
     pub image_id: Option<u32>
     pub background_image_id: Option<u32>
+    // Pictures of the background layers after the first (0: none), as in ComputedStyle.bg_more_images.
+    pub bg_more_image_ids: Vec<u32> = []
     pub svg_commands: Vec<DrawCommand>
     pub link_href: str
     pub anchor_id: str

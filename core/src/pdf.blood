@@ -1818,17 +1818,21 @@ priv fn emit_gradient_tiles(
     let overlap_ok = for gs_stop in stops {
         if gs_stop.color.a != 0u8 && gs_stop.color.a != 255u8 { break false }
     } else { true }
-    let seam: f64 = if overlap_ok { 0.75 } else { 0.0 }
+    let step_x = if tiles.step_x > 0.0 { tiles.step_x } else { tiles.w }
+    let step_y = if tiles.step_y > 0.0 { tiles.step_y } else { tiles.h }
+    // Spaced tiles (background-repeat: space) have gaps: no overlap.
+    let seam_x: f64 = if overlap_ok && step_x == tiles.w { 0.75 } else { 0.0 }
+    let seam_y: f64 = if overlap_ok && step_y == tiles.h { 0.75 } else { 0.0 }
     end_text_if_open(mut st, mut s)
     s.push_str("q\n")
     push_rounded_rect_path(mut s, clip, radii, page_h)
     s.push_str("W n\n")
     for j in 0u32..tiles.ny {
-        let ty = tiles.y0 + j.to_f64() * tiles.h
-        let ext_y = if j + 1u32 < tiles.ny { seam } else { 0.0 }
+        let ty = tiles.y0 + j.to_f64() * step_y
+        let ext_y = if j + 1u32 < tiles.ny { seam_y } else { 0.0 }
         for i in 0u32..tiles.nx {
-            let tx = tiles.x0 + i.to_f64() * tiles.w
-            let ext_x = if i + 1u32 < tiles.nx { seam } else { 0.0 }
+            let tx = tiles.x0 + i.to_f64() * step_x
+            let ext_x = if i + 1u32 < tiles.nx { seam_x } else { 0.0 }
             s.push_str("q 1 0 0 1 ")
             push_num(mut s, tx)
             s.push_byte(32u8)

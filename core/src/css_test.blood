@@ -1238,22 +1238,22 @@ test "css background shorthand takes position and size and resets the longhands 
     assert a.background_image_url == "bloodpdf://mr-img-0"
     assert a.background_size.kind == BackgroundSizeKind.Cover
     assert css_test_approx(a.background_position.x.pct, 50.0) && css_test_approx(a.background_position.y.pct, 50.0)
-    assert a.background_repeat == BackgroundRepeat.Repeat
+    assert a.background_repeat == BackgroundRepeat.repeat()
     let b = st.style_of(css_find_id(tree, "b"))
     assert b.background_color == Color.rgb(238, 238, 238)
-    assert b.background_repeat == BackgroundRepeat.NoRepeat
+    assert b.background_repeat == BackgroundRepeat.no_repeat()
     assert css_test_approx(b.background_position.x.value, 7.5) && css_test_approx(b.background_position.y.value, 15.0)
     assert b.background_size.kind == BackgroundSizeKind.Explicit
     assert css_test_approx(b.background_size.width.value, 37.5) && b.background_size.height.is_auto()
     let c = st.style_of(css_find_id(tree, "c"))
     assert c.background_size.kind == BackgroundSizeKind.Auto
     assert css_test_approx(c.background_position.x.pct, 0.0) && css_test_approx(c.background_position.y.pct, 0.0)
-    assert c.background_repeat == BackgroundRepeat.Repeat
+    assert c.background_repeat == BackgroundRepeat.repeat()
     assert c.background_color == Color.rgb(255, 255, 255)
     let d = st.style_of(css_find_id(tree, "d"))
     assert css_test_approx(d.background_position.x.pct, 100.0) && css_test_approx(d.background_position.y.pct, 0.0)
     assert d.background_size.kind == BackgroundSizeKind.Explicit && css_test_approx(d.background_size.width.value, 30.0)
-    assert d.background_repeat == BackgroundRepeat.RepeatY
+    assert d.background_repeat == BackgroundRepeat { x: RepeatStyle.NoRepeat, y: RepeatStyle.Repeat }
 }
 
 test "css3 background-image data-uri size position and repeat" {
@@ -1279,11 +1279,11 @@ test "css3 background-image data-uri size position and repeat" {
     assert b1.background_size.kind == BackgroundSizeKind.Cover
     assert css_test_approx(b1.background_position.x.pct, 100.0)
     assert css_test_approx(b1.background_position.y.pct, 100.0)
-    assert b1.background_repeat == BackgroundRepeat.NoRepeat
+    assert b1.background_repeat == BackgroundRepeat.no_repeat()
 
     assert b2.background_color == Color.rgb(248, 250, 252)
     assert b2.background_image_url == "data:image/jpeg;base64,/9j/4AAQ"
-    assert b2.background_repeat == BackgroundRepeat.RepeatX
+    assert b2.background_repeat == BackgroundRepeat { x: RepeatStyle.Repeat, y: RepeatStyle.NoRepeat }
     assert b2.background_size.kind == BackgroundSizeKind.Explicit
     assert css_test_approx(b2.background_size.width.value, 100.0)
     assert css_test_approx(b2.background_size.height.pct, 50.0)
@@ -2637,4 +2637,49 @@ test "css color-mix mixes in each interpolation space like chrome" {
         assert css_test_col_near(.Some(lg.stops[0].color), 43, 127, 255, 255)
         assert css_test_col_near(.Some(lg.stops[1].color), 202, 73, 72, 255)
     }
+}
+
+test "css layered backgrounds keep every layer and the size, position and repeat lists" {
+    let html = """
+        <html><body>
+        <div id="sh" style="background: url(bloodpdf://a) no-repeat right 10px top 5px / 40px, linear-gradient(red, blue) repeat-x, #eee">x</div>
+        <div id="lh" style="background-image: url(bloodpdf://a), radial-gradient(red, blue), none; background-size: 10px 20px, cover; background-position: center, 0 0, 5px 6px; background-repeat: space round, repeat-y">x</div>
+        <div id="bad" style="background-image: linear-gradient(red, blue); background-image: url(bloodpdf://a), foo(1)">x</div>
+        <div id="one" style="background: linear-gradient(red, blue), url(bloodpdf://b); background: url(bloodpdf://c) space">x</div>
+        <div id="ext" style="background-image: url(https://example.com/a.png), linear-gradient(red, blue)">x</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let sh = css_test_sty(st, tree, "sh")
+    assert sh.background_image_url == "bloodpdf://a"
+    assert sh.background_repeat == BackgroundRepeat.no_repeat()
+    assert sh.background_size.kind == BackgroundSizeKind.Explicit && css_test_approx(sh.background_size.width.value, 30.0)
+    // Three layers: the final one holds only the colour.
+    assert sh.bg_more_images.len() == 2 && sh.bg_more_images[0].linear is .Some(_) && sh.bg_more_images[1].url.is_empty()
+    assert sh.bg_more_repeats.len() == 2 && sh.bg_more_repeats[0] == BackgroundRepeat { x: RepeatStyle.Repeat, y: RepeatStyle.NoRepeat }
+    assert sh.bg_more_sizes.len() == 2 && sh.bg_more_sizes[0].kind == BackgroundSizeKind.Auto
+    assert sh.background_color == Color.rgb(238, 238, 238)
+
+    let lh = css_test_sty(st, tree, "lh")
+    assert lh.background_image_url == "bloodpdf://a"
+    assert lh.bg_more_images.len() == 2
+    assert lh.bg_more_images[0].radial is .Some(_)
+    assert lh.bg_more_images[1].url.is_empty() && lh.bg_more_images[1].linear is .None
+    assert lh.bg_more_sizes.len() == 1 && lh.bg_more_sizes[0].kind == BackgroundSizeKind.Cover
+    assert lh.bg_more_positions.len() == 2 && css_test_approx(lh.bg_more_positions[1].x.value, 3.75)
+    assert lh.background_repeat == BackgroundRepeat { x: RepeatStyle.Space, y: RepeatStyle.Round }
+    assert lh.bg_more_repeats.len() == 1 && lh.bg_more_repeats[0] == BackgroundRepeat { x: RepeatStyle.NoRepeat, y: RepeatStyle.Repeat }
+
+    // A list with an image that cannot be read is dropped whole: the earlier value stays.
+    let bad = css_test_sty(st, tree, "bad")
+    assert bad.background_gradient is .Some(_) && bad.background_image_url.is_empty() && bad.bg_more_images.is_empty()
+
+    // A later one-layer shorthand drops the earlier layers.
+    let one = css_test_sty(st, tree, "one")
+    assert one.background_image_url == "bloodpdf://c" && one.background_gradient is .None && one.bg_more_images.is_empty()
+    assert one.background_repeat == BackgroundRepeat { x: RepeatStyle.Space, y: RepeatStyle.Space }
+    // A picture bloodpdf cannot load is an empty layer: the gradient below is still drawn.
+    let ext = css_test_sty(st, tree, "ext")
+    assert ext.background_image_url.is_empty() && ext.bg_more_images.len() == 1 && ext.bg_more_images[0].linear is .Some(_)
 }

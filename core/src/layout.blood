@@ -10724,7 +10724,8 @@ priv fn block_is_quirky_container(state: LayoutState, node_id: u32) -> bool {
 // (ComputedStyle.margin_top_quirk), which a quirky container drops.
 priv fn quirky_collapsed_margin_top(state: LayoutState, cid: u32, cb_w: f64, depth: u32) -> (f64, f64) {
     let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
-    let mt = if cs.margin_top.is_auto() { 0.0 } else { cs.margin_top.resolve(cb_w) }
+    // As resolve_margin quantizes the box's margins (to LayoutUnits)
+    let mt = if cs.margin_top.is_auto() { 0.0 } else { blink_layout_unit_signed_pt(cs.margin_top.resolve(cb_w)) }
     let kept = if cs.margin_top_quirk { 0.0 } else { mt }
     let pad = resolve_padding(cs, cb_w)
     let bdr = resolve_border(cs)
@@ -10759,6 +10760,65 @@ priv fn quirky_collapsed_margin_top(state: LayoutState, cid: u32, cb_w: f64, dep
         return (collapse_margins(mt, c_all), collapse_margins(kept, c_kept))
     }
     (mt, kept)
+}
+
+// The bottom margin block `cid` carries down through margin collapsing (through its last
+// in-flow block children while no border, padding, set height or new formatting context is
+// between), and the same without the quirky UA bottom margins (margin_bottom_quirk), which a
+// quirky container drops at its end (Blink NGMarginStrut::QuirkyContainerSum).
+priv fn quirky_collapsed_margin_bottom(state: LayoutState, cid: u32, cb_w: f64, depth: u32) -> (f64, f64) {
+    let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+    let mb = if cs.margin_bottom.is_auto() { 0.0 } else { blink_layout_unit_signed_pt(cs.margin_bottom.resolve(cb_w)) }
+    let kept = if cs.margin_bottom_quirk { 0.0 } else { mb }
+    let pad = resolve_padding(cs, cb_w)
+    let bdr = resolve_border(cs)
+    let flows_through = cs.display == Display.Block || (cs.display == Display.ListItem && !cs.list_style_inside)
+    if !flows_through || cs.overflow != Overflow.Visible || pad.bottom > 0.0 || bdr.bottom > 0.0 || !cs.height.is_auto()
+        || depth >= 8u32
+    {
+        return (mb, kept)
+    }
+    let last = quirky_last_inflow_block(state, cid)
+    if last == DOM_NONE {
+        return (mb, kept)
+    }
+    let (c_all, c_kept) = quirky_collapsed_margin_bottom(state, last, cb_w, depth + 1u32)
+    (collapse_margins(mb, c_all), collapse_margins(kept, c_kept))
+}
+
+// The last in-flow child of `pid` when it is a block (skipping white space, floats and
+// out-of-flow boxes), else DOM_NONE (text or an inline-level box ends it).
+priv fn quirky_last_inflow_block(state: LayoutState, pid: u32) -> u32 {
+    let found: u32 = DOM_NONE
+    let ch = state.dom.first_child(pid)
+    while ch != DOM_NONE {
+        let n = state.dom.nodes[ch.to_u64()]
+        if n.kind == NodeKind.Text {
+            if !is_ascii_whitespace_only(state.dom.node_text(ch)) {
+                found = DOM_NONE
+            }
+        } else if n.kind == NodeKind.Element && !is_skipped_tag(state.dom.node_tag(ch)) {
+            let chs = state.styled.pool.styles[state.styled.node_style_id(ch).to_u64()]
+            let out_of_flow = chs.display == Display.None || chs.position == Position.Absolute
+                || chs.position == Position.Fixed || chs.float != FloatKind.None
+            if !out_of_flow {
+                found = if is_inline_level_display(chs.display) { DOM_NONE } else { ch }
+            }
+        }
+        ch = state.dom.next_sibling(ch)
+    }
+    found
+}
+
+// Quirks mode: the margin that ends quirky container `node_id` (a table cell) without the
+// quirky UA margins of its last children, when `end_m` is the margin they collapse to.
+priv fn quirky_container_end_margin(state: LayoutState, node_id: u32, cb_w: f64, end_m: f64) -> f64 {
+    let last = quirky_last_inflow_block(state, node_id)
+    if last == DOM_NONE {
+        return end_m
+    }
+    let (all_m, kept_m) = quirky_collapsed_margin_bottom(state, last, cb_w, 0u32)
+    if std.f64.abs(all_m - end_m) < 0.01 { kept_m } else { end_m }
 }
 
 // CSS 2.1 §9.5.2: the y the border edge of a block with `clear` must reach
@@ -11228,7 +11288,16 @@ priv fn layout_block_push_into(
             place_leftover_inline_floats(mut state, mut frame)
             if frame.has_prev_block {
                 if frame.setup.has_bot_collapse_barrier || frame.clear_strut {
-                    frame.cursor_y = frame.cursor_y + frame.prev_margin_bottom
+                    // Quirks mode: a table cell drops the quirky UA bottom margins that end it
+                    // (the body's end margins collapse away into the page anyway).
+                    let end_m = if state.dom.quirks && !frame.clear_strut && frame.setup.is_body_or_cell
+                        && block_is_quirky_container(state, frame.node_id)
+                    {
+                        quirky_container_end_margin(state, frame.node_id, frame.setup.flow_w, frame.prev_margin_bottom)
+                    } else {
+                        frame.prev_margin_bottom
+                    }
+                    frame.cursor_y = frame.cursor_y + end_m
                 } else if !frame.setup.is_body_or_cell {
                     frame.margin.bottom = collapse_margins(frame.margin.bottom, frame.prev_margin_bottom)
                 }

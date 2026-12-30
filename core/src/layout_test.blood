@@ -4638,6 +4638,35 @@ test "layout float after inline text sits on that line when it fits like Chrome"
     assert lines6[lines6.len() - 1u64].y >= f6.rect.y + f6.rect.h - 0.01
 }
 
+// Quirks mode in Chrome: a table cell's `height` includes its padding and border, and a cell drops
+// the quirky UA bottom margin of a <p> (or <pre>) that ends it, also through a <div> or a list
+// item; the bottom margins of lists and headings are not quirky and stay. min-height does not
+// apply to table cells in either mode.
+test "layout quirks mode table cell height and end margins like Chrome" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 16px; } table { border-collapse: separate; border-spacing: 0; }
+      td { padding: 0; vertical-align: top; } p, li { height: 10px; }
+    </style></head><body>
+      <table><tr><td id="h" style="height:120px;padding:5px;border:2px solid">x</td></tr></table>
+      <table><tr><td id="m" style="min-height:120px">x</td></tr></table>
+      <table><tr><td id="p"><div><p>a</p></div></td></tr></table>
+      <table><tr><td id="u"><ul><li><p>a</p></li></ul></td></tr></table>
+      <table><tr><td id="pp" style="padding:3px"><p>a</p></td></tr></table>
+    </body></html>
+    """
+    let q = lt_run_layout_quirks(html, 400.0, 800.0)
+    let s = lt_run_layout(html, 400.0, 800.0)
+    assert lt_approx(lt_must_id(q, "h").rect.h, 90.0, 0.01)
+    assert lt_approx(lt_must_id(s, "h").rect.h, 100.5, 0.01)
+    assert lt_must_id(s, "m").rect.h < 30.0
+    // <p>: 10px, its 16px bottom margin dropped (top too: quirky at the cell's start)
+    assert lt_approx(lt_must_id(q, "p").rect.h, 7.5, 0.01)
+    // <ul>: its 16px bottom margin stays
+    assert lt_approx(lt_must_id(q, "u").rect.h, 19.5, 0.01)
+    assert lt_approx(lt_must_id(q, "pp").rect.h, 12.0, 0.01)
+}
+
 // Blink's line height quirk (quirks.spec.whatwg.org §3.3), measured in Chrome without a doctype:
 // a line with only an image (or inline-block) is the image's height, in a div and in a table cell
 // (20px, not 24px with Inter 16px); a doctype keeps the strut.

@@ -7848,6 +7848,43 @@ priv fn css_margin_top_from_ua(matched: [CssMatchedDecl]) -> bool {
     false
 }
 
+priv fn css_tag_has_quirky_bottom_margin(tag: str) -> bool {
+    packed_str_idx(";p;pre;listing;xmp;plaintext;", tag) >= 0
+}
+
+// Like css_margin_top_from_ua for margin-bottom, and only for the elements whose UA bottom margin
+// is quirky in Blink (html.css `1__qem`): <p>, <pre>, <listing>, <xmp>, <plaintext>. The headings,
+// lists and <blockquote> have quirky top margins but plain bottom ones (measured in Chrome).
+priv fn css_margin_bottom_from_ua(matched: [CssMatchedDecl]) -> bool {
+    let i = matched.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let p = matched[i].property
+        if p == "margin" || p == "margin-bottom" || p == "margin-block" || p == "margin-block-end" {
+            return matched[i].priority_tier == 0u8
+        }
+    }
+    false
+}
+
+// Quirks mode (Blink, as measured): a table cell's `height` includes its padding and border.
+// Turned into the content height here when both are fixed lengths (with collapsed borders,
+// half of the cell's own border, which is what a cell box holds of a border it wins).
+priv fn css_quirks_cell_height(mut c: ComputedStyle) -> () {
+    if c.box_sizing == BoxSizing.BorderBox || c.height.kind != LengthKind.Pt
+        || (c.padding_top.kind != LengthKind.Pt && (c.padding_top.value != 0.0 || c.padding_top.pct != 0.0))
+        || (c.padding_bottom.kind != LengthKind.Pt && (c.padding_bottom.value != 0.0 || c.padding_bottom.pct != 0.0))
+    {
+        return
+    }
+    let pt = if c.padding_top.kind == LengthKind.Pt { c.padding_top.value } else { 0.0 }
+    let pb = if c.padding_bottom.kind == LengthKind.Pt { c.padding_bottom.value } else { 0.0 }
+    let bt = if c.border_top.style == BorderStyle.None { 0.0 } else { c.border_top.width }
+    let bb = if c.border_bottom.style == BorderStyle.None { 0.0 } else { c.border_bottom.width }
+    let bw = if c.border_collapse == BorderCollapse.Collapse { (bt + bb) * 0.5 } else { bt + bb }
+    c.height = Length.pt(std.f64.max(0.0, c.height.value - pt - pb - bw))
+}
+
 priv fn css_push_rule_decls(mut out: Vec<CssMatchedDecl>, rule: CssCompiledRule) {
     let sp = rule.sel.specificity
     for di in 0..rule.declarations.len() {
@@ -9101,6 +9138,17 @@ priv fn css_compute_single_element(
     }
     if tree.quirks && css_tag_has_quirky_margins(tree.node_tag(node_id)) {
         computed.margin_top_quirk = css_margin_top_from_ua(matched_main.view_of())
+        computed.margin_bottom_quirk = css_tag_has_quirky_bottom_margin(tree.node_tag(node_id))
+            && css_margin_bottom_from_ua(matched_main.view_of())
+    }
+    if computed.display == Display.TableCell {
+        // Chrome ignores min-height and max-height on table cells (CSS 2.1 §17.5.3 leaves
+        // them undefined): a cell is as tall as its row.
+        computed.min_height = Length.auto()
+        computed.max_height = Length.none()
+        if tree.quirks {
+            css_quirks_cell_height(mut computed)
+        }
     }
     css_apply_legacy_block_align(mut computed, parent_style)
     // Chromium StyleAdjuster: tables never take the -webkit-* text-align values (<center>,

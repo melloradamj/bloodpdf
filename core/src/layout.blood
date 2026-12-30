@@ -15567,6 +15567,21 @@ priv fn layout_element(
 // positioned box. `bottom`/`right` against the viewport are not applied: in
 // Chrome they depend on the browser window's size, not on the page.
 
+// 3D that a flat page does not show (ComputedStyle.transform_3d): a 3D rotation, a matrix3d
+// with real 3D parts, a move along z in perspective, or a move along z in a document with a
+// perspective property (which may make the box nearer or further). Warns once, so a caller can
+// render the page another way; the box is drawn with only its flat functions.
+priv fn warn_unflat_transforms(mut state: LayoutState) -> () {
+    let bits: u8 = 0u8
+    for i in 0..state.styled.pool.styles.len() {
+        bits = bits | state.styled.pool.styles[i].transform_3d
+    }
+    let z_in_perspective = (bits & TF3D_Z_MOVE) != 0u8 && (bits & TF3D_PERSPECTIVE) != 0u8
+    if (bits & TF3D_UNSUPPORTED) != 0u8 || z_in_perspective {
+        push_warning_once(mut state, "unsupported CSS value: 3D transform (drawn without its 3D parts)")
+    }
+}
+
 priv fn apply_sticky_offsets(mut state: LayoutState, mut root: LayoutBox, viewport_h: f64) -> () {
     let any_sticky = for i in 0..state.styled.pool.styles.len() {
         if state.styled.pool.styles[i].position == Position.Sticky {
@@ -16809,6 +16824,7 @@ priv fn layout_state_root(
         .None,
     )
     apply_sticky_offsets(mut state, mut root_box, content_h)
+    warn_unflat_transforms(mut state)
     // CSS Backgrounds 3 §2.11.2: propagate <html> background to root_box when <body> is transparent
     if state.styled.pool.styles[root_box.style_id.to_u64()].background_color.is_transparent() {
         if state.dom.node_parent(body_id) is .Some(hid) {

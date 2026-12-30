@@ -1271,6 +1271,17 @@ pub enum TransformOp {
     Matrix { m: Matrix2D }
 }
 
+// Bits of ComputedStyle.transform_3d: what the transform, translate, rotate, scale and
+// perspective properties hold that a flat page cannot show.
+// A 3D function that is not flat (rotateX, rotateY, rotate3d off the z axis, a matrix3d with
+// real 3D parts, or a z move after perspective()): left out, and the render warns.
+pub const TF3D_UNSUPPORTED: u8 = 1u8
+// A move along z (translateZ / translate3d / a translate's third value other than 0): no effect
+// on paper, unless a perspective property makes it nearer or further.
+pub const TF3D_Z_MOVE: u8 = 2u8
+// A perspective property other than none.
+pub const TF3D_PERSPECTIVE: u8 = 4u8
+
 pub struct CssDeclaration {
     pub property: str
     pub value: str
@@ -1456,6 +1467,9 @@ pub struct ComputedStyle {
     // text-shadow (inherited); offsets/blur in pt, `spread` and `inset` unused
     pub text_shadows: Vec<BoxShadow> = []
     pub transforms: Vec<TransformOp>
+    // TF3D_* bits: 3D in transform / translate / rotate / scale / perspective that a
+    // flat page does not show; the render warns.
+    pub transform_3d: u8 = 0u8
 
     pub color: Color
     pub font_family: Vec<str>
@@ -2183,7 +2197,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !len_eq(a.background_position.y, b.background_position.y)
         || a.background_repeat != b.background_repeat
         || !len_eq(a.vertical_align_offset, b.vertical_align_offset)
-        || a.margin_top_quirk != b.margin_top_quirk
+        || a.margin_top_quirk != b.margin_top_quirk || a.transform_3d != b.transform_3d
     {
         return false
     }

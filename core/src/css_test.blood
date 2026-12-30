@@ -2788,3 +2788,166 @@ test "css custom property keywords: initial makes var() take its fallback, inher
     if g.background_gradient is .Some(lg) { assert css_test_approx(lg.angle_deg, 90.0) }
     assert css_test_sty(st, tree, "j").color == Color.rgb(0, 0, 255)
 }
+
+priv fn css_test_rotate_deg(op: TransformOp) -> f64 {
+    if op is TransformOp.Rotate { deg } { deg } else { 999.0 }
+}
+
+test "css 3D transform functions that stay flat become their 2D forms" {
+    let html = """
+        <html><head><style>
+        #a { transform: translate3d(30px, 10%, 0) rotate(5deg) }
+        #b { transform: translateZ(0) }
+        #c { transform: translate3d(0, 0, 0) scale3d(1.2, 1.5, 1) scaleZ(3) }
+        #d { transform: rotateZ(20deg) rotate3d(0, 0, -2, 15deg) rotate3d(0, 0, 1, 0.25turn) }
+        #e { transform: matrix3d(0.9, 0.2, 0, 0, -0.2, 0.9, 0, 0, 0, 0, 1, 0, 40, 8, 0, 1) matrix(1, 0, 0, 1, 20, -4) }
+        #f { transform: translate3d(calc(50% - 10px), 0, 12px) rotateX(0) }
+        </style></head><body>
+        <div id="a">a</div><div id="b">b</div><div id="c">c</div><div id="d">d</div><div id="e">e</div><div id="f">f</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.transforms.len() == 2 && a.transform_3d == 0u8
+    if a.transforms[0] is TransformOp.Translate { x, y, x_pct, y_pct } {
+        assert css_test_approx(x, 22.5) && css_test_approx(y, 0.0) && css_test_approx(x_pct, 0.0) && css_test_approx(y_pct, 10.0)
+    } else {
+        assert false
+    }
+    assert css_test_approx(css_test_rotate_deg(a.transforms[1]), 5.0)
+    // translateZ(0) is still a transform (an identity one).
+    let b = css_test_sty(st, tree, "b")
+    assert b.transforms.len() == 1 && b.transform_3d == 0u8
+    let c = css_test_sty(st, tree, "c")
+    assert c.transforms.len() == 3
+    if c.transforms[1] is TransformOp.Scale { x, y } {
+        assert css_test_approx(x, 1.2) && css_test_approx(y, 1.5)
+    } else {
+        assert false
+    }
+    let d = css_test_sty(st, tree, "d")
+    assert d.transforms.len() == 3 && d.transform_3d == 0u8
+    assert css_test_approx(css_test_rotate_deg(d.transforms[0]), 20.0)
+    assert css_test_approx(css_test_rotate_deg(d.transforms[1]), -15.0)
+    assert css_test_approx(css_test_rotate_deg(d.transforms[2]), 90.0)
+    // matrix3d's 2D part; e and f are px, as in matrix().
+    let e = css_test_sty(st, tree, "e")
+    assert e.transforms.len() == 2 && e.transform_3d == 0u8
+    if e.transforms[0] is TransformOp.Matrix { m } {
+        assert css_test_approx(m.a, 0.9) && css_test_approx(m.b, 0.2) && css_test_approx(m.c, -0.2) && css_test_approx(m.d, 0.9)
+        assert css_test_approx(m.e, 30.0) && css_test_approx(m.f, 6.0)
+    } else {
+        assert false
+    }
+    if e.transforms[1] is TransformOp.Matrix { m } {
+        assert css_test_approx(m.e, 15.0) && css_test_approx(m.f, -3.0)
+    } else {
+        assert false
+    }
+    // A move along z is noted (it matters only under a perspective property).
+    let f = css_test_sty(st, tree, "f")
+    assert f.transforms.len() == 2 && f.transform_3d == TF3D_Z_MOVE
+    if f.transforms[0] is TransformOp.Translate { x, x_pct, .. } {
+        assert css_test_approx(x, -7.5) && css_test_approx(x_pct, 50.0)
+    } else {
+        assert false
+    }
+}
+
+test "css 3D that is not flat is left out and marked" {
+    let html = """
+        <html><head><style>
+        #a { transform: rotateX(30deg) rotate(10deg) }
+        #b { transform: rotateY(180deg) }
+        #c { transform: rotate3d(1, 1, 0, 45deg) }
+        #d { transform: matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.002, 0, 0, 0, 1) }
+        #e { transform: perspective(500px) translateZ(40px) }
+        #f { transform: perspective(1px) translateZ(0) }
+        #g { rotate: x 30deg }
+        #h { -webkit-perspective: 800px; transform-style: preserve-3d; backface-visibility: hidden; perspective-origin: 0 0 }
+        #i { perspective: 800px; perspective: none }
+        </style></head><body>
+        <div id="a">a</div><div id="b">b</div><div id="c">c</div><div id="d">d</div><div id="e">e</div>
+        <div id="f">f</div><div id="g">g</div><div id="h">h</div><div id="i">i</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.transform_3d == TF3D_UNSUPPORTED && a.transforms.len() == 1
+    assert css_test_approx(css_test_rotate_deg(a.transforms[0]), 10.0)
+    assert css_test_sty(st, tree, "b").transform_3d == TF3D_UNSUPPORTED
+    assert css_test_sty(st, tree, "c").transform_3d == TF3D_UNSUPPORTED
+    assert css_test_sty(st, tree, "d").transform_3d == TF3D_UNSUPPORTED
+    assert css_test_sty(st, tree, "e").transform_3d == (TF3D_UNSUPPORTED | TF3D_Z_MOVE)
+    // perspective() with nothing moving along z after it changes nothing (Hover.css's hack).
+    let f = css_test_sty(st, tree, "f")
+    assert f.transform_3d == 0u8 && !f.transforms.is_empty()
+    let g = css_test_sty(st, tree, "g")
+    assert g.transform_3d == TF3D_UNSUPPORTED && g.transforms.is_empty()
+    assert css_test_sty(st, tree, "h").transform_3d == TF3D_PERSPECTIVE
+    assert css_test_sty(st, tree, "i").transform_3d == 0u8
+}
+
+test "css translate rotate and scale properties come before transform" {
+    let html = """
+        <html><head><style>
+        #a { transform: skewX(10deg); scale: 1.5 80%; translate: 10px 20% 0; rotate: 30deg }
+        #b { rotate: z 15deg; scale: 2 }
+        #c { rotate: 0 0 -1 calc(45deg * -1); translate: 4px }
+        #d { --x: 40px; translate: var(--x) var(--y, 0); rotate: none; scale: none }
+        #e { translate: 0 0 30px }
+        </style></head><body>
+        <div id="a">a</div><div id="b">b</div><div id="c">c</div><div id="d">d</div><div id="e">e</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.transforms.len() == 4 && a.transform_3d == 0u8
+    if a.transforms[0] is TransformOp.Translate { x, y, x_pct, y_pct } {
+        assert css_test_approx(x, 7.5) && css_test_approx(y, 0.0) && css_test_approx(x_pct, 0.0) && css_test_approx(y_pct, 20.0)
+    } else {
+        assert false
+    }
+    assert css_test_approx(css_test_rotate_deg(a.transforms[1]), 30.0)
+    if a.transforms[2] is TransformOp.Scale { x, y } {
+        assert css_test_approx(x, 1.5) && css_test_approx(y, 0.8)
+    } else {
+        assert false
+    }
+    assert a.transforms[3] is TransformOp.SkewX { .. }
+    let b = css_test_sty(st, tree, "b")
+    assert b.transforms.len() == 2
+    assert css_test_approx(css_test_rotate_deg(b.transforms[0]), 15.0)
+    if b.transforms[1] is TransformOp.Scale { x, y } {
+        assert css_test_approx(x, 2.0) && css_test_approx(y, 2.0)
+    } else {
+        assert false
+    }
+    let c = css_test_sty(st, tree, "c")
+    assert c.transforms.len() == 2
+    assert css_test_approx(css_test_rotate_deg(c.transforms[1]), 45.0)
+    let d = css_test_sty(st, tree, "d")
+    assert d.transforms.len() == 1
+    if d.transforms[0] is TransformOp.Translate { x, .. } { assert css_test_approx(x, 30.0) } else { assert false }
+    let e = css_test_sty(st, tree, "e")
+    assert e.transforms.len() == 1 && e.transform_3d == TF3D_Z_MOVE
+}
+
+test "css var() with an empty fallback is empty" {
+    let html = """
+        <html><head><style>
+        #a { --tw-skew-x: skewX(10deg); --tw-rotate-x: initial; transform: var(--tw-rotate-x,) var(--tw-rotate-y,) var(--tw-skew-x,) }
+        #b { margin-left: var(--none) 8px }
+        </style></head><body><div id="a">a</div><div id="b">b</div></body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.transforms.len() == 1
+    assert a.transforms[0] is TransformOp.SkewX { .. }
+    // With no fallback an unset variable still makes the declaration invalid.
+    assert css_test_approx(css_test_sty(st, tree, "b").margin_left.value, 0.0)
+}

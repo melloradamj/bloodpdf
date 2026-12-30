@@ -2104,6 +2104,19 @@ priv fn CssNodePropStore.set(mut st: CssNodePropStore, node_id: u32, pairs: [str
     }
 }
 
+// All (name, value) pairs a node holds, flattened (empty when none).
+priv fn CssNodePropStore.get_all(st: CssNodePropStore, node_id: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if st.idx.lookup(node_id) is .Some(slot) {
+        let su = slot.to_u64()
+        let b = st.starts[su].to_u64()
+        for i in 0..st.lens[su].to_u64() {
+            out.push(st.kv[b + i].clone())
+        }
+    }
+    out
+}
+
 priv fn CssNodePropStore.get_own(st: CssNodePropStore, node_id: u32, name: str) -> Option<str> {
     if st.idx.lookup(node_id) is .Some(slot) {
         let su = slot.to_u64()
@@ -7429,7 +7442,19 @@ priv fn css_apply_matched_list(
     let raw_kv: Vec<str> = []
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
-            css_kv_set(mut raw_kv, matched[i].property.clone(), matched[i].value.clone())
+            // CSS-wide keywords (CSS Variables 1 §2.1): `initial` is the guaranteed-invalid
+            // value (var() takes its fallback; Tailwind v4 writes `--tw-gradient-via-stops:
+            // initial`), `inherit` / `unset` / `revert` take the parent's value.
+            let vl = std.text.ascii_lower_str(matched[i].value.trim())
+            let val = if vl == "initial" {
+                "__css_invalid_var__"
+            } else if vl == "inherit" || vl == "unset" || vl == "revert" || vl == "revert-layer" {
+                let par = if node_id.to_u64() < tree.nodes.len() { tree.nodes[node_id.to_u64()].parent } else { DOM_NONE }
+                css_lookup_var_in_chain(tree.nodes, par, node_props, matched[i].property) ?? "__css_invalid_var__"
+            } else {
+                matched[i].value.clone()
+            }
+            css_kv_set(mut raw_kv, matched[i].property.clone(), val)
         }
     }
     let defined_custom_props = !raw_kv.is_empty()
@@ -7513,6 +7538,46 @@ priv fn css_apply_matched_list(
         style.word_spacing = style.word_spacing_pct / 100.0 * style.font_size
     }
     defined_custom_props
+}
+
+// A pseudo-element's declarations. Its custom properties are worked out on top of the element's
+// (which it inherits) under the element's node id, and the element's are put back after: a
+// `::before { --x: 1 }` (Tailwind's `*, :before, :after { --tw-...: ... }`) must not replace the
+// custom properties the element's descendants inherit.
+priv fn css_apply_pseudo_matched_list(
+    mut style: ComputedStyle,
+    parent: ComputedStyle,
+    mut matched: Vec<CssMatchedDecl>,
+    tree: DomTree,
+    node_id: u32,
+    mut node_props: CssNodePropStore,
+    rem_pt: f64,
+    vw_pt: f64,
+    vh_pt: f64,
+) {
+    let own_cp = for m in matched { if m.property.starts_with("--") { break true } } else { false }
+    if !own_cp {
+        let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+        return
+    }
+    let saved = node_props.get_all(node_id)
+    let k: u64 = 0
+    while k + 1 < saved.len() {
+        matched.push(CssMatchedDecl {
+            priority_tier: 0u8
+            layer_rank: 0u32
+            spec_a: 0
+            spec_b: 0
+            spec_c: 0
+            order: 0
+            decl_idx: 0u32
+            property: saved[k].clone()
+            value: saved[k + 1u64].clone()
+        })
+        k += 2u64
+    }
+    let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+    node_props.set(node_id, saved.view_of())
 }
 
 const CSS_PRES_ATTRS: str = ";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;color;face;size;text;nowrap;border;hspace;vspace;noshade;bordercolor;marginwidth;marginheight;leftmargin;rightmargin;topmargin;bottommargin;"
@@ -8475,7 +8540,7 @@ priv fn css_compute_single_element(
     // Pseudo-elements ::before and ::after
     if !matched_before.is_empty() {
         let pb = css_inherit_from(computed)
-        let _ = css_apply_matched_list(mut pb, computed, mut matched_before, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+        css_apply_pseudo_matched_list(mut pb, computed, mut matched_before, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
         if pb.has_content {
             let b_sid = pool.intern(move pb)
             before_styles.insert(node_id, b_sid)
@@ -8483,7 +8548,7 @@ priv fn css_compute_single_element(
     }
     if !matched_after.is_empty() {
         let pa = css_inherit_from(computed)
-        let _ = css_apply_matched_list(mut pa, computed, mut matched_after, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+        css_apply_pseudo_matched_list(mut pa, computed, mut matched_after, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
         if pa.has_content {
             let a_sid = pool.intern(move pa)
             after_styles.insert(node_id, a_sid)
@@ -8493,7 +8558,7 @@ priv fn css_compute_single_element(
     // ::marker: its own style (inheriting from the list item), referenced by marker_sid
     if !matched_marker.is_empty() {
         let pm = css_inherit_from(computed)
-        let _ = css_apply_matched_list(mut pm, computed, mut matched_marker, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+        css_apply_pseudo_matched_list(mut pm, computed, mut matched_marker, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
         // `content: none` hides the marker; `normal` (has_content false) keeps the list-style marker
         let content_none = false
         for i in 0..matched_marker.len() {
@@ -8520,7 +8585,7 @@ priv fn css_compute_single_element(
         let letter_parent = computed.clone()
         if !matched_line_letter.is_empty() {
             let pl = css_inherit_from(computed)
-            let _ = css_apply_matched_list(mut pl, computed, mut matched_line_letter, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+            css_apply_pseudo_matched_list(mut pl, computed, mut matched_line_letter, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
             letter_parent = pl.clone()
             computed.first_line_sid = pool.intern(move pl)
         }
@@ -8533,7 +8598,7 @@ priv fn css_compute_single_element(
         }
         if !matched_line_letter.is_empty() {
             let pf = css_inherit_from(letter_parent)
-            let _ = css_apply_matched_list(mut pf, letter_parent, mut matched_line_letter, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+            css_apply_pseudo_matched_list(mut pf, letter_parent, mut matched_line_letter, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
             computed.first_letter_sid = pool.intern(move pf)
         }
     }

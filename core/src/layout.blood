@@ -175,6 +175,10 @@ priv struct LayoutState {
     // line), reserved by the next inline formatting context like a first-line indent
     pending_marker_indent: f64
     marker_indent_used: bool
+    // Height of a list-style-image marker (an inline picture with its bottom on the first line's
+    // baseline): the next inline formatting context's first line is at least this tall above its
+    // baseline, as in Blink, where the marker is an atomic inline of that line
+    pending_marker_ascent: f64 = 0.0
     lazy_sections: Vec<LazyTableSection>
     // Widths measured over a long table's rows beyond the first batch (see TableColHint).
     col_hints: Vec<TableColHint> = []
@@ -1212,6 +1216,26 @@ priv fn resolve_dom_data_url(mut state: LayoutState, id: u32, n: u64) -> Option<
     res
 }
 
+// A `bloodpdf://name` reference to an image that was not registered draws nothing: say so once per
+// name, so a caller can render the page another way.
+priv fn warn_unregistered_image(mut state: LayoutState, src: str) -> () {
+    if registered_image_ref_name(src) is .Some(name) {
+        push_warning_once(mut state, "image \"$name\" is not registered")
+    }
+}
+
+priv fn push_warning_once(mut state: LayoutState, move msg: str) -> () {
+    for w in state.warnings {
+        if w == msg { return }
+    }
+    state.warnings.push(msg)
+}
+
+// Image-cache key of an image URL: a registered image's shared key, else the URL itself.
+priv fn image_src_cache_key(state: LayoutState, url: str) -> str {
+    state.ext_images.named_key(url) ?? image_cache_key(url)
+}
+
 priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
     if url.is_empty() {
         return .None
@@ -1222,8 +1246,9 @@ priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
             return .None
         }
     }
-    // Keyed by the URI itself, so an <img> and a background with the same data: URI share one image
-    let key = if data_idx is .Some(n) { image_cache_key(state.dom.data_urls[n]) } else { image_cache_key(url) }
+    // Keyed by the URI itself, so an <img> and a background with the same data: URI (or the same
+    // registered image) share one image
+    let key = if data_idx is .Some(n) { image_cache_key(state.dom.data_urls[n]) } else { image_src_cache_key(state, url) }
     if state.image_cache.get_view(key) is .Some(cached_id) {
         return .Some(cached_id.to_owned())
     }
@@ -1236,7 +1261,7 @@ priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
         }
     } catch {
         PdfError { message } => {
-            state.warnings.push("bg-image decode failed: $message")
+            push_warning_once(mut state, "bg-image decode failed: $message")
             .None
         }
     }
@@ -1250,6 +1275,8 @@ priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
             }
             _ => ()
         }
+    } else if data_idx.is_none() {
+        warn_unregistered_image(mut state, url)
     }
     .None
 }
@@ -2235,7 +2262,12 @@ priv fn layout_img_element(
     let nat_h = 100.0
 
     if src_e > src_s {
-        let src_key = image_cache_key_of_dom_text(state.dom, src_s, src_e)
+        let src_key = if src_e - src_s <= 4096u64 {
+            let src_v: view str = state.dom.text_buf[src_s..src_e]
+            state.ext_images.named_key(src_v) ?? image_cache_key_of_dom_text(state.dom, src_s, src_e)
+        } else {
+            image_cache_key_of_dom_text(state.dom, src_s, src_e)
+        }
         if state.image_cache.get_view(src_key) is .Some(cached_id) {
             let cid = cached_id.to_owned()
             img_id_opt = .Some(cid)
@@ -2271,6 +2303,9 @@ priv fn layout_img_element(
                     }
                     DataUriPayload.Font { .. } | DataUriPayload.Raw { .. } => ()
                 }
+            } else if src_e - src_s <= 4096u64 {
+                let src_t = state.dom.text_buf[src_s..src_e].clone()
+                warn_unregistered_image(mut state, src_t)
             }
         }
     }
@@ -4352,6 +4387,8 @@ priv fn layout_inline_atoms_floats_ex(
         state.pending_marker_indent = 0.0
         state.marker_indent_used = true
     }
+    let marker_ascent = state.pending_marker_ascent
+    state.pending_marker_ascent = 0.0
     let resolved_indent = block_style.text_indent + (block_style.text_indent_pct / 100.0) * max_width + marker_indent
     let block_font_id = fonts.resolve(block_style.font_family, block_style.font_weight, block_style.font_style)
     let block_ascent = fonts.ascent_pt(block_font_id, block_style.font_size)
@@ -4892,6 +4929,11 @@ priv fn layout_inline_atoms_floats_ex(
         let max_top = if with_strut { strut_top } else { no_metrics }
         let max_bot = if with_strut { strut_bot } else { no_metrics }
         let max_box_h = if with_strut { std.f64.max(block_lh, hard_brk_lh) } else { 0.0 }
+        if li == 0u64 && marker_ascent > 0.0 {
+            // A list-style-image marker on this line: its picture stands on the baseline
+            max_top = std.f64.max(max_top, marker_ascent)
+            max_bot = std.f64.max(max_bot, 0.0)
+        }
         let space_count: u64 = 0
         let any_sub_sup = false
 
@@ -8218,6 +8260,7 @@ priv fn compute_block_setup(
         && s.direction == Direction.Ltr
         && !s.word_break_all
         && state.pending_marker_indent == 0.0
+        && state.pending_marker_ascent == 0.0
         && tag != "summary"
         && tag != "details"
         && tag != "fieldset"
@@ -8443,6 +8486,34 @@ priv fn measure_marker_text(mut fonts: FontRegistry, font_id: u32, text: str, fo
     w
 }
 
+// Blink ListMarker (kCMarkerPaddingPx): a picture marker has 7px between it and the item's content
+const LIST_IMAGE_MARKER_GAP: f64 = 5.25
+
+// The picture a list item's marker is (list-style-image) as (image id, width, height) in pt, or None
+// when it has none, a ::marker `content` replaces it, or the picture cannot be drawn (the marker then
+// falls back to list-style-type, as in Chrome; a `bloodpdf://` name not registered adds a warning).
+priv fn list_marker_image(mut state: LayoutState, sid: u32) -> Option<(u32, f64, f64)> {
+    let cs = state.styled.pool.styles[sid.to_u64()]
+    if cs.list_style_image_url.is_empty() {
+        return .None
+    }
+    let msid = cs.marker_sid.to_u64()
+    if msid != 0u64 && msid < state.styled.pool.styles.len() && state.styled.pool.styles[msid].has_content {
+        return .None
+    }
+    let url = cs.list_style_image_url.clone()
+    if decode_bg_image_url(mut state, url) is .Some(id) {
+        for i in 0..state.images.len() {
+            if state.images[i].id == id {
+                let w = state.images[i].width.to_f64() * 0.75
+                let h = state.images[i].height.to_f64() * 0.75
+                return .Some((id, w, h))
+            }
+        }
+    }
+    .None
+}
+
 // Inline size of an inside marker: Blink ListMarker gives an inside symbol marker box the bullet width
 // + 2px, with inline margins of -1px (start) and 1em (end); a counter marker is its "1. " text; a
 // disclosure triangle takes the width of its "▸ " text (about 1.07em); ::marker content and string
@@ -8525,6 +8596,56 @@ priv fn eval_marker_content(state: LayoutState, tokens: [ContentToken], node_id:
     out
 }
 
+// Draws a list-style-image marker: Blink lays it out as an inline picture with its bottom on the first
+// line's baseline (that line made tall enough for it, see pending_marker_ascent). Outside, it ends 7px
+// before the content's inline-start edge; inside, it starts the first line, 7px before its text.
+priv fn layout_block_place_image_marker(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    mut child_box: LayoutBox,
+    cs: ComputedStyle,
+    inside_reserved: bool,
+    img_id: u32,
+    iw: f64,
+    ih: f64,
+) -> () {
+    let li_font = fonts.resolve(cs.font_family, cs.font_weight, cs.font_style)
+    let li_asc = fonts.ascent_pt(li_font, cs.font_size)
+    let li_desc = -fonts.descent_pt(li_font, cs.font_size)
+    let li_lh = resolve_line_height_for_font(fonts, li_font, cs)
+    let (half_lead_own, _desc_lead) = blink_leading_space(fonts.is_truetype(li_font), li_lh, li_asc, li_desc)
+    let cr = box_content_rect(child_box, state.edges, state.extras.view_of())
+    let own_base = std.f64.max(half_lead_own + li_asc, ih)
+    let baseline = if list_item_first_baseline(state, child_box, cs.font_size, 0u32) is .Some(by) {
+        let off = by - cr.y
+        if off > 0.0 && off <= std.f64.max(cr.h, own_base) + 0.5 { off } else { own_base }
+    } else {
+        own_base
+    }
+    let m_rtl = cs.direction == Direction.Rtl
+    let x_start = if cs.list_style_inside {
+        let in_w = iw + LIST_IMAGE_MARKER_GAP
+        let line_r: Option<Rect> = if inside_reserved { list_item_first_line_rect(state, child_box, 0u32) } else { .None }
+        if line_r is .Some(lr) {
+            if m_rtl { cr.x + cr.w - (lr.x + lr.w + in_w) } else { lr.x - in_w - cr.x }
+        } else {
+            if !inside_reserved {
+                shift_inside_list_marker(mut state, mut child_box, if m_rtl { 0.0 - in_w } else { in_w })
+            }
+            0.0
+        }
+    } else {
+        0.0 - (iw + LIST_IMAGE_MARKER_GAP)
+    }
+    // Drawn relative to the content box, from its inline-start edge: mirror about it in RTL
+    let x0 = if m_rtl { cr.w - x_start - iw } else { x_start }
+    let eidx = box_extra_ensure(mut child_box, mut state.extras)
+    state.extras[eidx].svg_commands.push(DrawCommand.DrawImage {
+        image_id: img_id
+        rect: Rect { x: x0, y: baseline - ih, w: iw, h: ih }
+    })
+}
+
 priv fn layout_block_apply_list_marker(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -8546,10 +8667,15 @@ priv fn layout_block_apply_list_marker(
     let inside_reserved = state.marker_indent_used
     state.marker_indent_used = false
     state.pending_marker_indent = 0.0
+    state.pending_marker_ascent = 0.0
 
     // The ::marker style when a ::marker rule matched (font, color, content), else the item's
     let has_mstyle = cs.marker_sid != 0u32 && cs.marker_sid.to_u64() < state.styled.pool.styles.len()
     let ms = if has_mstyle { state.styled.pool.styles[cs.marker_sid.to_u64()] } else { cs }
+    if list_marker_image(mut state, csid) is .Some((img_id, iw, ih)) {
+        layout_block_place_image_marker(mut state, mut fonts, mut child_box, cs, inside_reserved, img_id, iw, ih)
+        return
+    }
     // `content: none` (or list-style-type: none with no ::marker content) draws no marker
     if has_mstyle && ms.list_style_type == ListStyleType.None && !ms.has_content {
         return
@@ -9843,10 +9969,17 @@ priv fn layout_block_step_children(
 
         flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
         state.marker_indent_used = false
-        state.pending_marker_indent = if cs_inside_marker {
-            list_marker_inside_width(state, mut fonts, cid, frame.ol_type_override, frame.ol_counter)
-        } else {
+        let marker_img: Option<(u32, f64, f64)> = if cs_disp == Display.ListItem { list_marker_image(mut state, csid) } else { .None }
+        // Kept through the item's leading blocks: the picture stands on the first line inside the item
+        if marker_img is .Some((_, _, ih)) {
+            state.pending_marker_ascent = std.f64.max(state.pending_marker_ascent, ih)
+        }
+        state.pending_marker_indent = if !cs_inside_marker {
             0.0
+        } else if marker_img is .Some((_, iw, _)) {
+            iw + LIST_IMAGE_MARKER_GAP
+        } else {
+            list_marker_inside_width(state, mut fonts, cid, frame.ol_type_override, frame.ol_counter)
         }
 
         let clear_y = block_clear_y(frame, cs_clear)

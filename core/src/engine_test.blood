@@ -971,6 +971,60 @@ test "engine render_html_to_pdf_with_registries resolves registered images and c
     assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/Width 2 /Height 1")
 }
 
+// The 2x1 BMP of the test above (registered images in CSS)
+priv fn engine_test_tiny_bmp() -> Vec<u8> {
+    [
+        0x42u8, 0x4Du8, 62u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 54u8, 0u8, 0u8, 0u8,
+        40u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 24u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+}
+
+// `pic` placed in a background (shorthand and longhand), a list-style-image and an <img>
+priv fn engine_test_registered_css_html(pic: str) -> str {
+    "<html><body><div style=\"width:40px;height:20px;background:url($pic) center/cover\"></div><div style=\"width:40px;height:20px;background-image:url('$pic');background-size:5px 5px;background-position:right bottom\"></div><ul style=\"list-style-image:url(&quot;$pic&quot;)\"><li>one</li><li>two</li></ul><img src=\"$pic\" width=\"20\" height=\"10\"></body></html>"
+}
+
+test "engine registered image in css background and list-style-image draws like a data uri, embedded once" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_tiny_bmp()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let reg = render_html_to_pdf_with_registries(engine_test_registered_css_html("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    assert reg.warnings.is_empty()
+    // One image XObject for all four uses
+    assert engine_test_count_ascii(reg.pdf_bytes.view_of(), "/Subtype /Image") == 1u32
+    // Two backgrounds, two list markers and the <img> draw it
+    assert engine_test_count_ascii(reg.pdf_bytes.view_of(), "/Im1 Do") >= 5u32
+
+    // The same page with the picture as a data: URI gives the same PDF
+    let fonts2 = FontRegistry.new()
+    let imgs2 = ImageCache.new()
+    let data = "data:image/bmp;base64,Qk0+AAAAAAAAADYAAAAoAAAAAgAAAAEAAAABABgAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAD//wAAAAA="
+    let via_data = render_html_to_pdf_with_registries(engine_test_registered_css_html(data), opts, mut fonts2, mut imgs2)
+    assert via_data.warnings.is_empty()
+    assert engine_test_bytes_equal(reg.pdf_bytes.view_of(), via_data.pdf_bytes.view_of())
+}
+
+test "engine bloodpdf scheme reference to an unregistered image warns once per name" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_tiny_bmp()) == 1
+    let html = "<html><body><img src=\"bloodpdf://nope\"><div style=\"width:9px;height:9px;background-image:url(bloodpdf://nope)\"></div><ul style=\"list-style-image:url(BLOODPDF://gone)\"><li>a</li></ul><img src=\"bloodpdf://pic\"><img src=\"other.png\"></body></html>"
+    let res = render_html_to_pdf_with_registries(html, RenderOptions.default(), mut fonts, mut imgs)
+    assert res.warnings.len() == 2u64
+    assert res.warnings[0] == "image \"nope\" is not registered"
+    assert res.warnings[1] == "image \"gone\" is not registered"
+    // With no image registered at all the reference still warns
+    let imgs0 = ImageCache.new()
+    let res0 = render_html_to_pdf_with_registries("<div style=\"width:9px;height:9px;background:url(bloodpdf://x)\"></div>", RenderOptions.default(), mut fonts, mut imgs0)
+    assert res0.warnings.len() == 1u64
+    assert res0.warnings[0] == "image \"x\" is not registered"
+}
+
 test "engine gh5 missing glyph warnings deduplicated across wasm non-streaming and cli streaming paths" {
     // 1. In-memory / Wasm registry path: registered TTF + repeated ★ -> single deduped warning
     let fonts = FontRegistry.new()

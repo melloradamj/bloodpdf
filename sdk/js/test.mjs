@@ -1427,6 +1427,47 @@ async function main() {
     }
   });
 
+  await test('registerImage: bloodpdf://name in CSS background, list-style-image, one XObject, missing-name warning', async () => {
+    const pngBytes = buildSyntheticRgbaPng(16, 16);
+    const dataUri = `data:image/png;base64,${Buffer.from(pngBytes).toString('base64')}`;
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      engine.registerImage('mr-img-0', pngBytes);
+      const page = (u) => `<div style="width:200px;height:120px;background:url(${u}) center/cover"></div>`
+        + `<div style="width:200px;height:120px;background-image:url('${u}');background-size:contain;background-repeat:no-repeat"></div>`
+        + `<style>ul{list-style-image:url("${u}")}</style><ul><li>one</li><li>two</li></ul>`;
+      const opts = { pageSize: 'A4', compress: false };
+      const reg = engine.renderDetailed(page('bloodpdf://mr-img-0'), opts);
+      assert.deepEqual(reg.warnings, []);
+      const text = latin1.decode(reg.pdf);
+      // One Image XObject (+ its SMask) for the two backgrounds and the two list markers
+      assert.equal((text.match(/\/Subtype \/Image/g) || []).length, 2, 'registered image must be embedded once');
+      assert.ok((text.match(/\/Im1 Do/g) || []).length >= 4, 'backgrounds and list markers must draw the picture');
+      // Same PDF as the picture given as a data: URI
+      const viaData = engine.renderDetailed(page(dataUri), opts);
+      assert.equal(sha256(reg.pdf), sha256(viaData.pdf), 'bloodpdf://name must draw like the same data: URI');
+
+      // background-image alone, and list-style-image alone
+      const bgOnly = engine.renderDetailed('<div style="width:50px;height:50px;background-image:url(bloodpdf://mr-img-0)"></div>', opts);
+      assert.deepEqual(bgOnly.warnings, []);
+      assert.ok(latin1.decode(bgOnly.pdf).includes('/Im1 Do'));
+      const listOnly = engine.renderDetailed('<ul style="list-style:url(bloodpdf://mr-img-0) inside"><li>item</li></ul>', opts);
+      assert.deepEqual(listOnly.warnings, []);
+      assert.ok(latin1.decode(listOnly.pdf).includes('/Im1 Do'));
+
+      // A name that was not registered draws nothing and says so (once per name)
+      const missing = engine.renderDetailed(
+        '<img src="bloodpdf://nope" width="20" height="20"><div style="width:9px;height:9px;background:url(bloodpdf://nope)"></div>'
+          + '<ul style="list-style-image:url(bloodpdf://gone)"><li>a</li></ul>',
+        opts,
+      );
+      assert.deepEqual(missing.warnings, ['image "nope" is not registered', 'image "gone" is not registered']);
+      assert.ok(!latin1.decode(missing.pdf).includes('/Subtype /Image'));
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('Memory budget: optional maxMemoryBytes allows stress50 <= 10 MiB & rejects low limit cleanly with recovery', async () => {
     const { getPresetById } = await import(pathToFileURL(join(repoRoot, 'web', 'presets.js')).href);
     const stress50Html = getPresetById('stress50').html;

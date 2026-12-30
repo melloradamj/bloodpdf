@@ -2406,7 +2406,18 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
     }
 }
 
+// The first `url(data:...)` (or `url(bloodpdf-data:N)`) in a value, unquoted; "" if none.
 priv fn css_extract_url_data_uri(src_val: str) -> str {
+    css_extract_url_source(src_val, false)
+}
+
+// The first picture URL in a value: a data: URI, or with `registered` also a `bloodpdf://name`
+// reference to an image given with bloodpdf_register_image (looked up when the image is drawn).
+priv fn css_extract_url_image(src_val: str) -> str {
+    css_extract_url_source(src_val, true)
+}
+
+priv fn css_extract_url_source(src_val: str, registered: bool) -> str {
     let lower = std.text.ascii_lower_str(src_val)
     let pos: u64 = 0
     while pos < lower.len() {
@@ -2436,7 +2447,11 @@ priv fn css_extract_url_data_uri(src_val: str) -> str {
         }
         let inner = css_strip_quotes(css_slice(src_val, u_start, j).trim())
         // `bloodpdf-data:N`: a long data: URI the HTML parser moved to `DomTree.data_urls`
-        if std.text.ascii_lower_str(inner).starts_with("data:") || inner.starts_with("bloodpdf-data:") {
+        let inner_lower = std.text.ascii_lower_str(inner)
+        if inner_lower.starts_with("data:") || inner.starts_with("bloodpdf-data:") {
+            return inner
+        }
+        if registered && inner_lower.starts_with("bloodpdf://") {
             return inner
         }
         pos = j + 1
@@ -5206,10 +5221,10 @@ priv fn css_parse_text_decoration_style(v_lower: str) -> Option<TextDecorationSt
 }
 
 priv fn css_prop_is_inherited(prop: str) -> bool {
-    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;font-variant-numeric;font-feature-settings;", prop)
+    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;list-style-image;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;font-variant-numeric;font-feature-settings;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;list-style-image;"
 
 priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_parent: bool, prop: str) -> bool {
     let pid = packed_str_idx(CSS_COPY_PROPS, prop)
@@ -5277,6 +5292,7 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         58 => { dst.vertical_align = src.vertical_align; dst.vertical_align_offset = src.vertical_align_offset }
         59 => dst.font_numeric = src.font_numeric
         60 => { dst.font_feat_on = src.font_feat_on; dst.font_feat_off = src.font_feat_off }
+        61 => dst.list_style_image_url = src.list_style_image_url.clone()
         _ => return false
     }
     true
@@ -5357,7 +5373,7 @@ priv fn css_apply_bg_image_source(mut style: ComputedStyle, val: str, ctx: CssEv
         style.background_radial_gradient = .None
         style.background_conic_gradient = .None
     } else {
-        let uri = css_extract_url_data_uri(val)
+        let uri = css_extract_url_image(val)
         if !uri.is_empty() { style.background_image_url = uri }
     }
 }
@@ -5515,7 +5531,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -5789,8 +5805,11 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         73 => { let _ = css_set_list_style_type(mut style, val) }
         74 => match packed_str_idx(";inside;outside;", v_lower) { 0 => style.list_style_inside = true, 1 => style.list_style_inside = false, _ => {} }
         75 => {
+            // The shorthand sets list-style-image too (to none when it has no url())
+            style.list_style_image_url = css_extract_url_image(val)
             for tok in css_split_ws_tokens(val) {
                 let tl = std.text.ascii_lower_str(tok)
+                if tl.starts_with("url(") { continue }
                 match packed_str_idx(";inside;outside;", tl) {
                     0 => style.list_style_inside = true
                     1 => style.list_style_inside = false
@@ -6032,6 +6051,14 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             0 => style.break_after = BreakValue.Auto, 1 => style.break_after = BreakValue.Column, 2 => style.break_after = BreakValue.Avoid, _ => {}
         }
         162 => match packed_str_idx(";auto;avoid;", v_lower) { 0 => style.break_inside = BreakValue.Auto, 1 => style.break_inside = BreakValue.Avoid, _ => {} }
+        163 => {
+            if v_lower == "none" {
+                style.list_style_image_url = ""
+            } else {
+                let uri = css_extract_url_image(val)
+                if !uri.is_empty() { style.list_style_image_url = uri }
+            }
+        }
         _ => {}
     }
 }
@@ -6296,6 +6323,9 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.list_style_inside = parent.list_style_inside
     if !parent.list_style_string.is_empty() {
         s.list_style_string = parent.list_style_string.clone()
+    }
+    if !parent.list_style_image_url.is_empty() {
+        s.list_style_image_url = parent.list_style_image_url.clone()
     }
     if !parent.quotes.is_empty() {
         s.quotes = parent.quotes.clone()

@@ -3016,4 +3016,7 @@ test "an svg element the engine does not draw gives a warning; title, desc, meta
     assert !engine_test_has_warning(used.view_of(), "unsupported SVG element: switch")
     let img = engine_test_svg_warnings("<img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Canimate attributeName='x'/%3E%3C/svg%3E\">")
     assert engine_test_has_warning(img.view_of(), "unsupported SVG element: animate")
+    // A standalone SVG picture's <style> is not applied (no page cascade)
+    let st = engine_test_svg_warnings("<img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Cstyle%3Er%7Bfill:red%7D%3C/style%3E%3C/svg%3E\">")
+    assert engine_test_has_warning(st.view_of(), "unsupported SVG element: style")
 }

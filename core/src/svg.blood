@@ -918,8 +918,8 @@ const SVG_KNOWN_ELEMENTS: str = ";svg;g;a;defs;use;symbol;path;rect;circle;ellip
 
 // Warns once per document ("unsupported SVG element: <name>") for each element under node_id
 // that is not drawn (mask, filter, marker, foreignObject, ...), so a caller can render the page
-// another way.
-priv fn svg_note_unsupported(dom: DomTree, node_id: u32, depth: u32, mut warnings: Vec<str>) {
+// another way. In a standalone SVG picture (`standalone`) <style> is not applied either.
+priv fn svg_note_unsupported(dom: DomTree, node_id: u32, depth: u32, standalone: bool, mut warnings: Vec<str>) {
     if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
         return
     }
@@ -928,7 +928,8 @@ priv fn svg_note_unsupported(dom: DomTree, node_id: u32, depth: u32, mut warning
         return
     }
     let tag = dom.node_tag(node_id)
-    if !packed_str_has(SVG_KNOWN_ELEMENTS, svg_lower_ascii(tag)) {
+    let lower = svg_lower_ascii(tag)
+    if !packed_str_has(SVG_KNOWN_ELEMENTS, lower) || (standalone && lower == "style") {
         let msg = "unsupported SVG element: $tag"
         let seen = for i in 0..warnings.len() {
             if warnings[i] == msg { break true }
@@ -941,7 +942,7 @@ priv fn svg_note_unsupported(dom: DomTree, node_id: u32, depth: u32, mut warning
     }
     let cid = n.first_child
     while cid != DOM_NONE {
-        svg_note_unsupported(dom, cid, depth + 1, mut warnings)
+        svg_note_unsupported(dom, cid, depth + 1, standalone, mut warnings)
         cid = dom.nodes[cid.to_u64()].next_sibling
     }
 }
@@ -2218,9 +2219,9 @@ pub fn render_svg_node_in_page(
     if !root_st.visible || root_st.opacity <= 0.0 {
         return cmds
     }
-    svg_note_unsupported(dom, svg_node_id, 0, mut warnings)
+    svg_note_unsupported(dom, svg_node_id, 0, node_style.is_empty(), mut warnings)
     for ti in 0..defs.ref_targets.len() {
-        svg_note_unsupported(dom, defs.ref_targets[ti], 0, mut warnings)
+        svg_note_unsupported(dom, defs.ref_targets[ti], 0, false, mut warnings)
     }
 
     let overflow_val = svg_lower_ascii(svg_get_attr_ci(dom, svg_node_id, "overflow") ?? "hidden")

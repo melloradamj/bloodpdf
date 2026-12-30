@@ -1655,11 +1655,12 @@ test "layout wave2 html5 form controls input textarea select progress meter" {
     let btn_r = lt_runs(btn, lo)
     assert !btn_r.is_empty() && btn_r[0].text == "Send"
 
+    // Blink: a 129 x 16 px slider, a 50 x 27 px colour well
     let rng = lt_must_id(lo, "rng")
-    assert rng.rect.w >= 80.0 && lt_svg_len(rng, lo) == 3u64
+    assert lt_approx(rng.rect.w, 96.75, 0.01) && lt_approx(rng.rect.h, 12.0, 0.01) && lt_svg_len(rng, lo) > 0u64
 
     let col = lt_must_id(lo, "col")
-    assert col.rect.w >= 20.0 && lt_svg_len(col, lo) == 3u64
+    assert lt_approx(col.rect.w, 37.5, 0.01) && lt_approx(col.rect.h, 20.25, 0.01) && lt_svg_len(col, lo) > 0u64
 
     let ta = lt_must_id(lo, "ta")
     let ta_r = lt_runs(ta, lo)
@@ -1668,14 +1669,14 @@ test "layout wave2 html5 form controls input textarea select progress meter" {
     let sel = lt_must_id(lo, "sel")
     let sel_r = lt_runs(sel, lo)
     assert !sel_r.is_empty() && sel_r[0].text == "Chosen" && lt_svg_len(sel, lo) > 0u64
-    // Chevron sits near right edge of <select>; right padding must guarantee zero collision with option text
-    assert (sel.rect.x + sel.rect.w) >= (sel_r[0].x + sel_r[0].width + 16.0)
+    // the arrow box (16px at the end, Blink PopupInternalPaddingEnd) is clear of the option text
+    assert (sel.rect.x + sel.rect.w) >= (sel_r[0].x + sel_r[0].width + 12.75)
 
     let prg = lt_must_id(lo, "prg")
     assert lt_approx(prg.rect.w, 100.0, 0.5) && lt_svg_len(prg, lo) >= 2u64
 
     let mtr = lt_must_id(lo, "mtr")
-    assert lt_approx(mtr.rect.w, 100.0, 0.5) && lt_svg_len(mtr, lo) >= 2u64
+    assert lt_approx(mtr.rect.w, 50.0, 0.5) && lt_svg_len(mtr, lo) >= 2u64
 }
 
 test "layout wave2 details summary disclosure and fieldset legend" {
@@ -5744,7 +5745,8 @@ test "layout: a fieldset or button whose borders the page removes draws none" {
     assert lt_approx(c.x, f.x, 0.01) && lt_approx(c.y, f.y, 0.01)
     assert lt_approx(f.h, c.h, 0.01)
     let b = lt_must_id(lo, "b")
-    assert lt_approx(lt_run_with(lo, "btn").x, b.rect.x, 0.01)
+    // (a block-level button is as wide as its text, centred in it; 0.05pt width rounding slack)
+    assert lt_approx(lt_run_with(lo, "btn").x, b.rect.x, 0.03)
     let page = lt_paint_single_page(html, 400.0, 400.0)
     assert lt_count_fill_color(page, Color.rgb(148u8, 163u8, 184u8)) == 0u32
 }
@@ -6116,4 +6118,355 @@ test "layout list marker sits on the baseline of a heading that starts the item"
     let li2 = lt_must_id(lo, "li2")
     let h3 = lt_must_id(lo, "h3")
     assert lt_approx(lo.run_pool.get(li2.run_start.to_u64()).y, lo.run_pool.get(h3.run_start.to_u64()).y, 0.01)
+}
+
+// ============================================================================
+// Form controls like Chrome's printed ones (layout_form_control)
+// ============================================================================
+
+// A 1000-unit font whose OS/2 xAvgCharWidth is `avg` and whose bounding box is `bbox_w` wide
+// (glyph advances as lt_build_space_kern_ttf, no kern table).
+priv fn lt_build_avg_width_ttf(avg: u16, bbox_w: u16) -> Vec<u8> {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0u32)
+    head.push_u32_be(0x5F0F_3CF5u32)
+    head.push_u16_be(0u16)
+    head.push_u16_be(1000u16)
+    for _ in 0..16 { head.push_byte(0) }
+    head.push_u16_be(0u16); head.push_u16_be(0u16); head.push_u16_be(bbox_w); head.push_u16_be(1000u16)
+    head.push_u16_be(0u16); head.push_u16_be(8u16); head.push_u16_be(2u16)
+    head.push_u16_be(1u16)
+    head.push_u16_be(0u16)
+    let hhea = std.bytes.Bytes.new()
+    hhea.push_u32_be(0x0001_0000u32)
+    hhea.push_u16_be(800u16); hhea.push_u16_be(65336u16); hhea.push_u16_be(0u16)
+    hhea.push_u16_be(700u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16); hhea.push_u16_be(700u16)
+    hhea.push_u16_be(1u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16)
+    for _ in 0..5 { hhea.push_u16_be(0u16) }
+    hhea.push_u16_be(4u16)
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0000_5000u32)
+    maxp.push_u16_be(4u16)
+    let hmtx = std.bytes.Bytes.new()
+    for i in 0u64..4u64 {
+        hmtx.push_u16_be(if i == 2u64 { 250u16 } else { 500u16 })
+        hmtx.push_u16_be(0u16)
+    }
+    let loca = std.bytes.Bytes.new()
+    for _ in 0u64..5u64 { loca.push_u32_be(0u32) }
+    let glyf = std.bytes.Bytes.new()
+    glyf.push_u32_be(0u32)
+    let os2 = std.bytes.Bytes.new()
+    os2.push_u16_be(1u16) // version
+    os2.push_u16_be(avg) // xAvgCharWidth
+    os2.push_u16_be(400u16) // usWeightClass
+    for _ in 0..72 { os2.push_byte(0) }
+    let entries: Vec<GlyphUnicodeEntry> = [
+        GlyphUnicodeEntry { gid: 2, codepoint: 0x20 },
+        GlyphUnicodeEntry { gid: 1, codepoint: 0x30 },
+        GlyphUnicodeEntry { gid: 3, codepoint: 0x41 },
+    ]
+    let cmap_bytes = font_build_subset_cmap(entries.view_of())
+    let tables: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(79, 83, 47, 50), data: os2.into_vec() },
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap_bytes },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.into_vec() },
+    ]
+    font_assemble_sfnt(mut tables)
+}
+
+priv fn lt_svg_cmds(lo: LayoutOutput, b: LayoutBox) -> Vec<DrawCommand> {
+    if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < lo.extras.len() {
+        lo.extras[b.extra_id.to_u64()].svg_commands.clone()
+    } else {
+        []
+    }
+}
+
+priv fn lt_fill_colors(cmds: [DrawCommand]) -> Vec<Color> {
+    let out: Vec<Color> = []
+    for c in cmds {
+        if c is DrawCommand.FillRect { color, .. } { out.push(color) }
+    }
+    out
+}
+
+// Blink TextFieldIntrinsicInlineSize: size x the font's average character width (OS/2, rounded
+// up from .5) plus (widest glyph - average); 20 characters by default.
+test "form controls: a text input is size average characters wide plus the widest glyph" {
+    let html = """
+    <html><head><style>body { margin: 0 } input { font-family: T }</style></head><body>
+      <input id="a" value="x"><br><input id="b" size="5"><br><textarea id="t" cols="10">x</textarea>
+    </body></html>
+    """
+    // avg 600 / 1000 at 13.333px = 8px, bbox 1000 units = 13px
+    let lo = lt_layout_with_font(html, "T", lt_build_avg_width_ttf(600u16, 1000u16))
+    // (8 x 20 + 13 - 8) px content + 2px padding each side + 2px border each side
+    assert lt_approx(lt_must_id(lo, "a").rect.w, (165.0 + 8.0) * 0.75, 0.01)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, (45.0 + 8.0) * 0.75, 0.01)
+    // a textarea: cols x average + the 15px scroll bar + 2px padding + 1px border on each side
+    assert lt_approx(lt_must_id(lo, "t").rect.w, (80.0 + 15.0 + 6.0) * 0.75, 0.01)
+}
+
+test "form controls: text input height, value baseline and native look" {
+    let html = """
+    <html><head><style>body { margin: 0; font-family: Helvetica } input { font-family: Helvetica }</style></head><body>
+      <input id="n" value="Hello"><input id="h" value="Tall" style="height: 40px"><input id="p" placeholder="Name">
+      <input id="bd" value="b" style="border: 1px solid #ccc"><input id="bg" value="g" style="background: #ffe">
+      <input id="rd" value="r" style="border-radius: 4px"><input id="ap" value="a" style="appearance: none">
+      <input id="pw" type="password" value="abcd"><input id="nb" type="number" value="1x">
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 800.0, 600.0)
+    let n = lt_must_id(lo, "n")
+    // Helvetica's '0' (556 / 1000 at 13.333px) x 20 = 148.3 -> 149px, + 4px padding + 4px border
+    assert lt_approx(n.rect.w, 117.75, 0.01)
+    // line height 12pt + 1px padding + 2px border top and bottom
+    assert lt_approx(n.rect.h, 16.5, 0.01)
+    let nr = lt_runs(n, lo)
+    assert nr.len() == 1u64 && nr[0].text == "Hello"
+    assert lt_approx(nr[0].x - n.rect.x, 3.0, 0.01)
+    // the value's line is centred in a taller content box
+    let h = lt_must_id(lo, "h")
+    let hr = lt_runs(h, lo)
+    // padding + border, half the free space, the half-leading and the ascent
+    assert lt_approx(hr[0].y - h.rect.y, 2.25 + (30.0 - 12.0) * 0.5 + (12.0 - 7.18 - 2.07) * 0.5 + 7.18, 0.01)
+    // the placeholder is #757575
+    assert lt_runs(lt_must_id(lo, "p"), lo)[0].color == Color.rgb(117u8, 117u8, 117u8)
+    // native: no CSS border, a white 2px-radius box with a #767676 border drawn as art
+    let ns = lo.style_pool.styles[n.style_id.to_u64()]
+    assert ns.border_top.style == BorderStyle.None && ns.background_color.is_transparent()
+    let fills = lt_fill_colors(lt_svg_cmds(lo, n).view_of())
+    assert fills.len() == 1u64 && fills[0] == Color.white()
+    // an author border, background, radius or appearance: none paints the CSS box (UA 2px inset)
+    for id in ["bd", "bg", "rd", "ap"] {
+        let b = lt_must_id(lo, id)
+        assert lt_svg_cmds(lo, b).is_empty()
+        assert lo.style_pool.styles[b.style_id.to_u64()].border_top.style != BorderStyle.None
+    }
+    assert lo.style_pool.styles[lt_must_id(lo, "bg").style_id.to_u64()].border_top.style == BorderStyle.Inset
+    assert lt_runs(lt_must_id(lo, "pw"), lo)[0].text == "••••"
+    assert lt_runs(lt_must_id(lo, "nb"), lo).is_empty()
+}
+
+test "form controls: checkbox and radio size, baseline and checked art" {
+    let html = """
+    <html><head><style>body { margin: 0; font-family: Helvetica; font-size: 20px }</style></head><body>
+      <div id="l">A <input id="c" type="checkbox" checked><input id="r" type="radio" checked><input id="u" type="checkbox"><input id="big" type="checkbox" checked style="width: 20px; height: 20px; border: 3px solid red"></div>
+      <input id="pk" type="checkbox" checked style="accent-color: #e91e63"><input id="ye" type="checkbox" checked style="accent-color: #ffeb3b">
+      <input id="dc" type="checkbox" checked disabled><input id="no" type="checkbox" style="appearance: none">
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 800.0, 600.0)
+    let c = lt_must_id(lo, "c")
+    // 13px, whatever the font size
+    assert lt_approx(c.rect.w, 9.75, 0.01) && lt_approx(c.rect.h, 9.75, 0.01)
+    // the bottom of the border box sits on the baseline of the line
+    let a = lt_run_with(lo, "A")
+    assert lt_approx(c.rect.y + c.rect.h, a.y, 0.01)
+    let cf = lt_fill_colors(lt_svg_cmds(lo, c).view_of())
+    assert cf.len() == 2u64 && cf[0] == Color.white() && cf[1] == Color.rgb(0u8, 117u8, 255u8)
+    let r = lt_must_id(lo, "r")
+    let rf = lt_fill_colors(lt_svg_cmds(lo, r).view_of())
+    assert rf.len() == 2u64 && rf[1] == Color.rgb(0u8, 117u8, 255u8)
+    // unchecked: white with a border, no accent
+    let uf = lt_fill_colors(lt_svg_cmds(lo, lt_must_id(lo, "u")).view_of())
+    assert uf.len() == 1u64 && uf[0] == Color.white()
+    // box-sizing: border-box: the CSS size is the border box; the art fills it, the CSS border is not drawn
+    let big = lt_must_id(lo, "big")
+    assert lt_approx(big.rect.w, 15.0, 0.01)
+    assert lo.style_pool.styles[big.style_id.to_u64()].border_top.style == BorderStyle.None
+    assert lt_fill_colors(lt_svg_cmds(lo, lt_must_id(lo, "pk")).view_of())[1] == Color.rgb(233u8, 30u8, 99u8)
+    // an accent too light for a white check paints the dark scheme (Blink CalculateColorSchemeForAccentColor)
+    let ye = lt_fill_colors(lt_svg_cmds(lo, lt_must_id(lo, "ye")).view_of())
+    assert ye[0] == Color.rgb(59u8, 59u8, 59u8) && ye[1] == Color.rgb(255u8, 235u8, 59u8)
+    let dc = lt_fill_colors(lt_svg_cmds(lo, lt_must_id(lo, "dc")).view_of())
+    assert dc[dc.len() - 1u64] == Color.rgba(118u8, 118u8, 118u8, 77u8)
+    // appearance: none: an empty CSS box
+    let no = lt_must_id(lo, "no")
+    assert lt_approx(no.rect.w, 0.0, 0.01) && lt_svg_cmds(lo, no).is_empty()
+}
+
+test "form controls: select width, label and arrow" {
+    let html = """
+    <html><head><style>body { margin: 0 } select { font-family: Helvetica }</style></head><body>
+      <select id="s"><option>One</option><option selected>Second</option><optgroup label="G"><option>Grouped</option></optgroup></select>
+      <select id="n" style="appearance: none"><option>One</option></select>
+      <select id="w" style="width: 60px"><option>A rather long option label</option></select>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 800.0, 600.0)
+    let s = lt_must_id(lo, "s")
+    // the widest label (in a group: indented by 4 spaces), + 4px + 16px inner padding + 1px borders
+    let fonts = FontRegistry.new()
+    let fid = fonts.resolve(["Helvetica"], 400u16, FontStyle.Normal)
+    let lw = std.f64.ceil(fonts.measure_text(fid, "    Grouped", 10.0, 0.0) / 0.75 - 1.0e-6)
+    assert lt_approx(s.rect.w, (lw + 22.0) * 0.75, 0.01)
+    let sr = lt_runs(s, lo)
+    assert sr[0].text == "Second" && lt_approx(sr[0].x - s.rect.x, 3.75, 0.01)
+    // the arrow: a 2px "v" 8px wide, its left end at right - 1px border - 11.5px
+    let arrow_x: f64 = for c in lt_svg_cmds(lo, s) {
+        if c is DrawCommand.DrawPath { path } {
+            if path.ops[0] is PathOp.MoveTo { x, .. } { break x }
+        }
+    } else { -1.0 }
+    let w_px = std.f64.floor(s.rect.w / 0.75 + 0.5)
+    assert lt_approx(arrow_x, std.f64.floor(w_px - 1.0 - 11.5) * 0.75, 0.01)
+    // appearance: none: no arrow and no inner padding
+    let n = lt_must_id(lo, "n")
+    assert lt_svg_cmds(lo, n).is_empty()
+    assert lt_approx(lt_runs(n, lo)[0].x - n.rect.x, 0.75, 0.01)
+    // a label wider than the box is clipped at the arrow box (by a child box)
+    let w = lt_must_id(lo, "w")
+    assert w.children.len() == 1u64
+    let clip = w.children[0].rect
+    assert lt_approx(clip.x + clip.w, w.rect.x + w.rect.w - 17.0 * 0.75, 0.01)
+}
+
+test "form controls: button element native look, fit-content width and centred content" {
+    let html = """
+    <html><head><style>body { margin: 0; font-family: Helvetica } button { font-family: Helvetica }</style></head><body>
+      <button id="a">Send</button>
+      <button id="t" style="height: 40px">Tall</button>
+      <button id="b" style="display: block">Block</button><button id="m" style="display: block; margin: 0 auto">Mid</button>
+      <button id="c" style="background: #4caf50">Colored</button>
+      <div style="display: flex"><button id="f" style="flex: 1">Flex</button></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let a = lt_must_id(lo, "a")
+    let af = lt_fill_colors(lt_svg_cmds(lo, a).view_of())
+    assert af.len() == 1u64 && af[0] == Color.rgb(239u8, 239u8, 239u8)
+    assert lo.style_pool.styles[a.style_id.to_u64()].border_top.style == BorderStyle.None
+    // content centred in a taller button (-internal-align-content-block: center)
+    let t = lt_must_id(lo, "t")
+    let tr = lt_run_with(lo, "Tall")
+    // 30pt box: 2.25pt border + padding, then (25.5 - 12) / 2 free, the half-leading and the ascent
+    assert lt_approx(tr.y - t.rect.y, 2.25 + (25.5 - 12.0) * 0.5 + (12.0 - 7.18 - 2.07) * 0.5 + 7.18, 0.01)
+    // a block-level button is as wide as its content, not as its container
+    let b = lt_must_id(lo, "b")
+    assert b.rect.w < 100.0
+    assert lt_approx(lt_run_with(lo, "Block").x, b.rect.x + 6.0, 0.05)
+    let m = lt_must_id(lo, "m")
+    assert lt_approx(m.rect.x + m.rect.w * 0.5, 200.0, 0.01)
+    // an author background paints the CSS button (outset border), no art
+    let c = lt_must_id(lo, "c")
+    assert lt_svg_cmds(lo, c).is_empty()
+    assert lo.style_pool.styles[c.style_id.to_u64()].border_top.style == BorderStyle.Outset
+    // a flex item button gets the native look too
+    assert !lt_svg_cmds(lo, lt_must_id(lo, "f")).is_empty()
+}
+
+// Blink FieldsetPainter: the border starts at the legend's middle and has a gap where it is.
+test "form controls: a fieldset's border is centred on its legend with a gap for it" {
+    let html = """
+    <html><head><style>body { margin: 0; font-family: Helvetica; font-size: 14px } legend { padding: 0 2px }</style></head><body>
+      <fieldset id="f" style="border: 2px solid #ff0000; margin: 0; padding: 4px 10px"><legend id="l">Legend</legend>Body</fieldset>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let f = lt_must_id(lo, "f")
+    let l = lt_must_id(lo, "l")
+    let fs = lo.style_pool.styles[f.style_id.to_u64()]
+    assert lt_approx(fs.legend_off.to_f64(), (l.rect.h - 1.5) * 0.5, 0.01)
+    assert lt_approx(fs.legend_x0.to_f64(), l.rect.x - f.rect.x, 0.01)
+    assert lt_approx(fs.legend_x1.to_f64(), l.rect.x - f.rect.x + l.rect.w, 0.01)
+    // painted: the top border is drawn below the box top, inside a clip with the legend's gap
+    let page = lt_paint_single_page(html, 400.0, 600.0)
+    let clip_ops: u64 = 0u64
+    let top_y: f64 = 1.0e9
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.ClipPath { ops, fill_rule } => {
+                if fill_rule == FillRule.EvenOdd { clip_ops = ops.len() }
+            }
+            DrawCommand.FillRect { rect, color, .. } => {
+                if color == Color.rgb(255u8, 0u8, 0u8) { top_y = std.f64.min(top_y, rect.y) }
+            }
+            _ => ()
+        }
+    }
+    assert clip_ops == 10u64
+    assert top_y > f.rect.y + 3.0
+}
+
+test "form controls: controls Chrome draws with art of its own warn" {
+    let html = """
+    <html><body>
+      <input type="date"><input type="file"><select multiple><option>a</option></select>
+      <textarea rows="1" cols="5">one two three four five six seven</textarea>
+      <progress value="1" style="background: red"></progress>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let joined = std.text.join(lo.warnings, "|")
+    assert joined.contains("unsupported HTML element: <input type=date>")
+    assert joined.contains("unsupported HTML element: <input type=file>")
+    assert joined.contains("unsupported HTML element: <select multiple>")
+    assert joined.contains("unsupported HTML element: <textarea>")
+    assert joined.contains("unsupported HTML element: <progress>")
+    // the controls bloodpdf draws do not warn
+    let ok = lt_run_layout("<html><body><input value=x><input type=checkbox><select><option>a</option></select><textarea>t</textarea><button>b</button><progress value=0.5></progress><meter value=0.5></meter><input type=range><input type=color></body></html>", 400.0, 600.0)
+    assert ok.warnings.is_empty()
+}
+
+test "form controls: a disabled fieldset disables the controls in it, not those in its first legend" {
+    let html = """
+    <html><body><fieldset disabled><legend><input id="in_leg" type="checkbox" checked></legend><input id="in_fs" type="checkbox" checked></fieldset></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let leg = lt_fill_colors(lt_svg_cmds(lo, lt_must_id(lo, "in_leg")).view_of())
+    let fsd = lt_fill_colors(lt_svg_cmds(lo, lt_must_id(lo, "in_fs")).view_of())
+    assert leg[leg.len() - 1u64] == Color.rgb(0u8, 117u8, 255u8)
+    assert fsd[fsd.len() - 1u64] == Color.rgba(118u8, 118u8, 118u8, 77u8)
+}
+
+// Blink NumberInputType::SizeShouldIncludeDecoration: a number field ignores `size`; with min
+// and max it is as wide as their digits plus the 15px spin button. A percentage width counts as
+// auto in a shrink-to-fit table's column widths.
+test "form controls: number field width and a percentage-wide input in an auto table" {
+    let html = """
+    <html><head><style>body { margin: 0 } input { font-family: T }</style></head><body>
+      <input id="s" type="number" size="4"><br><input id="mm" type="number" min="-10" max="1000" step="0.5">
+      <table><tr><td><input id="p" style="width: 100%; box-sizing: border-box"></td></tr></table>
+    </body></html>
+    """
+    let lo = lt_layout_with_font(html, "T", lt_build_avg_width_ttf(600u16, 1000u16))
+    // 20 characters: 8 x 20 + 13 - 8 = 165px, + 8px padding and border
+    assert lt_approx(lt_must_id(lo, "s").rect.w, 173.0 * 0.75, 0.01)
+    // 4 whole + 1 decimal + 1 for the minus sign = 6 characters: 8 x 6 + 5 = 53px, + 15px + 8px
+    assert lt_approx(lt_must_id(lo, "mm").rect.w, (53.0 + 15.0 + 8.0) * 0.75, 0.01)
+    assert lt_approx(lt_must_id(lo, "p").rect.w, 173.0 * 0.75, 0.01)
+}
+
+// Flex items and grid items: a control takes the size the container gives it (flex-grow, a
+// stretched cross size, a grid area) and lays its text and art out in that box.
+test "form controls: flexed and stretched controls fill the box their container gives them" {
+    let html = """
+    <html><head><style>body { margin: 0; font-family: Helvetica } input, button { font-family: Helvetica }</style></head><body>
+      <div style="display: flex; width: 300pt"><input id="i" value="v" style="flex: 1"><button id="b" style="padding: 10px">Go</button></div>
+      <div style="display: grid; grid-template-columns: 100pt 200pt; grid-template-rows: 40pt"><span>x</span><input id="g"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let i = lt_must_id(lo, "i")
+    let b = lt_must_id(lo, "b")
+    assert lt_approx(i.rect.w + b.rect.w, 300.0, 0.01)
+    // stretched to the button's height, its value centred in it and its art filling it
+    assert lt_approx(i.rect.h, b.rect.h, 0.01)
+    let ir = lt_runs(i, lo)
+    assert lt_approx(ir[0].y - i.rect.y, 2.25 + (i.rect.h - 4.5 - 12.0) * 0.5 + (12.0 - 7.18 - 2.07) * 0.5 + 7.18, 0.01)
+    let fill_h: f64 = for c in lt_svg_cmds(lo, i) {
+        if c is DrawCommand.FillRect { rect, .. } { break rect.h }
+    } else { 0.0 }
+    assert lt_approx(fill_h, std.f64.floor(i.rect.h / 0.75 + 0.5) * 0.75 - 0.75, 0.01)
+    let g = lt_must_id(lo, "g")
+    assert lt_approx(g.rect.w, 200.0, 0.01) && lt_approx(g.rect.h, 40.0, 0.01)
 }

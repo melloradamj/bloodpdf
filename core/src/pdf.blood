@@ -1797,6 +1797,10 @@ priv fn push_bevel_stroke_rect(
     let y0 = page_h - rect.y - rect.h - pad
     let y1 = page_h - rect.y + pad
 
+    // The two halves meet at 45 degrees at the top-right and bottom-left corners (and along the
+    // middle of a box that is not square), like Blink's mitred border sides: one diagonal
+    // across the whole box would change the colour part-way along a long side.
+    let d = std.f64.min(x1 - x0, y1 - y0) * 0.5
     for pass in 0..2u32 {
         s.push_str("q\n")
         push_point(mut s, x0, y0)
@@ -1808,6 +1812,10 @@ priv fn push_bevel_stroke_rect(
         }
         s.push_str(" l ")
         push_point(mut s, x1, y1)
+        s.push_str(" l ")
+        push_point(mut s, x1 - d, y1 - d)
+        s.push_str(" l ")
+        push_point(mut s, x0 + d, y0 + d)
         s.push_str(" l h W n\n")
         push_rgb_triplet(mut s, if pass == 0u32 { tl_color } else { br_color })
         s.push_str(" RG\n")

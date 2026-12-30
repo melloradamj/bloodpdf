@@ -1908,12 +1908,31 @@ pub struct ComputedStyle {
     // -webkit-text-stroke (inherited): width in pt (0: none) and colour (None: currentcolor)
     pub text_stroke_w: f32 = 0.0f32
     pub text_stroke_color: Option<Color> = .None
+    // Form controls: CTRL_* bits (author background / border / box-shadow, which turn the native
+    // look off like Blink LayoutTheme::IsControlStyled; `appearance`).
+    pub ctrl_flags: u8 = 0u8
+    // accent-color (inherited) as 0xRRGGBBAA, made opaque over white; 0: auto.
+    pub accent_rgba: u32 = 0u32
+    // A <fieldset> box with a rendered <legend> (set by layout, Blink FieldsetPainter): its
+    // border and background start legend_off pt below the box top (the top border is centred on
+    // the legend), and the top border has a gap from legend_x0 to legend_x1 (pt from the left).
+    pub legend_off: f32 = 0.0f32
+    pub legend_x0: f32 = 0.0f32
+    pub legend_x1: f32 = 0.0f32
 }
 
 // The colour a style's text is filled with: -webkit-text-fill-color, else color.
 pub fn ComputedStyle.text_paint_color(s: ComputedStyle) -> Color {
     s.text_fill ?? s.color
 }
+
+// ComputedStyle.ctrl_flags bits
+pub const CTRL_AUTHOR_BG: u8 = 1u8
+pub const CTRL_AUTHOR_BORDER: u8 = 2u8
+pub const CTRL_AUTHOR_SHADOW: u8 = 4u8
+pub const CTRL_APPEARANCE_NONE: u8 = 8u8
+pub const CTRL_APPEARANCE_MENULIST_BUTTON: u8 = 16u8
+pub const CTRL_RESIZE_NONE: u8 = 32u8
 
 // ComputedStyle.text_bits: hyphenate-character as its one code point (0: auto, which is U+2010
 // when the font has it, else "-", as Chrome), hyphenate-limit-chars as the word / before / after
@@ -2602,6 +2621,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !filter_ops_eq(a.filters.view_of(), b.filters.view_of())
         || a.container_type != b.container_type || a.container_name != b.container_name
         || a.dark_scheme != b.dark_scheme
+        || a.ctrl_flags != b.ctrl_flags || a.accent_rgba != b.accent_rgba
+        || a.legend_off != b.legend_off || a.legend_x0 != b.legend_x0 || a.legend_x1 != b.legend_x1
     {
         return false
     }
@@ -2709,6 +2730,7 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     h = fnv_mix_str(h, s.page_name)
     h = fnv_mix_str(h, s.svg_props)
     h = fnv_mix_u64(h, s.fx.len())
+    h = fnv_mix_u64(h, s.ctrl_flags.to_u64() | (s.accent_rgba.to_u64() << 8))
     h
 }
 
@@ -2912,6 +2934,8 @@ pub struct FontMetrics {
     pub stem_v: i16
     pub underline_position: i16 = -100i16
     pub underline_thickness: i16 = 50i16
+    // OS/2 xAvgCharWidth (0: none), the average width form controls size by (Blink AvgCharWidth)
+    pub avg_char_width: i16 = 0i16
 }
 
 pub fn FontMetrics.default_sans() -> FontMetrics {

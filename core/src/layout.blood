@@ -20,6 +20,8 @@ namespace bloodpdf
 pub const BOX_FLAG_LAZY_TABLE: u8 = 1u8
 // The TextLine where a -webkit-line-clamp stopped
 priv const BOX_FLAG_CLAMP_LINE: u8 = 2u8
+// A <button> box fc_finish_button_element has finished (content centred, native look)
+priv const BOX_FLAG_BUTTON_DONE: u8 = 3u8
 
 pub struct LazyTableSection {
     rows: Vec<TableRowInfo>
@@ -205,6 +207,9 @@ priv struct LayoutState {
     svg_doc_ids: SvgDocIds = SvgDocIds.new()
     // The natural sizes of the SVG pictures CSS url()s name, by image-cache key
     svg_naturals: Vec<SvgNaturalEntry> = []
+    // Baseline (pt from the border-box top) of the form control layout_form_control laid out last;
+    // < 0: its bottom margin edge
+    fc_baseline: f64 = -1.0
     edge_mru_a: BoxEdges
     edge_mru_a_id: u32
     edge_mru_b: BoxEdges
@@ -2230,32 +2235,23 @@ priv fn measure_node_intrinsic(
         return IntrinsicWidths { min_w: outer, max_w: outer }
     }
 
-    // Replaced HTML5 form controls intrinsic width
-    let fc_idx = packed_str_idx(";input;textarea;select;progress;meter;", tag)
-    if fc_idx >= 0 {
-        let w = match fc_idx {
-            0 => {
-                let t = std.text.ascii_lower_str(state.dom.node_get_attr(node_id, "type") ?? "text")
-                match packed_str_idx(";hidden;checkbox;radio;color;button;submit;reset;", t) {
-                    0 => 0.0
-                    1 | 2 => 10.0
-                    3 => 24.0
-                    4 | 5 | 6 => {
-                        let def_lbl = if t == "submit" { "Submit" } else if t == "reset" { "Reset" } else { "Button" }
-                        let lbl = state.dom.node_get_attr(node_id, "value") ?? def_lbl
-                        let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
-                        fonts.measure_text(fid, lbl, s.font_size, s.letter_spacing) + 16.0
-                    }
-                    _ => 130.0
-                }
-            }
-            2 => 110.0
-            3 => 120.0
-            4 => 100.0
-            _ => 150.0
+    // Form controls: their border box (layout_form_control); a percentage width makes the
+    // min-content contribution only the padding and border (CSS Sizing 3 §5.2.1, compressible)
+    if is_form_control_tag(tag) {
+        // (a percentage width counts as auto here: the max-content contribution is the
+        // control's own width)
+        let compressible = s.width.kind == LengthKind.Percent || s.max_width.kind == LengthKind.Percent
+        let bw = if compressible {
+            let kind = fc_kind(state.dom, node_id, tag)
+            let (icw, _) = fc_intrinsic_content(state, fonts, node_id, kind, s)
+            let iw = if s.width.kind == LengthKind.Percent || s.width.is_auto() { icw } else { to_content_w(s, s.width.resolve(0.0), pad, border) }
+            iw + h_chrome
+        } else {
+            let (bw0, _) = fc_border_box(state, fonts, node_id, 0.0, -1.0)
+            bw0
         }
-        let outer = w + h_chrome + h_margin
-        return IntrinsicWidths { min_w: outer, max_w: outer }
+        let outer = bw + h_margin
+        return IntrinsicWidths { min_w: if compressible { h_chrome + h_margin } else { outer }, max_w: outer }
     }
 
     // Replaced <img>
@@ -3169,54 +3165,1160 @@ priv fn layout_img_element(
 // ============================================================================
 // HTML5 Form Controls Print Layout (<input>, <textarea>, <select>, <progress>, <meter>)
 // ============================================================================
+//
+// The boxes, text and native look of Chrome's printed form controls (headless Chromium on
+// Linux, light colour scheme): Blink's intrinsic sizes (layout_box.cc DefaultIntrinsicContent*),
+// the UA style sheet's padding and borders (css.blood), and the ui::NativeThemeBase art
+// (PaintTextField, PaintButton, PaintCheckbox, PaintRadio, PaintMenuList, PaintSliderTrack,
+// PaintProgressBar) in CSS px. An author background, border or box-shadow, or `appearance:
+// none`, turns the native look off as in Blink (LayoutTheme::IsControlStyled): the control is then
+// painted with its CSS border and background. Controls Chrome draws with art of its own that is
+// not here (date pickers, file choosers, list boxes, scrolled text areas) warn
+// "unsupported HTML element: ..." so a caller can render the page with Chrome.
 
-priv fn make_form_svg_box(
+priv const FC_PX: f64 = 0.75
+
+// Colours of Chrome's light native controls (ui/color: kColorWebNativeControl*)
+priv fn fc_border_col() -> Color { Color.rgb(118u8, 118u8, 118u8) }
+priv fn fc_accent_col() -> Color { Color.rgb(0u8, 117u8, 255u8) }
+priv fn fc_fill_col() -> Color { Color.rgb(239u8, 239u8, 239u8) }
+priv fn fc_disabled_a(c: Color) -> Color { Color.rgba(c.r, c.g, c.b, 77u8) }
+
+priv fn fc_has(s: ComputedStyle, bits: u8) -> bool {
+    (s.ctrl_flags & bits) != 0u8
+}
+
+// Whether Chrome paints the control with its native theme: appearance auto and no author
+// background or border (or box-shadow, for text fields and menu lists).
+priv fn fc_native(s: ComputedStyle, shadow_counts: bool) -> bool {
+    let off = CTRL_APPEARANCE_NONE | CTRL_AUTHOR_BG | CTRL_AUTHOR_BORDER | (if shadow_counts { CTRL_AUTHOR_SHADOW } else { 0u8 })
+    !fc_has(s, off)
+}
+
+// The control's accent colour (accent-color, else Chrome's blue)
+priv fn fc_accent(s: ComputedStyle) -> Color {
+    if s.accent_rgba == 0u32 {
+        return fc_accent_col()
+    }
+    Color.rgb((s.accent_rgba >> 24).to_u8(), ((s.accent_rgba >> 16) & 255u32).to_u8(), ((s.accent_rgba >> 8) & 255u32).to_u8())
+}
+
+priv fn fc_lum_ch(v: u8) -> f64 {
+    let c = v.to_f64() / 255.0
+    if c <= 0.03928 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn fc_contrast(a: Color, b: Color) -> f64 {
+    let la = 0.2126 * fc_lum_ch(a.r) + 0.7152 * fc_lum_ch(a.g) + 0.0722 * fc_lum_ch(a.b)
+    let lb = 0.2126 * fc_lum_ch(b.r) + 0.7152 * fc_lum_ch(b.g) + 0.0722 * fc_lum_ch(b.b)
+    (std.f64.max(la, lb) + 0.05) / (std.f64.min(la, lb) + 0.05)
+}
+
+// Blink CalculateColorSchemeForAccentColor: an accent-color too close to the light control colour
+// `light` paints the control in the dark scheme.
+priv fn fc_dark_for_accent(s: ComputedStyle, light: Color, dark: Color) -> bool {
+    if s.accent_rgba == 0u32 {
+        return false
+    }
+    let acc = fc_accent(s)
+    let with_light = fc_contrast(acc, light)
+    with_light < 1.5 && with_light < fc_contrast(acc, dark)
+}
+
+// HTML: a form control is disabled by its own attribute or by a disabled <fieldset> it is in
+// (outside that fieldset's first <legend>).
+pub fn form_control_disabled(dom: DomTree, node_id: u32) -> bool {
+    if dom.node_has_attr(node_id, "disabled") {
+        return true
+    }
+    let child = node_id
+    let cur = dom.nodes[node_id.to_u64()].parent
+    let depth: u32 = 0
+    while cur != DOM_NONE && depth < 256u32 {
+        if dom.nodes[cur.to_u64()].kind == NodeKind.Element && dom.node_tag_is(cur, "fieldset") && dom.node_has_attr(cur, "disabled") {
+            // the fieldset's first <legend> child stays enabled
+            let first_legend = DOM_NONE
+            let c = dom.first_child(cur)
+            while c != DOM_NONE {
+                if dom.nodes[c.to_u64()].kind == NodeKind.Element && dom.node_tag_is(c, "legend") {
+                    first_legend = c
+                    break
+                }
+                c = dom.next_sibling(c)
+            }
+            if first_legend != child {
+                return true
+            }
+        }
+        child = cur
+        cur = dom.nodes[cur.to_u64()].parent
+        depth += 1u32
+    }
+    false
+}
+
+priv fn fc_fill(mut cmds: Vec<DrawCommand>, x: f64, y: f64, w: f64, h: f64, rad: f64, color: Color) -> () {
+    if w <= 0.0 || h <= 0.0 || color.is_transparent() {
+        return
+    }
+    let r = std.f64.min(rad, std.f64.min(w, h) * 0.5)
+    cmds.push(DrawCommand.FillRect {
+        rect: Rect { x: x * FC_PX, y: y * FC_PX, w: w * FC_PX, h: h * FC_PX }
+        radii: if r > 0.0 { CornerRadii.uniform(r * FC_PX) } else { CornerRadii.zero() }
+        color
+    })
+}
+
+// A stroke `lw` px wide centred on the rect (x, y, w, h), in px
+priv fn fc_stroke(mut cmds: Vec<DrawCommand>, x: f64, y: f64, w: f64, h: f64, rad: f64, lw: f64, color: Color) -> () {
+    if w <= 0.0 || h <= 0.0 || color.is_transparent() {
+        return
+    }
+    let r = std.f64.min(rad, std.f64.min(w, h) * 0.5)
+    cmds.push(DrawCommand.StrokeRect {
+        rect: Rect { x: x * FC_PX, y: y * FC_PX, w: w * FC_PX, h: h * FC_PX }
+        radii: CornerRadii.uniform(std.f64.max(0.0, r) * FC_PX)
+        color
+        width: lw * FC_PX
+        style: BorderStyle.Solid
+    })
+}
+
+priv fn fc_polyline(mut cmds: Vec<DrawCommand>, pts: [(f64, f64)], lw: f64, color: Color) -> () {
+    if pts.len() < 2u64 {
+        return
+    }
+    let p = VectorPath.empty()
+    let ops: Vec<PathOp> = []
+    for i in 0..pts.len() {
+        let (x, y) = pts[i]
+        if i == 0u64 {
+            ops.push(PathOp.MoveTo { x: x * FC_PX, y: y * FC_PX })
+        } else {
+            ops.push(PathOp.LineTo { x: x * FC_PX, y: y * FC_PX })
+        }
+    }
+    p.ops = ops
+    p.stroke_color = .Some(color)
+    p.stroke_width = lw * FC_PX
+    p.line_cap = LineCap.Butt
+    p.line_join = LineJoin.Miter
+    cmds.push(DrawCommand.DrawPath { path: move p })
+}
+
+// NativeThemeBase::PaintTextField (text fields, text areas, menu lists): a 2px-radius box inset
+// half a pixel, white, with a 1px #767676 border (Chrome prints it as a 75% hairline).
+priv fn fc_paint_text_field(mut cmds: Vec<DrawCommand>, w: f64, h: f64, disabled: bool) -> () {
+    if disabled {
+        fc_fill(mut cmds, 0.5, 0.5, w - 1.0, h - 1.0, 2.0, Color.rgba(169u8, 169u8, 169u8, 51u8))
+        fc_fill(mut cmds, 0.5, 0.5, w - 1.0, h - 1.0, 2.0, Color.rgba(255u8, 255u8, 255u8, 153u8))
+        fc_stroke(mut cmds, 0.5, 0.5, w - 1.0, h - 1.0, 2.0, 1.0, Color.rgba(118u8, 118u8, 118u8, 58u8))
+    } else {
+        fc_fill(mut cmds, 0.5, 0.5, w - 1.0, h - 1.0, 2.0, Color.white())
+        fc_stroke(mut cmds, 0.5, 0.5, w - 1.0, h - 1.0, 2.0, 1.0, Color.rgba(118u8, 118u8, 118u8, 191u8))
+    }
+}
+
+// NativeThemeBase::PaintButton
+priv fn fc_paint_button(mut cmds: Vec<DrawCommand>, w: f64, h: f64, disabled: bool) -> () {
+    if w < 5.0 || h < 5.0 {
+        fc_fill(mut cmds, 0.0, 0.0, w, h, 0.0, if disabled { fc_disabled_a(fc_fill_col()) } else { fc_fill_col() })
+        return
+    }
+    if disabled {
+        fc_fill(mut cmds, 0.5, 0.5, w - 1.0, h - 1.0, 2.0, Color.rgba(169u8, 169u8, 169u8, 51u8))
+        fc_fill(mut cmds, 0.5, 0.5, w - 1.0, h - 1.0, 2.0, fc_disabled_a(fc_fill_col()))
+        fc_stroke(mut cmds, 0.5, 0.5, w - 1.0, h - 1.0, 2.0, 1.0, fc_disabled_a(fc_border_col()))
+    } else {
+        fc_fill(mut cmds, 0.5, 0.5, w - 1.0, h - 1.0, 2.0, fc_fill_col())
+        fc_stroke(mut cmds, 0.5, 0.5, w - 1.0, h - 1.0, 2.0, 1.0, fc_border_col())
+    }
+}
+
+// NativeThemeBase::PaintCheckbox / PaintRadio in the box (0, 0, w, h) px
+priv fn fc_paint_check_radio(mut cmds: Vec<DrawCommand>, w: f64, h: f64, is_checkbox: bool, checked: bool, indeterminate: bool, disabled: bool, s: ComputedStyle) -> () {
+    let side = std.f64.min(w, h)
+    let x0 = (w - side) * 0.5
+    let y0 = (h - side) * 0.5
+    let dark = !disabled && fc_dark_for_accent(s, Color.white(), Color.rgb(59u8, 59u8, 59u8))
+    let accent = if disabled { fc_disabled_a(fc_border_col()) } else { fc_accent(s) }
+    let border = if disabled {
+        fc_disabled_a(fc_border_col())
+    } else if dark {
+        Color.rgb(133u8, 133u8, 133u8)
+    } else {
+        fc_border_col()
+    }
+    let bg = if disabled {
+        Color.rgba(255u8, 255u8, 255u8, 153u8)
+    } else if dark {
+        Color.rgb(59u8, 59u8, 59u8)
+    } else {
+        Color.white()
+    }
+    let on = checked || (is_checkbox && indeterminate)
+    let border_c = if checked { accent } else { border }
+    if side <= 2.0 {
+        fc_fill(mut cmds, x0, y0, side, side, 0.0, border_c)
+        return
+    }
+    let rad = if is_checkbox { 2.0 } else { std.f64.max(w, h) * 0.5 }
+    if disabled {
+        fc_fill(mut cmds, x0 + 0.2, y0 + 0.2, side - 0.4, side - 0.4, rad, Color.rgba(169u8, 169u8, 169u8, 51u8))
+    }
+    fc_fill(mut cmds, x0 + 0.2, y0 + 0.2, side - 0.4, side - 0.4, rad, bg)
+    if !is_checkbox || !on {
+        fc_stroke(mut cmds, x0 + 0.5, y0 + 0.5, side - 1.0, side - 1.0, rad, 1.0, border_c)
+    }
+    if is_checkbox {
+        if on {
+            fc_fill(mut cmds, x0, y0, side, side, rad, accent)
+        }
+        if indeterminate {
+            let ix = 2.5 * side / 13.0
+            let iy = 5.5 * side / 13.0
+            fc_fill(mut cmds, x0 + ix, y0 + iy, side - 2.0 * ix, side - 2.0 * iy, rad, bg)
+        } else if checked {
+            let pts: Vec<(f64, f64)> = [
+                (x0 + side * 0.2, y0 + side * 0.5),
+                (x0 + side * 0.4, y0 + side * 0.7),
+                (x0 + side - side * 0.2, y0 + side * 0.2),
+            ]
+            fc_polyline(mut cmds, pts.view_of(), side * 0.16, bg)
+        }
+    } else if checked {
+        fc_fill(mut cmds, x0 + side * 0.2, y0 + side * 0.2, side * 0.6, side * 0.6, rad, accent)
+    }
+}
+
+// The commands drawn in a control's border box (px), moved to its content box, where the painter
+// draws a box's commands.
+priv fn fc_attach_art(mut state: LayoutState, mut b: LayoutBox, cx: f64, cy: f64, move cmds: Vec<DrawCommand>) -> () {
+    if cmds.is_empty() {
+        return
+    }
+    let all: Vec<DrawCommand> = [DrawCommand.Transform { matrix: Matrix2D.translate(-cx, -cy) }]
+    for c in move cmds {
+        all.push(move c)
+    }
+    let eidx = box_extra_ensure(mut b, mut state.extras)
+    state.extras[eidx].svg_commands = move all
+}
+
+// The style a native control paints with: no CSS border or background (the art replaces them;
+// the border widths stay in the box edges).
+priv fn fc_style_native(mut state: LayoutState, sid: u32, clip: bool) -> u32 {
+    let st = state.styled.pool.get(sid)
+    st.border_top = BorderSide.none()
+    st.border_right = BorderSide.none()
+    st.border_bottom = BorderSide.none()
+    st.border_left = BorderSide.none()
+    st.background_color = Color.transparent()
+    if clip {
+        st.overflow = Overflow.Hidden
+    }
+    state.styled.pool.intern(move st)
+}
+
+priv fn fc_style_clip(mut state: LayoutState, sid: u32) -> u32 {
+    let st = state.styled.pool.get(sid)
+    if st.overflow == Overflow.Hidden {
+        return sid
+    }
+    st.overflow = Overflow.Hidden
+    state.styled.pool.intern(move st)
+}
+
+// A child box clipping a control's text runs to `clip` (pt, in the control's coordinates): Chrome
+// clips a field's text at its inner editor (the content box) and a menu list's at its inner box.
+priv fn fc_clip_child(mut state: LayoutState, s: ComputedStyle, clip: Rect, r_start: u32, r_len: u16) -> LayoutBox {
+    let st = ComputedStyle.default()
+    st.overflow = Overflow.Hidden
+    st.visibility = s.visibility
+    st.color = s.color
+    let csid = state.styled.pool.intern(move st)
+    let eid = intern_edges_fast(mut state, BoxEdges { margin: EdgeValues.zero(), padding: EdgeValues.zero(), border: EdgeValues.zero() })
+    make_layout_box(BoxKind.InlineBlock, clip, csid, eid, r_start, r_len, [])
+}
+
+priv fn fc_round_px(v_pt: f64) -> f64 {
+    std.f64.floor(v_pt / FC_PX + 0.5)
+}
+
+// Border-box size (pt) of a control whose content box is cw x ch by default: CSS width / height
+// (with box-sizing and min / max) override them.
+priv fn fc_box_size(s: ComputedStyle, pad: EdgeValues, border: EdgeValues, avail_w: f64, avail_h: f64, cw: f64, ch: f64) -> (f64, f64) {
+    let hx = pad.left + pad.right + border.left + border.right
+    let vx = pad.top + pad.bottom + border.top + border.bottom
+    let w = if s.width.resolve_opt(avail_w) is .Some(v) { to_content_w(s, v, pad, border) } else { cw }
+    let h = if s.height.resolve_opt(avail_h) is .Some(v) { to_content_h(s, v, pad, border) } else { ch }
+    let w2 = clamp_content_width(s, w, avail_w, pad, border)
+    let h2 = h
+    if s.max_height.resolve_opt(avail_h) is .Some(mx) { h2 = std.f64.min(h2, to_content_h(s, mx, pad, border)) }
+    if s.min_height.resolve_opt(avail_h) is .Some(mn) { h2 = std.f64.max(h2, to_content_h(s, mn, pad, border)) }
+    (w2 + hx, std.f64.max(0.0, h2) + vx)
+}
+
+// Blink layout_text_control::GetAvgCharWidth and MaxCharWidth (px); max is 0 when the font's
+// average is not usable (then '0' is the width).
+priv fn fc_char_widths(fonts: FontRegistry, font_id: u32, font_size: f64) -> (f64, f64) {
+    let zero_w = fonts.measure_text(font_id, "0", font_size, 0.0) / FC_PX
+    let avg = fonts.avg_char_width_px(font_id, font_size)
+    if avg <= 0.0 || avg > zero_w * 1.7 {
+        return (zero_w, 0.0)
+    }
+    (std.f64.max(avg, std.f64.floor(avg + 0.5)), fonts.max_char_width_px(font_id, font_size))
+}
+
+@derive(Copy)
+priv enum FcKind {
+    Hidden
+    Text
+    Checkbox
+    Radio
+    Range
+    Color
+    Button
+    Unsupported
+    TextArea
+    Select
+    Progress
+    Meter
+}
+
+priv fn fc_input_type(dom: DomTree, node_id: u32) -> str {
+    std.text.ascii_lower_str((dom.node_get_attr(node_id, "type") ?? "text").trim())
+}
+
+priv fn fc_kind(dom: DomTree, node_id: u32, tag: str) -> FcKind {
+    match packed_str_idx(";input;textarea;select;progress;meter;", tag) {
+        0 => {
+            let t = fc_input_type(dom, node_id)
+            match packed_str_idx(";hidden;checkbox;radio;range;color;button;submit;reset;date;time;datetime-local;month;week;file;image;", t) {
+                0 => FcKind.Hidden
+                1 => FcKind.Checkbox
+                2 => FcKind.Radio
+                3 => FcKind.Range
+                4 => FcKind.Color
+                5 | 6 | 7 => FcKind.Button
+                8 | 9 | 10 | 11 | 12 | 13 | 14 => FcKind.Unsupported
+                _ => FcKind.Text
+            }
+        }
+        1 => FcKind.TextArea
+        2 => FcKind.Select
+        3 => FcKind.Progress
+        _ => FcKind.Meter
+    }
+}
+
+// The text an <input> button shows: its value, else the default label
+priv fn fc_button_label(dom: DomTree, node_id: u32) -> str {
+    if dom.node_get_attr(node_id, "value") is .Some(v) {
+        return fc_no_breaks(v, " ")
+    }
+    let t = fc_input_type(dom, node_id)
+    if t == "submit" { "Submit" } else if t == "reset" { "Reset" } else { "" }
+}
+
+// The characters a number field is sized for (Blink NumberInputType::SizeShouldIncludeDecoration):
+// the most whole digits of min, max and step plus their most decimals (one more for a negative
+// min); 0 when min or max is missing or step is "any" (then it is 20 characters wide).
+priv fn fc_number_field_chars(dom: DomTree, node_id: u32) -> u32 {
+    let step_raw = std.text.ascii_lower_str((dom.node_get_attr(node_id, "step") ?? "").trim())
+    if step_raw == "any" {
+        return 0u32
+    }
+    let .Some(mn) = parse_attr_f64_opt(dom, node_id, "min") else { return 0u32 }
+    let .Some(mx) = parse_attr_f64_opt(dom, node_id, "max") else { return 0u32 }
+    let mn_s = (dom.node_get_attr(node_id, "min") ?? "").trim()
+    let mx_s = (dom.node_get_attr(node_id, "max") ?? "").trim()
+    let st_s = if parse_attr_f64_opt(dom, node_id, "step") is .Some(_) { step_raw } else { "1" }
+    let (mn_w, mn_d) = fc_decimal_digits(mn_s)
+    let (mx_w, mx_d) = fc_decimal_digits(mx_s)
+    let (st_w, st_d) = fc_decimal_digits(st_s)
+    let n = std.num.max(std.num.max(mn_w, mx_w), st_w) + std.num.max(std.num.max(mn_d, mx_d), st_d)
+    let _ = mx
+    if mn < 0.0 { n + 1u32 } else { n }
+}
+
+// Whole and decimal digits of a number as written (leading sign and zeros of the whole part
+// dropped; at least one whole digit)
+priv fn fc_decimal_digits(t: str) -> (u32, u32) {
+    let whole: u32 = 0u32
+    let dec: u32 = 0u32
+    let in_dec = false
+    let lead = true
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '.' {
+            in_dec = true
+        } else if c >= '0' && c <= '9' {
+            if in_dec {
+                dec += 1u32
+            } else if c != '0' || !lead {
+                whole += 1u32
+                lead = false
+            }
+        } else if c == 'e' || c == 'E' {
+            break
+        }
+    }
+    (std.num.max(whole, 1u32), dec)
+}
+
+// The value a text <input> shows (HTML value sanitization: no line breaks; a number field only
+// shows a valid number)
+priv fn fc_text_value(dom: DomTree, node_id: u32) -> str {
+    let raw = dom.node_get_attr(node_id, "value") ?? ""
+    let v = fc_no_breaks(raw, "")
+    let t = fc_input_type(dom, node_id)
+    if t == "number" {
+        if parse_attr_f64_opt(dom, node_id, "value") is .Some(_) {
+            return v.trim()
+        }
+        return ""
+    }
+    if t == "email" || t == "url" {
+        return v.trim()
+    }
+    v
+}
+
+// <select>: the option labels in order (inside an <optgroup> they are indented by four spaces for
+// the box width, Blink TextIndentedToRespectGroupLabel) and the index of the one shown.
+priv fn fc_select_options(dom: DomTree, node_id: u32) -> (Vec<str>, Vec<bool>, i64) {
+    let labels: Vec<str> = []
+    let in_group: Vec<bool> = []
+    let selected: i64 = -1
+    let first_enabled: i64 = -1
+    let c = dom.first_child(node_id)
+    while c != DOM_NONE {
+        let cur = c
+        c = dom.next_sibling(c)
+        if dom.nodes[cur.to_u64()].kind != NodeKind.Element { continue }
+        if dom.node_tag_is(cur, "option") {
+            if dom.node_has_attr(cur, "selected") { selected = labels.len().to_i64() }
+            if first_enabled < 0 && !dom.node_has_attr(cur, "disabled") { first_enabled = labels.len().to_i64() }
+            labels.push(fc_option_label(dom, cur))
+            in_group.push(false)
+        } else if dom.node_tag_is(cur, "optgroup") {
+            let g = dom.first_child(cur)
+            while g != DOM_NONE {
+                if dom.nodes[g.to_u64()].kind == NodeKind.Element && dom.node_tag_is(g, "option") {
+                    if dom.node_has_attr(g, "selected") { selected = labels.len().to_i64() }
+                    if first_enabled < 0 && !dom.node_has_attr(g, "disabled") && !dom.node_has_attr(cur, "disabled") { first_enabled = labels.len().to_i64() }
+                    labels.push(fc_option_label(dom, g))
+                    in_group.push(true)
+                }
+                g = dom.next_sibling(g)
+            }
+        }
+    }
+    let shown = if selected >= 0 { selected } else { first_enabled }
+    (labels, in_group, shown)
+}
+
+// An <option>'s label: its label attribute, else its text with white space collapsed
+priv fn fc_option_label(dom: DomTree, node_id: u32) -> str {
+    if dom.node_get_attr(node_id, "label") is .Some(l) {
+        if !l.is_empty() { return l }
+    }
+    let raw = dom_text_content(dom, node_id)
+    let out: Vec<u32> = []
+    let pending_space = false
+    for cp in decode_utf8_codepoints(raw) {
+        if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 12u32 {
+            pending_space = !out.is_empty()
+        } else {
+            if pending_space { out.push(32u32) }
+            pending_space = false
+            out.push(cp)
+        }
+    }
+    encode_utf8_codepoints(out)
+}
+
+// `s` with each line break (CR LF, LF or CR) replaced by a space (`sep` not empty) or dropped
+priv fn fc_no_breaks(s: str, sep: str) -> str {
+    if !s.contains("\n") && !s.contains("\r") {
+        return s.clone()
+    }
+    let out: Vec<u32> = []
+    let cps = decode_utf8_codepoints(s)
+    let i: u64 = 0
+    while i < cps.len() {
+        let cp = cps[i]
+        if cp == 13u32 || cp == 10u32 {
+            if cp == 13u32 && i + 1 < cps.len() && cps[i + 1] == 10u32 { i += 1 }
+            if !sep.is_empty() { out.push(32u32) }
+        } else {
+            out.push(cp)
+        }
+        i += 1
+    }
+    encode_utf8_codepoints(out)
+}
+
+// The intrinsic content-box size (pt) of a control (Blink DefaultIntrinsicContentInlineSize /
+// BlockSize; for controls without one, what their inside gives).
+priv fn fc_intrinsic_content(state: LayoutState, fonts: FontRegistry, node_id: u32, kind: FcKind, s: ComputedStyle) -> (f64, f64) {
+    let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+    let fs = if s.font_size > 0.0 { s.font_size } else { 10.0 }
+    let none = fc_has(s, CTRL_APPEARANCE_NONE)
+    match kind {
+        FcKind.Hidden => (0.0, 0.0)
+        FcKind.Text | FcKind.Unsupported => {
+            let (cw, maxw) = fc_char_widths(fonts, font_id, fs)
+            let is_number = fc_input_type(state.dom, node_id) == "number"
+            // a number field ignores `size` (Blink NumberInputType::SizeShouldIncludeDecoration):
+            // its width comes from the digits of min / max / step when both bounds are given
+            let digits = if is_number { fc_number_field_chars(state.dom, node_id) } else { 0u32 }
+            let factor = if is_number {
+                if digits > 0u32 { digits.to_f64() } else { 20.0 }
+            } else {
+                parse_attr_u32(state.dom, node_id, "size", 20u32).to_f64()
+            }
+            let r = cw * factor
+            if maxw > cw { r = r + maxw - cw }
+            // ... plus the spin button's width
+            let spin = if digits > 0u32 { 15.0 } else { 0.0 }
+            ((std.f64.ceil(r - 1.0e-6) + spin) * FC_PX, resolve_line_height_for_font(fonts, font_id, s))
+        }
+        FcKind.Checkbox | FcKind.Radio => {
+            // Blink LayoutTheme::AdjustCheckboxStyle: an auto width / height is a 13px one (box-sizing
+            // applies to it)
+            if none {
+                (0.0, 0.0)
+            } else {
+                let pad = resolve_padding(s, 0.0)
+                let border = resolve_border(s)
+                (to_content_w(s, 13.0 * FC_PX, pad, border), to_content_h(s, 13.0 * FC_PX, pad, border))
+            }
+        }
+        FcKind.Range => (129.0 * FC_PX, 16.0 * FC_PX)
+        FcKind.Color => (44.0 * FC_PX, 23.0 * FC_PX)
+        FcKind.Button => {
+            let lbl = fc_button_label(state.dom, node_id)
+            (fonts.measure_text(font_id, lbl, fs, s.letter_spacing), resolve_line_height_for_font(fonts, font_id, s))
+        }
+        FcKind.TextArea => {
+            let (cw, _) = fc_char_widths(fonts, font_id, fs)
+            let cols = parse_attr_u32(state.dom, node_id, "cols", 20u32)
+            let rows = parse_attr_u32(state.dom, node_id, "rows", 2u32)
+            let sb = if s.overflow == Overflow.Hidden { 0.0 } else { 15.0 }
+            let lh = resolve_line_height_for_font(fonts, font_id, s)
+            ((std.f64.ceil(cw * cols.to_f64() - 1.0e-6) + sb) * FC_PX, lh * rows.to_f64())
+        }
+        FcKind.Select => {
+            let (labels, in_group, _) = fc_select_options(state.dom, node_id)
+            let maxw = 0.0
+            for i in 0..labels.len() {
+                let t = if in_group[i] { "    ${labels[i]}" } else { labels[i].clone() }
+                maxw = std.f64.max(maxw, fonts.measure_text(font_id, t, fs, s.letter_spacing))
+            }
+            let w_px = std.f64.ceil(maxw / FC_PX - 1.0e-6) + (if none { 0.0 } else { 20.0 })
+            let h = if none {
+                resolve_line_height_for_font(fonts, font_id, s)
+            } else {
+                fonts.ascent_pt(font_id, fs) - fonts.descent_pt(font_id, fs) + 2.0 * FC_PX
+            }
+            (w_px * FC_PX, h)
+        }
+        FcKind.Progress | FcKind.Meter => (0.0, 0.0)
+    }
+}
+
+// Border-box size (pt) of a form control in a box `avail_w` wide
+priv fn fc_border_box(state: LayoutState, fonts: FontRegistry, node_id: u32, avail_w: f64, avail_h: f64) -> (f64, f64) {
+    let tag = state.dom.node_tag(node_id)
+    let kind = fc_kind(state.dom, node_id, tag)
+    let sid = state.styled.node_style_id(node_id)
+    let s = state.styled.pool.styles[sid.to_u64()]
+    let pad = resolve_padding(s, avail_w)
+    let border = resolve_border(s)
+    let (cw, ch) = fc_intrinsic_content(state, fonts, node_id, kind, s)
+    fc_box_size(s, pad, border, avail_w, avail_h, cw, ch)
+}
+
+priv fn fc_warn(mut state: LayoutState, what: str) -> () {
+    push_warning_once(mut state, "unsupported HTML element: $what")
+}
+
+// y (pt, from the content-box top) of the baseline of a line `line_h` tall centred in a content
+// box `content_h` tall (-internal-align-content-block: center)
+priv fn fc_centered_baseline(fonts: FontRegistry, font_id: u32, line_h: f64, asc: f64, desc: f64, content_h: f64) -> f64 {
+    let (asc_lead, _) = blink_leading_space(fonts.is_truetype(font_id), line_h, asc, desc)
+    (content_h - line_h) * 0.5 + asc_lead + asc
+}
+
+priv fn fc_text_x(s: ComputedStyle, avail: f64, text_w: f64) -> f64 {
+    match resolve_text_align(s.text_align, s.direction == Direction.Rtl) {
+        TextAlign.Right => avail - text_w
+        TextAlign.Center => (avail - text_w) * 0.5
+        _ => 0.0
+    }
+}
+
+priv fn layout_form_control(
     mut state: LayoutState,
+    mut fonts: FontRegistry,
     node_id: u32,
-    sid: u32,
-    margin: EdgeValues,
-    w: f64,
-    h: f64,
-    move cmds: Vec<DrawCommand>,
+    avail_w: f64,
+    avail_h: f64,
     inherited_href: str,
 ) -> LayoutBox {
-    let eid = state.edges.intern(BoxEdges { margin, padding: EdgeValues.zero(), border: EdgeValues.zero() })
-    let b = make_layout_box(BoxKind.Svg, Rect { x: 0.0, y: 0.0, w, h }, sid, eid, 0u32, 0u16, [])
-    let eidx = box_extra_ensure(mut b, mut state.extras)
-    state.extras[eidx].svg_commands = move cmds
-    attach_node_metadata(mut state, mut b, node_id, inherited_href)
+    layout_form_control_sized(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, .None, .None)
+}
+
+// A form control whose border box a flex or grid container sizes (`forced_w` / `forced_h`, pt):
+// flexed or stretched controls lay out their text and art in that box (a stretched checkbox or
+// radio draws its square centred in it, NativeThemeBase::PaintCheckboxRadioCommon).
+priv fn layout_form_control_sized(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    avail_w: f64,
+    avail_h: f64,
+    inherited_href: str,
+    forced_w: Option<f64>,
+    forced_h: Option<f64>,
+) -> LayoutBox {
+    let tag = state.dom.node_tag(node_id)
+    let kind = fc_kind(state.dom, node_id, tag)
+    let sid = state.styled.node_style_id(node_id)
+    let s = state.styled.pool.styles[sid.to_u64()].clone()
+    let pad = resolve_padding(s, avail_w)
+    let border = resolve_border(s)
+    let margin = resolve_margin(s, avail_w)
+    let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+    let fs = if s.font_size > 0.0 { s.font_size } else { 10.0 }
+    let asc = fonts.ascent_pt(font_id, fs)
+    let desc = -fonts.descent_pt(font_id, fs)
+    let disabled = form_control_disabled(state.dom, node_id)
+    let (icw, ich) = fc_intrinsic_content(state, fonts, node_id, kind, s)
+    let (bw_n, bh_n) = fc_box_size(s, pad, border, avail_w, avail_h, icw, ich)
+    let bw0 = if forced_w is .Some(fw) { std.f64.max(fw, pad.left + pad.right + border.left + border.right) } else { bw_n }
+    let bh0 = if forced_h is .Some(fh) { std.f64.max(fh, pad.top + pad.bottom + border.top + border.bottom) } else { bh_n }
+    // Blink paints the art in the pixel-snapped box
+    let bw = fc_round_px(bw0) * FC_PX
+    let bh = fc_round_px(bh0) * FC_PX
+    let w_px = bw / FC_PX
+    let h_px = bh / FC_PX
+    let cx = border.left + pad.left
+    let cy = border.top + pad.top
+    let content_w = std.f64.max(0.0, bw0 - pad.left - pad.right - border.left - border.right)
+    let content_h = std.f64.max(0.0, bh0 - pad.top - pad.bottom - border.top - border.bottom)
+    let none = fc_has(s, CTRL_APPEARANCE_NONE)
+    // Under color-scheme: dark Chrome draws the dark native theme and the UA sheet's Field /
+    // ButtonFace colours flip; the art and UA colours here are the light ones.
+    if s.dark_scheme && !(kind is FcKind.Hidden) {
+        push_warning_once(mut state, "unsupported CSS value: color-scheme: dark on a form control")
+    }
+    // baseline from the border-box top; < 0: the bottom margin edge
+    state.fc_baseline = -1.0
+    match kind {
+        FcKind.Hidden => {
+            let b = empty_box_sid(BoxKind.InlineBlock, sid)
+            attach_node_metadata(mut state, mut b, node_id, inherited_href)
+            return b
+        }
+        FcKind.Checkbox | FcKind.Radio => {
+            let is_chk = match kind { FcKind.Checkbox => true, _ => false }
+            if none {
+                return make_form_inline_box(mut state, node_id, sid, margin, pad, border, bw0, bh0, 0u32, 0u16, inherited_href)
+            }
+            let cmds: Vec<DrawCommand> = []
+            let checked = state.dom.node_has_attr(node_id, "checked")
+            fc_paint_check_radio(mut cmds, w_px, h_px, is_chk, checked, false, disabled, s)
+            let nsid = fc_style_native(mut state, sid, false)
+            let b = make_form_inline_box(mut state, node_id, nsid, margin, pad, border, bw0, bh0, 0u32, 0u16, inherited_href)
+            fc_attach_art(mut state, mut b, cx, cy, move cmds)
+            state.fc_baseline = bh0
+            return b
+        }
+        FcKind.Range => {
+            let cmds: Vec<DrawCommand> = []
+            if !none {
+                let mn = parse_attr_f64_opt(state.dom, node_id, "min") ?? 0.0
+                let mx0 = parse_attr_f64_opt(state.dom, node_id, "max") ?? 100.0
+                let mx = if mx0 < mn { mn } else { mx0 }
+                let v0 = parse_attr_f64_opt(state.dom, node_id, "value") ?? (mn + (mx - mn) * 0.5)
+                let step = parse_attr_f64_opt(state.dom, node_id, "step") ?? 1.0
+                let v1 = std.f64.clamp(v0, mn, mx)
+                let v = if step > 0.0 { std.f64.clamp(mn + std.f64.floor((v1 - mn) / step + 0.5) * step, mn, mx) } else { v1 }
+                let ratio = if mx > mn { (v - mn) / (mx - mn) } else { 0.0 }
+                let tw = content_w / FC_PX
+                let tx = cx / FC_PX
+                let ty = cy / FC_PX
+                let th = content_h / FC_PX
+                let thumb_x = std.f64.floor(ratio * std.f64.max(0.0, tw - 16.0) + 0.5)
+                let mid = ty + th * 0.5
+                let top = std.f64.max(ty, mid - 4.0)
+                let bot = std.f64.min(ty + th, mid + 4.0)
+                let trk_x = tx + 1.0
+                let trk_w = tw - 2.0
+                let acc = if disabled { Color.rgb(203u8, 203u8, 203u8) } else { fc_accent(s) }
+                fc_fill(mut cmds, trk_x, top, trk_w, bot - top, 40.0, if disabled { fc_disabled_a(fc_fill_col()) } else { fc_fill_col() })
+                let val_w = std.f64.min(trk_w, thumb_x + 8.0 - 1.0)
+                cmds.push(DrawCommand.SaveState)
+                cmds.push(DrawCommand.ClipRect { rect: Rect { x: tx * FC_PX, y: top * FC_PX, w: std.f64.max(0.0, val_w + 1.0) * FC_PX, h: (bot - top) * FC_PX }, radii: CornerRadii.zero() })
+                fc_fill(mut cmds, trk_x, top, trk_w, bot - top, 40.0, acc)
+                cmds.push(DrawCommand.RestoreState)
+                fc_stroke(mut cmds, trk_x + 0.5, top + 0.5, trk_w - 1.0, bot - top - 1.0, 40.0, 1.0, if disabled { fc_disabled_a(fc_border_col()) } else { Color.rgba(118u8, 118u8, 118u8, 128u8) })
+                let thy = ty + std.f64.floor((th - 16.0) * 0.5 + 0.5)
+                fc_fill(mut cmds, tx + thumb_x + 0.5, thy + 0.5, 15.0, 15.0, 7.5, acc)
+            }
+            let nsid = fc_style_native(mut state, sid, false)
+            let b = make_form_inline_box(mut state, node_id, if none { sid } else { nsid }, margin, pad, border, bw0, bh0, 0u32, 0u16, inherited_href)
+            fc_attach_art(mut state, mut b, cx, cy, move cmds)
+            state.fc_baseline = bh0
+            return b
+        }
+        FcKind.Color => {
+            let native = !none && fc_native(s, false)
+            let cmds: Vec<DrawCommand> = []
+            if native {
+                fc_paint_button(mut cmds, w_px, h_px, disabled)
+            }
+            let swatch = if state.dom.node_get_attr(node_id, "value") is .Some(v) {
+                let tv = v.trim()
+                if tv.len() == 7u64 && tv.starts_with("#") { parse_color(tv) ?? Color.black() } else { Color.black() }
+            } else { Color.black() }
+            let sx = (cx / FC_PX) + 2.0
+            let sy = (cy / FC_PX) + 4.0
+            let sw = content_w / FC_PX - 4.0
+            let sh = content_h / FC_PX - 8.0
+            fc_fill(mut cmds, sx, sy, sw, sh, 0.0, if disabled { Color.rgba(swatch.r, swatch.g, swatch.b, 77u8) } else { swatch })
+            fc_stroke(mut cmds, sx + 0.5, sy + 0.5, sw - 1.0, sh - 1.0, 0.0, 1.0, if disabled { Color.rgba(119u8, 119u8, 119u8, 77u8) } else { Color.rgb(119u8, 119u8, 119u8) })
+            let usid = if native { fc_style_native(mut state, sid, false) } else { sid }
+            let b = make_form_inline_box(mut state, node_id, usid, margin, pad, border, bw0, bh0, 0u32, 0u16, inherited_href)
+            fc_attach_art(mut state, mut b, cx, cy, move cmds)
+            state.fc_baseline = cy + 4.0 * FC_PX + std.f64.max(0.0, sh) * FC_PX
+            return b
+        }
+        FcKind.Button => {
+            let lbl = fc_button_label(state.dom, node_id)
+            let lh = resolve_line_height_for_font(fonts, font_id, s)
+            let tw = fonts.measure_text(font_id, lbl, fs, s.letter_spacing)
+            let native = !none && fc_native(s, false)
+            let cmds: Vec<DrawCommand> = []
+            if native {
+                fc_paint_button(mut cmds, w_px, h_px, disabled)
+            }
+            let usid = if native { fc_style_native(mut state, sid, true) } else { fc_style_clip(mut state, sid) }
+            let base = cy + fc_centered_baseline(fonts, font_id, lh, asc, desc, content_h)
+            let r_start: u32 = 0u32
+            let r_len: u16 = 0u16
+            if !lbl.is_empty() {
+                r_start = fonts.shape_run_into(mut state.runs, font_id, lbl, fs, text_run_color(s), cx + fc_text_x(s, content_w, tw), base, s.letter_spacing, 0.0, true)
+                r_len = 1u16
+            }
+            let b = make_form_inline_box(mut state, node_id, usid, margin, pad, border, bw0, bh0, r_start, r_len, inherited_href)
+            fc_attach_art(mut state, mut b, cx, cy, move cmds)
+            state.fc_baseline = base
+            return b
+        }
+        FcKind.Unsupported => {
+            let t = fc_input_type(state.dom, node_id)
+            fc_warn(mut state, "<input type=$t>")
+            return fc_text_box(mut state, mut fonts, node_id, sid, s, font_id, fs, asc, desc, disabled, pad, border, margin, bw0, bh0, w_px, h_px, content_w, content_h, inherited_href)
+        }
+        FcKind.Text => {
+            return fc_text_box(mut state, mut fonts, node_id, sid, s, font_id, fs, asc, desc, disabled, pad, border, margin, bw0, bh0, w_px, h_px, content_w, content_h, inherited_href)
+        }
+        FcKind.TextArea => {
+            return fc_textarea_box(mut state, mut fonts, node_id, sid, s, font_id, fs, asc, desc, disabled, pad, border, margin, bw0, bh0, w_px, h_px, content_w, content_h, inherited_href)
+        }
+        FcKind.Select => {
+            return fc_select_box(mut state, mut fonts, node_id, sid, s, font_id, fs, asc, desc, disabled, pad, border, margin, bw0, bh0, w_px, h_px, content_w, content_h, inherited_href)
+        }
+        FcKind.Progress => {
+            let cmds: Vec<DrawCommand> = []
+            if none || !fc_native(s, false) {
+                fc_warn(mut state, "<progress> with author styles")
+            } else {
+                // NativeThemeBase::PaintProgressBar: a track half the box tall, centred
+                let thick = h_px * 0.5
+                let top = (h_px - thick) * 0.5
+                fc_fill(mut cmds, 0.0, top, w_px, thick, 40.0, fc_fill_col())
+                let acc = fc_accent(s)
+                if parse_attr_f64_opt(state.dom, node_id, "value") is .Some(v0) {
+                    let mx = parse_attr_f64_opt(state.dom, node_id, "max") ?? 1.0
+                    let mxv = if mx > 0.0 { mx } else { 1.0 }
+                    let ratio = std.f64.clamp(v0 / mxv, 0.0, 1.0)
+                    let vw0 = std.f64.floor(ratio * w_px + 1.0e-9)
+                    let vw = if vw0 > 0.0 { std.f64.max(vw0, 2.0) } else { 0.0 }
+                    if vw > 0.0 {
+                        cmds.push(DrawCommand.SaveState)
+                        cmds.push(DrawCommand.ClipRect { rect: Rect { x: 0.0, y: top * FC_PX, w: bw, h: thick * FC_PX }, radii: CornerRadii.uniform(std.f64.min(40.0, thick * 0.5) * FC_PX) })
+                        fc_fill(mut cmds, 0.0, top, vw, thick, 0.0, acc)
+                        cmds.push(DrawCommand.RestoreState)
+                    }
+                } else {
+                    // indeterminate: its animation's first frame
+                    fc_fill(mut cmds, 1.0, top, std.f64.floor(w_px * 0.2), thick, 40.0, acc)
+                }
+                fc_stroke(mut cmds, 0.5, top + 0.5, w_px - 1.0, thick - 1.0, 40.0, 1.0, Color.rgba(118u8, 118u8, 118u8, 128u8))
+            }
+            let usid = fc_style_native(mut state, sid, false)
+            let b = make_form_inline_box(mut state, node_id, usid, margin, pad, border, bw0, bh0, 0u32, 0u16, inherited_href)
+            fc_attach_art(mut state, mut b, cx, cy, move cmds)
+            return b
+        }
+        FcKind.Meter => {
+            let cmds: Vec<DrawCommand> = []
+            if none || !fc_native(s, false) {
+                fc_warn(mut state, "<meter> with author styles")
+            } else {
+                // The meter's shadow tree: a bar half the box tall (grid rows 1fr 2fr 1fr) with a
+                // 1px rgba(118,118,118,.3) border and 20px radius on #efefef, and the value bar
+                // in the colour of its region (HTMLMeterElement::GetGaugeRegion)
+                let mn = parse_attr_f64_opt(state.dom, node_id, "min") ?? 0.0
+                let mx0 = parse_attr_f64_opt(state.dom, node_id, "max") ?? 1.0
+                let mx = std.f64.max(mn, mx0)
+                let v = std.f64.clamp(parse_attr_f64_opt(state.dom, node_id, "value") ?? 0.0, mn, mx)
+                let low = std.f64.clamp(parse_attr_f64_opt(state.dom, node_id, "low") ?? mn, mn, mx)
+                let high = std.f64.clamp(parse_attr_f64_opt(state.dom, node_id, "high") ?? mx, low, mx)
+                let opt = std.f64.clamp(parse_attr_f64_opt(state.dom, node_id, "optimum") ?? ((mn + mx) * 0.5), mn, mx)
+                // 0: optimum, 1: suboptimum, 2: even less good
+                let gauge: u32 = if opt < low {
+                    if v <= low { 0u32 } else if v <= high { 1u32 } else { 2u32 }
+                } else if high < opt {
+                    if high <= v { 0u32 } else if low <= v { 1u32 } else { 2u32 }
+                } else if low <= v && v <= high { 0u32 } else { 1u32 }
+                let col = match gauge {
+                    0 => Color.rgb(16u8, 124u8, 16u8)
+                    1 => Color.rgb(255u8, 185u8, 0u8)
+                    _ => Color.rgb(216u8, 59u8, 1u8)
+                }
+                let bar_h = h_px * 0.5
+                let bar_y = h_px * 0.25
+                let rad = std.f64.min(20.0, std.f64.min(w_px, bar_h) * 0.5)
+                fc_fill(mut cmds, 0.0, bar_y, w_px, bar_h, rad, fc_fill_col())
+                let ratio = if mx > mn { (v - mn) / (mx - mn) } else { 0.0 }
+                let iw = std.f64.max(0.0, w_px - 2.0)
+                let ih = std.f64.max(0.0, bar_h - 2.0)
+                if ratio > 0.0 && ih > 0.0 {
+                    cmds.push(DrawCommand.SaveState)
+                    cmds.push(DrawCommand.ClipRect { rect: Rect { x: 1.0 * FC_PX, y: (bar_y + 1.0) * FC_PX, w: iw * FC_PX, h: ih * FC_PX }, radii: CornerRadii.uniform(std.f64.max(0.0, std.f64.min(rad - 1.0, ih * 0.5)) * FC_PX) })
+                    fc_fill(mut cmds, 1.0, bar_y + 1.0, iw * ratio, ih, 0.0, col)
+                    cmds.push(DrawCommand.RestoreState)
+                }
+                fc_stroke(mut cmds, 0.5, bar_y + 0.5, w_px - 1.0, bar_h - 1.0, rad - 0.5, 1.0, fc_disabled_a(fc_border_col()))
+            }
+            let usid = fc_style_native(mut state, sid, false)
+            let b = make_form_inline_box(mut state, node_id, usid, margin, pad, border, bw0, bh0, 0u32, 0u16, inherited_href)
+            fc_attach_art(mut state, mut b, cx, cy, move cmds)
+            return b
+        }
+    }
+}
+
+// A single-line text field: its value (or placeholder in #757575) on one line centred in the
+// content box, clipped to the box
+priv fn fc_text_box(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    sid: u32,
+    s: ComputedStyle,
+    font_id: u32,
+    fs: f64,
+    asc: f64,
+    desc: f64,
+    disabled: bool,
+    pad: EdgeValues,
+    border: EdgeValues,
+    margin: EdgeValues,
+    bw0: f64,
+    bh0: f64,
+    w_px: f64,
+    h_px: f64,
+    content_w: f64,
+    content_h: f64,
+    inherited_href: str,
+) -> LayoutBox {
+    let cx = border.left + pad.left
+    let cy = border.top + pad.top
+    let value = fc_text_value(state.dom, node_id)
+    let placeholder = fc_no_breaks(state.dom.node_get_attr(node_id, "placeholder") ?? "", "")
+    let is_ph = value.is_empty() && !placeholder.is_empty()
+    let shown = if fc_input_type(state.dom, node_id) == "password" && !value.is_empty() {
+        let masked = ""
+        for _ in decode_utf8_codepoints(value) { masked.push("•") }
+        masked
+    } else if is_ph { placeholder } else { value }
+    let lh = resolve_line_height_for_font(fonts, font_id, s)
+    let base = cy + fc_centered_baseline(fonts, font_id, lh, asc, desc, content_h)
+    let native = !fc_has(s, CTRL_APPEARANCE_NONE) && fc_native(s, true) && s.border_radius.is_zero()
+    let cmds: Vec<DrawCommand> = []
+    if native {
+        fc_paint_text_field(mut cmds, w_px, h_px, disabled)
+    }
+    let usid = if native { fc_style_native(mut state, sid, true) } else { fc_style_clip(mut state, sid) }
+    let r_start: u32 = 0u32
+    let r_len: u16 = 0u16
+    let overflows = false
+    if !shown.is_empty() {
+        let col = if is_ph { Color.rgb(117u8, 117u8, 117u8) } else { text_run_color(s) }
+        let tw = fonts.measure_text(font_id, shown, fs, s.letter_spacing)
+        // a value wider than the field starts at its start edge (the rest is clipped)
+        overflows = tw > content_w + 0.01
+        let tx = if overflows { 0.0 } else { fc_text_x(s, content_w, tw) }
+        r_start = fonts.shape_run_into(mut state.runs, font_id, shown, fs, col, cx + tx, base, s.letter_spacing, 0.0, true)
+        r_len = 1u16
+    }
+    let b = if overflows {
+        let child = fc_clip_child(mut state, s, Rect { x: cx, y: 0.0, w: content_w, h: bh0 }, r_start, r_len)
+        let bb = make_form_inline_box(mut state, node_id, usid, margin, pad, border, bw0, bh0, 0u32, 0u16, inherited_href)
+        bb.children = [child]
+        bb
+    } else {
+        make_form_inline_box(mut state, node_id, usid, margin, pad, border, bw0, bh0, r_start, r_len, inherited_href)
+    }
+    fc_attach_art(mut state, mut b, cx, cy, move cmds)
+    state.fc_baseline = base
     b
 }
 
-priv fn intern_form_field_style(
+// A <textarea>: its text wrapped like white-space: pre-wrap in the content box, from the top;
+// Chrome adds a scroll bar when the text is taller than the box (not drawn here: a warning) and a
+// resize grip in the corner.
+priv fn fc_textarea_box(
     mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
     sid: u32,
-    mut border: EdgeValues,
-    default_bg: Color,
-    border_col: Color,
-    default_radius: f64,
-    clip_overflow: bool,
-) -> (u32, f64) {
-    let st = state.styled.pool.get(sid)
-    if st.background_color.is_transparent() {
-        st.background_color = default_bg
+    s: ComputedStyle,
+    font_id: u32,
+    fs: f64,
+    asc: f64,
+    desc: f64,
+    disabled: bool,
+    pad: EdgeValues,
+    border: EdgeValues,
+    margin: EdgeValues,
+    bw0: f64,
+    bh0: f64,
+    w_px: f64,
+    h_px: f64,
+    content_w: f64,
+    content_h: f64,
+    inherited_href: str,
+) -> LayoutBox {
+    let cx = border.left + pad.left
+    let cy = border.top + pad.top
+    let text = dom_text_content(state.dom, node_id)
+    let placeholder = state.dom.node_get_attr(node_id, "placeholder") ?? ""
+    let is_ph = text.is_empty() && !placeholder.is_empty()
+    let shown = if is_ph { placeholder } else { text }
+    let lh = resolve_line_height_for_font(fonts, font_id, s)
+    let (asc_lead, _) = blink_leading_space(fonts.is_truetype(font_id), lh, asc, desc)
+    let native = !fc_has(s, CTRL_APPEARANCE_NONE) && fc_native(s, true) && s.border_radius.is_zero()
+    let cmds: Vec<DrawCommand> = []
+    if native {
+        fc_paint_text_field(mut cmds, w_px, h_px, disabled)
     }
-    if border.top == 0.0 && border.right == 0.0 && border.bottom == 0.0 && border.left == 0.0 {
-        let bs = BorderSide { width: 0.75, style: BorderStyle.Solid, color: border_col }
-        st.border_top = bs
-        st.border_right = bs
-        st.border_bottom = bs
-        st.border_left = bs
-        border = EdgeValues.uniform(0.75)
+    let usid = if native { fc_style_native(mut state, sid, true) } else { fc_style_clip(mut state, sid) }
+    let wrap_s = state.styled.pool.styles[sid.to_u64()].clone()
+    wrap_s.white_space = WhiteSpace.PreWrap
+    wrap_s.overflow_wrap_break = true
+    let r_start = state.runs.len().to_u32()
+    let r_len: u16 = 0u16
+    let scrolls = s.overflow != Overflow.Hidden
+    if !shown.is_empty() {
+        let col = if is_ph { Color.rgb(117u8, 117u8, 117u8) } else { text_run_color(s) }
+        let lines = wrap_text(fonts, font_id, shown, fs, content_w, wrap_s)
+        if scrolls && lines.len().to_f64() * lh > content_h + 0.01 {
+            fc_warn(mut state, "<textarea> with more text than fits")
+        }
+        let y = cy
+        for li in 0..lines.len() {
+            if y >= bh0 { break }
+            if !lines[li].text.is_empty() && r_len < 60000u16 {
+                let tw = fonts.measure_text(font_id, lines[li].text, fs, s.letter_spacing)
+                let _ = fonts.shape_run_into(mut state.runs, font_id, lines[li].text, fs, col, cx + fc_text_x(s, content_w, tw), y + asc_lead + asc, s.letter_spacing, 0.0, true)
+                r_len = r_len + 1u16
+            }
+            y = y + lh
+        }
     }
-    if st.border_radius.is_zero() {
-        st.border_radius = CornerRadii.uniform(default_radius)
+    if !fc_has(s, CTRL_RESIZE_NONE) && scrolls {
+        fc_paint_resizer(mut cmds, w_px - border.right / FC_PX, h_px - border.bottom / FC_PX)
     }
-    if clip_overflow {
-        st.overflow = Overflow.Hidden
+    let b = make_form_inline_box(mut state, node_id, usid, margin, pad, border, bw0, bh0, if r_len > 0u16 { r_start } else { 0u32 }, r_len, inherited_href)
+    fc_attach_art(mut state, mut b, cx, cy, move cmds)
+    b
+}
+
+// Blink ScrollbarTheme::PaintResizer (Aura): two diagonal grip lines, dark then light, at 45%,
+// in the 15px corner above and left of (r, bt) px
+priv fn fc_paint_resizer(mut cmds: Vec<DrawCommand>, r: f64, bt: f64) -> () {
+    let dark = Color.rgba(0u8, 0u8, 0u8, 115u8)
+    let light = Color.rgba(255u8, 255u8, 255u8, 115u8)
+    let x = r - 2.0
+    let y = bt - 2.0
+    let p1: Vec<(f64, f64)> = [(x - 0.5, y - 7.5), (x - 7.5, y - 0.5)]
+    let p2: Vec<(f64, f64)> = [(x - 0.5, y - 3.5), (x - 3.5, y - 0.5)]
+    fc_polyline(mut cmds, p1.view_of(), 1.0, dark)
+    fc_polyline(mut cmds, p2.view_of(), 1.0, dark)
+    let q1: Vec<(f64, f64)> = [(x + 0.5, y - 6.5), (x - 6.5, y + 0.5)]
+    let q2: Vec<(f64, f64)> = [(x + 0.5, y - 2.5), (x - 2.5, y + 0.5)]
+    fc_polyline(mut cmds, q1.view_of(), 1.0, light)
+    fc_polyline(mut cmds, q2.view_of(), 1.0, light)
+}
+
+// A drop-down <select>: the shown option's text after 4px, and Chrome's arrow (a 2px stroked "v"
+// 8px wide, centred in the 15px arrow box at the end)
+priv fn fc_select_box(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    sid: u32,
+    s: ComputedStyle,
+    font_id: u32,
+    fs: f64,
+    asc: f64,
+    desc: f64,
+    disabled: bool,
+    pad: EdgeValues,
+    border: EdgeValues,
+    margin: EdgeValues,
+    bw0: f64,
+    bh0: f64,
+    w_px: f64,
+    h_px: f64,
+    content_w: f64,
+    content_h: f64,
+    inherited_href: str,
+) -> LayoutBox {
+    let cx = border.left + pad.left
+    let cy = border.top + pad.top
+    if state.dom.node_has_attr(node_id, "multiple") || parse_attr_u32(state.dom, node_id, "size", 1u32) > 1u32 {
+        fc_warn(mut state, "<select multiple>")
     }
-    let ls = st.letter_spacing
-    (state.styled.pool.intern(move st), ls)
+    let none = fc_has(s, CTRL_APPEARANCE_NONE)
+    let (labels, _, shown_idx) = fc_select_options(state.dom, node_id)
+    let label = if shown_idx >= 0 && shown_idx.to_u64() < labels.len() { labels[shown_idx.to_u64()].clone() } else { "" }
+    let cmds: Vec<DrawCommand> = []
+    // native: appearance auto, no author border / background / shadow; a border radius makes
+    // Blink paint the CSS box but keeps the arrow (menulist-button otherwise)
+    let native = !none && fc_native(s, true) && !fc_has(s, CTRL_APPEARANCE_MENULIST_BUTTON)
+    let paint_native_box = native && s.border_radius.is_zero()
+    if paint_native_box {
+        fc_paint_text_field(mut cmds, w_px, h_px, disabled)
+    }
+    let ip_start = if none { 0.0 } else { 4.0 * FC_PX }
+    let ip_end = if none { 0.0 } else { 16.0 * FC_PX }
+    let inner_h = if none { resolve_line_height_for_font(fonts, font_id, s) } else { asc + desc + 2.0 * FC_PX }
+    let base = if none {
+        cy + fc_centered_baseline(fonts, font_id, inner_h, asc, desc, content_h)
+    } else {
+        cy + (content_h - inner_h) * 0.5 + 1.0 * FC_PX + asc
+    }
+    let r_start: u32 = 0u32
+    let r_len: u16 = 0u16
+    let avail = std.f64.max(0.0, content_w - ip_start - ip_end)
+    let overflows = false
+    if !label.is_empty() {
+        let tw = fonts.measure_text(font_id, label, fs, s.letter_spacing)
+        overflows = tw > avail + 0.01
+        let tx = if overflows { 0.0 } else { fc_text_x(s, avail, tw) }
+        r_start = fonts.shape_run_into(mut state.runs, font_id, label, fs, text_run_color(s), cx + ip_start + tx, base, s.letter_spacing, 0.0, true)
+        r_len = 1u16
+    }
+    if !none {
+        // ThemePainterDefault::SetupMenuListArrow + NativeThemeBase::PaintMenuList
+        let right = w_px - std.f64.floor(border.right / FC_PX + 1.0e-6)
+        let arrow_x = std.f64.floor(right - (15.0 + 8.0) * 0.5)
+        let middle = std.f64.floor(h_px * 0.5)
+        let ay = middle - 2.0
+        // the arrow is shrunk to fit the box (Intersect with the paint rect)
+        let x0 = std.f64.max(0.0, arrow_x)
+        let x1 = std.f64.min(w_px, arrow_x + 8.0)
+        let y0 = std.f64.max(0.0, ay)
+        let y1 = std.f64.min(h_px, ay + 4.0)
+        if x1 > x0 && y1 > y0 {
+            let aw0 = x1 - x0
+            let ah0 = y1 - y0
+            let (ax, ayy, aw, ah): (f64, f64, f64, f64) = if aw0 != 8.0 || ah0 != 4.0 {
+                let hc = (4.0 - ah0) * 2.0
+                let wc = 8.0 - aw0
+                let (nw, nh) = if hc > wc { (ah0 * 2.0, ah0) } else { (aw0, std.f64.floor(aw0 / 2.0)) }
+                (arrow_x + std.f64.floor((8.0 - nw) / 2.0), middle - std.f64.floor(nh / 2.0), nw, nh)
+            } else {
+                (arrow_x, ay, 8.0, 4.0)
+            }
+            let pts: Vec<(f64, f64)> = [(ax, ayy), (ax + aw * 0.5, ayy + ah), (ax + aw, ayy)]
+            fc_polyline(mut cmds, pts.view_of(), 2.0, s.color)
+        }
+    }
+    let usid = if paint_native_box { fc_style_native(mut state, sid, true) } else { fc_style_clip(mut state, sid) }
+    let b = if overflows {
+        let child = fc_clip_child(mut state, s, Rect { x: cx + ip_start, y: 0.0, w: avail, h: bh0 }, r_start, r_len)
+        let bb = make_form_inline_box(mut state, node_id, usid, margin, pad, border, bw0, bh0, 0u32, 0u16, inherited_href)
+        bb.children = [child]
+        bb
+    } else {
+        make_form_inline_box(mut state, node_id, usid, margin, pad, border, bw0, bh0, r_start, r_len, inherited_href)
+    }
+    fc_attach_art(mut state, mut b, cx, cy, move cmds)
+    state.fc_baseline = base
+    b
+}
+
+// A form control a flex or grid container stretched (stretch_box_height only changed its box):
+// laid out again in the stretched box, where it was.
+priv fn restretch_form_control(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox, node_id: u32, avail_h: f64) -> () {
+    let x = b.rect.x
+    let y = b.rect.y
+    let nb = layout_form_control_sized(mut state, mut fonts, node_id, b.rect.w, avail_h, "", .Some(b.rect.w), .Some(b.rect.h))
+    shift_box_tree(mut state, mut nb, x - nb.rect.x, y - nb.rect.y)
+    b = nb
+}
+
+// A <button> element (laid out like an inline-block with its content): its content centred
+// vertically in a taller box (-internal-align-content-block: center), and Chrome's native button
+// look when no author styles turn it off.
+priv fn fc_finish_button_element(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox, node_id: u32) -> () {
+    if b.flags == BOX_FLAG_BUTTON_DONE || b.flags != 0u8 {
+        return
+    }
+    b.flags = BOX_FLAG_BUTTON_DONE
+    let sid = b.style_id
+    let s = state.styled.pool.styles[sid.to_u64()].clone()
+    let e = state.edges.edges[b.edges_id.to_u64()]
+    let top = b.rect.y + e.border.top + e.padding.top
+    let ch = b.rect.h - e.border.top - e.border.bottom - e.padding.top - e.padding.bottom
+    let bottom = top
+    for c in b.children {
+        bottom = std.f64.max(bottom, c.rect.y + c.rect.h)
+    }
+    if b.run_len > 0u16 {
+        // the last line's bottom: its baseline and the rest of its line box below it
+        let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+        let asc = fonts.ascent_pt(font_id, s.font_size)
+        let desc = -fonts.descent_pt(font_id, s.font_size)
+        let lh = resolve_line_height_for_font(fonts, font_id, s)
+        let (asc_lead, _) = blink_leading_space(fonts.is_truetype(font_id), lh, asc, desc)
+        let last_y = state.runs.run_y(b.run_start.to_u64() + b.run_len.to_u64() - 1u64)
+        bottom = std.f64.max(bottom, last_y + lh - asc_lead - asc)
+    }
+    let used = bottom - top
+    if ch > used + 0.01 && (b.run_len > 0u16 || !b.children.is_empty()) {
+        let dy = (ch - used) * 0.5
+        let y0 = b.rect.y
+        shift_box_tree(mut state, mut b, 0.0, dy)
+        b.rect.y = y0
+    }
+    if fc_has(s, CTRL_APPEARANCE_NONE) || !fc_native(s, false) {
+        return
+    }
+    let cmds: Vec<DrawCommand> = []
+    fc_paint_button(mut cmds, fc_round_px(b.rect.w), fc_round_px(b.rect.h), form_control_disabled(state.dom, node_id))
+    b.style_id = fc_style_native(mut state, sid, false)
+    fc_attach_art(mut state, mut b, e.border.left + e.padding.left, e.border.top + e.padding.top, move cmds)
 }
 
 priv fn make_form_inline_box(
@@ -3236,328 +4338,6 @@ priv fn make_form_inline_box(
     let b = make_layout_box(BoxKind.InlineBlock, Rect { x: 0.0, y: 0.0, w, h }, sid, eid, r_start, r_len, [])
     attach_node_metadata(mut state, mut b, node_id, inherited_href)
     b
-}
-
-priv fn resolve_form_pad(pad: EdgeValues, t: f64, r: f64, b: f64, l: f64) -> EdgeValues {
-    EdgeValues {
-        top: if pad.top > 0.0 { pad.top } else { t }
-        right: if pad.right > 0.0 { pad.right } else { r }
-        bottom: if pad.bottom > 0.0 { pad.bottom } else { b }
-        left: if pad.left > 0.0 { pad.left } else { l }
-    }
-}
-
-priv fn resolve_form_dim(len: Length, avail: f64, min_v: f64, def_v: f64) -> f64 {
-    if len.resolve_opt(avail) is .Some(v) { std.f64.max(min_v, v) } else { def_v }
-}
-
-priv fn push_form_fill_rect(mut cmds: Vec<DrawCommand>, x: f64, y: f64, w: f64, h: f64, rad: f64, color: Color) -> () {
-    cmds.push(DrawCommand.FillRect {
-        rect: Rect { x, y, w, h }
-        radii: if rad > 0.0 { CornerRadii.uniform(rad) } else { CornerRadii.zero() }
-        color
-    })
-}
-
-priv fn push_form_stroke_rect(mut cmds: Vec<DrawCommand>, x: f64, y: f64, w: f64, h: f64, rad: f64, color: Color) -> () {
-    cmds.push(DrawCommand.StrokeRect {
-        rect: Rect { x, y, w, h }
-        radii: CornerRadii.uniform(rad)
-        color
-        width: 0.75
-        style: BorderStyle.Solid
-    })
-}
-
-priv fn push_form_clipped_fill(mut cmds: Vec<DrawCommand>, clip_r: Rect, clip_rad: f64, fill_w: f64, color: Color) -> () {
-    if fill_w > 0.0 {
-        cmds.push(DrawCommand.SaveState)
-        cmds.push(DrawCommand.ClipRect { rect: clip_r, radii: CornerRadii.uniform(clip_rad) })
-        push_form_fill_rect(mut cmds, clip_r.x, clip_r.y, fill_w, clip_r.h, 0.0, color)
-        cmds.push(DrawCommand.RestoreState)
-    }
-}
-
-priv fn layout_form_control(
-    mut state: LayoutState,
-    mut fonts: FontRegistry,
-    node_id: u32,
-    avail_w: f64,
-    avail_h: f64,
-    inherited_href: str,
-) -> LayoutBox {
-    let tag = state.dom.node_tag(node_id)
-    let sid = state.styled.node_style_id(node_id)
-    let s = state.styled.pool.styles[sid.to_u64()]
-    let pad = resolve_padding(s, avail_w)
-    let border = resolve_border(s)
-    let margin = resolve_margin(s, avail_w)
-    let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style)
-    let font_size = if s.font_size > 0.0 { s.font_size } else { 10.0 }
-    let ascent = fonts.ascent_pt(font_id, font_size)
-    let descent = -fonts.descent_pt(font_id, font_size)
-    let disabled = state.dom.node_has_attr(node_id, "disabled")
-    let border_col = if disabled { Color.rgb(203u8, 213u8, 225u8) } else { Color.rgb(100u8, 116u8, 139u8) }
-    let accent_col = if disabled { Color.rgb(148u8, 163u8, 184u8) } else { Color.rgb(37u8, 99u8, 235u8) }
-    let text_col = if disabled { Color.rgb(148u8, 163u8, 184u8) } else { s.color }
-    let gray_bdr = if disabled { Color.rgb(180u8, 180u8, 180u8) } else { Color.rgb(118u8, 118u8, 118u8) }
-    let blue_acc = if disabled { Color.rgb(148u8, 163u8, 184u8) } else { Color.rgb(0u8, 117u8, 255u8) }
-
-    match packed_str_idx(";input;textarea;select;progress;", tag) {
-        0 => {
-            let itype = std.text.ascii_lower_str(state.dom.node_get_attr(node_id, "type") ?? "text")
-            let it_idx = packed_str_idx(";hidden;checkbox;radio;range;color;button;submit;reset;password;", itype)
-            if it_idx == 0 {
-                let b = empty_box_sid(BoxKind.InlineBlock, sid)
-                attach_node_metadata(mut state, mut b, node_id, inherited_href)
-                return b
-            }
-            if it_idx == 1 || it_idx == 2 {
-                let is_chk = it_idx == 1
-                let sz = if s.width.resolve_opt(avail_w) is .Some(w) { std.f64.max(6.0, w) } else { 9.75 }
-                if margin.top == 0.0 && margin.right == 0.0 && margin.bottom == 0.0 && margin.left == 0.0 {
-                    margin = EdgeValues {
-                        top: 2.25, right: 2.25,
-                        bottom: if is_chk { 2.25 } else { 0.0 },
-                        left: if is_chk { 3.0 } else { 3.75 },
-                    }
-                }
-                let checked = state.dom.node_has_attr(node_id, "checked")
-                let cmds: Vec<DrawCommand> = []
-                if is_chk {
-                    if checked {
-                        push_form_fill_rect(mut cmds, 0.0, 0.0, sz, sz, 1.5, blue_acc)
-                        let chk = VectorPath.empty()
-                        chk.ops = [
-                            PathOp.MoveTo { x: sz * 0.2, y: sz * 0.5 }
-                            PathOp.LineTo { x: sz * 0.4, y: sz * 0.7 }
-                            PathOp.LineTo { x: sz * 0.8, y: sz * 0.2 }
-                        ]
-                        chk.stroke_color = .Some(Color.white())
-                        chk.stroke_width = sz * 0.16
-                        chk.line_cap = LineCap.Butt
-                        chk.line_join = LineJoin.Miter
-                        cmds.push(DrawCommand.DrawPath { path: move chk })
-                    } else {
-                        push_form_fill_rect(mut cmds, 0.0, 0.0, sz, sz, 1.5, Color.white())
-                        push_form_stroke_rect(mut cmds, 0.375, 0.375, std.f64.max(1.0, sz - 0.75), std.f64.max(1.0, sz - 0.75), 1.125, gray_bdr)
-                    }
-                } else {
-                    let outer_r = sz * (6.3 / 13.0)
-                    let outer_d = outer_r * 2.0
-                    let outer_off = (sz - outer_d) * 0.5
-                    push_form_fill_rect(mut cmds, outer_off, outer_off, outer_d, outer_d, outer_r, Color.white())
-                    let stroke_r = sz * (6.0 / 13.0)
-                    let stroke_d = stroke_r * 2.0
-                    let stroke_off = (sz - stroke_d) * 0.5
-                    push_form_stroke_rect(mut cmds, stroke_off, stroke_off, stroke_d, stroke_d, stroke_r, if checked { blue_acc } else { gray_bdr })
-                    if checked {
-                        let dot_r = sz * 0.3
-                        let dot_s = dot_r * 2.0
-                        push_form_fill_rect(mut cmds, (sz - dot_s) * 0.5, (sz - dot_s) * 0.5, dot_s, dot_s, dot_r, blue_acc)
-                    }
-                }
-                return make_form_svg_box(mut state, node_id, sid, margin, sz, sz, move cmds, inherited_href)
-            }
-            if it_idx == 3 {
-                let rw = resolve_form_dim(s.width, avail_w, 24.0, 110.0)
-                let rh = resolve_form_dim(s.height, avail_h, 10.0, 14.0)
-                let mn = parse_attr_f64_opt(state.dom, node_id, "min") ?? 0.0
-                let mx = parse_attr_f64_opt(state.dom, node_id, "max") ?? 100.0
-                let val = parse_attr_f64_opt(state.dom, node_id, "value") ?? ((mn + mx) * 0.5)
-                let ratio = if mx > mn { std.f64.clamp((val - mn) / (mx - mn), 0.0, 1.0) } else { 0.5 }
-                let track_y = (rh - 3.0) * 0.5
-                let thumb_x = ratio * std.f64.max(0.0, rw - 9.0)
-                let cmds: Vec<DrawCommand> = []
-                push_form_fill_rect(mut cmds, 0.0, track_y, rw, 3.0, 1.5, Color.rgb(226u8, 232u8, 240u8))
-                push_form_fill_rect(mut cmds, 0.0, track_y, thumb_x + 4.5, 3.0, 1.5, accent_col)
-                push_form_fill_rect(mut cmds, thumb_x, (rh - 9.0) * 0.5, 9.0, 9.0, 4.5, accent_col)
-                return make_form_svg_box(mut state, node_id, sid, margin, rw, rh, move cmds, inherited_href)
-            }
-            if it_idx == 4 {
-                let sw = resolve_form_dim(s.width, avail_w, 14.0, 26.0)
-                let sh = resolve_form_dim(s.height, avail_h, 12.0, 16.0)
-                let swatch_col = if state.dom.node_get_attr(node_id, "value") is .Some(v) { parse_color(v) ?? Color.black() } else { Color.black() }
-                let cmds: Vec<DrawCommand> = []
-                push_form_fill_rect(mut cmds, 0.0, 0.0, sw, sh, 2.0, Color.white())
-                push_form_stroke_rect(mut cmds, 0.5, 0.5, sw - 1.0, sh - 1.0, 2.0, border_col)
-                push_form_fill_rect(mut cmds, 2.5, 2.5, std.f64.max(1.0, sw - 5.0), std.f64.max(1.0, sh - 5.0), 1.0, swatch_col)
-                return make_form_svg_box(mut state, node_id, sid, margin, sw, sh, move cmds, inherited_href)
-            }
-            if it_idx == 5 || it_idx == 6 || it_idx == 7 {
-                let lbl = state.dom.node_get_attr(node_id, "value") ?? (if it_idx == 6 { "Submit" } else if it_idx == 7 { "Reset" } else { "Button" })
-                let tw = fonts.measure_text(font_id, lbl, font_size, s.letter_spacing)
-                let fp = resolve_form_pad(pad, 3.5, 8.0, 3.5, 8.0)
-                let bw = resolve_form_dim(s.width, avail_w, 16.0, tw + fp.left + fp.right + 2.0)
-                let bh = resolve_form_dim(s.height, avail_h, 12.0, ascent + descent + fp.top + fp.bottom + 2.0)
-                let (btn_sid, btn_ls) = intern_form_field_style(mut state, sid, mut border, Color.rgb(241u8, 245u8, 249u8), border_col, 3.0, false)
-                let r_idx = fonts.shape_run_into(mut state.runs, font_id, lbl, font_size, text_col, std.f64.max(fp.left, (bw - tw) * 0.5), (bh + ascent - descent) * 0.5, btn_ls, 0.0, true)
-                return make_form_inline_box(mut state, node_id, btn_sid, margin, fp, border, bw, bh, r_idx, 1u16, inherited_href)
-            }
-
-            // Text / password / email / number / date / url / search input
-            let raw_val = state.dom.node_get_attr(node_id, "value") ?? ""
-            let placeholder = state.dom.node_get_attr(node_id, "placeholder") ?? ""
-            let is_placeholder = raw_val.is_empty() && !placeholder.is_empty()
-            let display_txt = if it_idx == 8 && !raw_val.is_empty() {
-                let masked = ""
-                let cps = decode_utf8_codepoints(raw_val)
-                for _ in 0..cps.len() { masked.push("•") }
-                masked
-            } else if !raw_val.is_empty() { raw_val } else { placeholder }
-            let fp = resolve_form_pad(pad, 3.5, 5.0, 3.5, 5.0)
-            let bw = resolve_form_dim(s.width, avail_w, 20.0, std.f64.min(130.0, avail_w))
-            let bh = resolve_form_dim(s.height, avail_h, 12.0, ascent + descent + fp.top + fp.bottom + 2.0)
-            let bg_def = if disabled { Color.rgb(248u8, 250u8, 252u8) } else { Color.white() }
-            let (inp_sid, inp_ls) = intern_form_field_style(mut state, sid, mut border, bg_def, border_col, 2.5, true)
-            let run_col = if is_placeholder { Color.rgb(148u8, 163u8, 184u8) } else { text_col }
-            let r_start: u32 = 0u32
-            let r_len: u16 = 0u16
-            if !display_txt.is_empty() {
-                r_start = fonts.shape_run_into(mut state.runs, font_id, display_txt, font_size, run_col, fp.left + border.left, (bh + ascent - descent) * 0.5, inp_ls, 0.0, true)
-                r_len = 1u16
-            }
-            return make_form_inline_box(mut state, node_id, inp_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
-        }
-        1 => {
-            let cols = parse_attr_u32(state.dom, node_id, "cols", 24u32).to_f64()
-            let rows = parse_attr_u32(state.dom, node_id, "rows", 3u32).to_f64()
-            let lh = resolve_line_height_for_font(fonts, font_id, s)
-            let fp = resolve_form_pad(pad, 4.0, 5.0, 4.0, 5.0)
-            let bw = resolve_form_dim(s.width, avail_w, 30.0, std.f64.min(cols * font_size * 0.6 + fp.left + fp.right, avail_w))
-            let bh = resolve_form_dim(s.height, avail_h, 16.0, rows * lh + fp.top + fp.bottom + 2.0)
-            let bg_def = if disabled { Color.rgb(248u8, 250u8, 252u8) } else { Color.white() }
-            let (ta_sid, ta_ls) = intern_form_field_style(mut state, sid, mut border, bg_def, border_col, 2.5, true)
-            let wrap_s = state.styled.pool.get(ta_sid)
-            wrap_s.white_space = WhiteSpace.PreWrap
-            let inner_txt = dom_text_content(state.dom, node_id)
-            let placeholder = state.dom.node_get_attr(node_id, "placeholder") ?? ""
-            let use_ph = inner_txt.trim().is_empty() && !placeholder.is_empty()
-            let show_txt = if use_ph { placeholder } else { inner_txt }
-            let run_col = if use_ph { Color.rgb(148u8, 163u8, 184u8) } else { text_col }
-            let inner_w = std.f64.max(10.0, bw - fp.left - fp.right - border.left - border.right)
-            let r_start = state.runs.len().to_u32()
-            let r_len: u16 = 0u16
-            if !show_txt.is_empty() {
-                let wrapped = wrap_text(fonts, font_id, show_txt, font_size, inner_w, wrap_s)
-                let cy = border.top + fp.top
-                for wi in 0..wrapped.len() {
-                    if cy + lh > bh - border.bottom + 1.0 { break }
-                    let _ = fonts.shape_run_into(mut state.runs, font_id, wrapped[wi].text, font_size, run_col, border.left + fp.left, cy + ascent, ta_ls, 0.0, true)
-                    r_len = r_len + 1u16
-                    cy = cy + lh
-                }
-            }
-            return make_form_inline_box(mut state, node_id, ta_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
-        }
-        2 => {
-            let selected_label = ""
-            let first_label = ""
-            let cid = state.dom.first_child(node_id)
-            while cid != DOM_NONE {
-                let cn = state.dom.nodes[cid.to_u64()]
-                if cn.kind == NodeKind.Element && (state.dom.node_tag_is(cid, "option") || state.dom.node_tag_is(cid, "optgroup")) {
-                    let is_grp = state.dom.node_tag_is(cid, "optgroup")
-                    let scan_id = if is_grp { state.dom.first_child(cid) } else { cid }
-                    while scan_id != DOM_NONE {
-                        if state.dom.nodes[scan_id.to_u64()].kind == NodeKind.Element && state.dom.node_tag_is(scan_id, "option") {
-                            let lbl = dom_text_content(state.dom, scan_id).trim()
-                            if first_label.is_empty() { first_label = lbl.clone() }
-                            if state.dom.node_has_attr(scan_id, "selected") {
-                                selected_label = lbl
-                                break
-                            }
-                        }
-                        scan_id = if is_grp { state.dom.next_sibling(scan_id) } else { DOM_NONE }
-                    }
-                    if !selected_label.is_empty() { break }
-                }
-                cid = state.dom.next_sibling(cid)
-            }
-            let label = if !selected_label.is_empty() { selected_label } else { first_label }
-            let tw = fonts.measure_text(font_id, label, font_size, s.letter_spacing)
-            let fp = EdgeValues {
-                top: if pad.top > 0.0 { pad.top } else { 1.5 }
-                right: std.f64.max(pad.right, 12.75)
-                bottom: if pad.bottom > 0.0 { pad.bottom } else { 1.5 }
-                left: std.f64.max(pad.left, 3.0)
-            }
-            let h_bdr = if border.left == 0.0 && border.right == 0.0 { 1.5 } else { border.left + border.right }
-            let bw = if s.width.resolve_opt(avail_w) is .Some(w) { std.f64.max(30.0, w) } else { std.f64.min(std.f64.max(60.0, tw + fp.left + fp.right + h_bdr), avail_w) }
-            let bh = if s.height.resolve_opt(avail_h) is .Some(h) { std.f64.max(12.0, h) } else { std.f64.max(14.25, ascent + descent + fp.top + fp.bottom + 1.5) }
-            let (sel_sid, sel_ls) = intern_form_field_style(mut state, sid, mut border, Color.white(), gray_bdr, 1.5, true)
-            let inner_w = std.f64.max(0.0, bw - border.left - border.right)
-            let inner_h = std.f64.max(0.0, bh - border.top - border.bottom)
-            let r_start: u32 = 0u32
-            let r_len: u16 = 0u16
-            if !label.is_empty() {
-                let raw_run = fonts.shape_run(font_id, label, font_size, text_col, border.left + fp.left, (bh + ascent - descent) * 0.5, sel_ls, 0.0)
-                let max_label_w = std.f64.max(8.0, inner_w - fp.left - 11.0)
-                let final_run = if raw_run.width > max_label_w + 0.5 {
-                    truncate_run_with_ellipsis(mut fonts, move raw_run, max_label_w, 0.0)
-                } else { raw_run }
-                r_start = state.runs.push_text_run(final_run)
-                r_len = 1u16
-            }
-            let chev = VectorPath.empty()
-            let cx = std.f64.max(4.0, inner_w - 8.25)
-            let cy = inner_h * 0.5
-            chev.ops = [
-                PathOp.MoveTo { x: cx - 3.0, y: cy - 1.5 }
-                PathOp.LineTo { x: cx, y: cy + 1.5 }
-                PathOp.LineTo { x: cx + 3.0, y: cy - 1.5 }
-            ]
-            chev.stroke_color = .Some(Color.black())
-            chev.stroke_width = 1.5
-            chev.line_cap = LineCap.Butt
-            chev.line_join = LineJoin.Miter
-            let b = make_form_inline_box(mut state, node_id, sel_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
-            box_set_content_rect(mut b, Rect { x: border.left, y: border.top, w: inner_w, h: inner_h }, state.edges, mut state.extras)
-            let eidx = box_extra_ensure(mut b, mut state.extras)
-            state.extras[eidx].svg_commands = [DrawCommand.DrawPath { path: move chev }]
-            return b
-        }
-        3 => {
-            let pw = resolve_form_dim(s.width, avail_w, 20.0, 120.0)
-            let ph = resolve_form_dim(s.height, avail_h, 4.5, 12.0)
-            let mx = std.f64.max(0.001, parse_attr_f64_opt(state.dom, node_id, "max") ?? 1.0)
-            let ratio = if parse_attr_f64_opt(state.dom, node_id, "value") is .Some(v) { std.f64.clamp(v / mx, 0.0, 1.0) } else { 0.35 }
-            let bar_h = std.f64.min(ph, 4.5)
-            let bar_y = std.f64.max(0.0, ph - bar_h)
-            let bar_rect = Rect { x: 0.0, y: bar_y, w: pw, h: bar_h }
-            let cmds: Vec<DrawCommand> = []
-            push_form_fill_rect(mut cmds, 0.0, bar_y, pw, bar_h, bar_h * 0.5, Color.rgb(239u8, 239u8, 239u8))
-            let fill_w = std.f64.floor(ratio * (pw * (96.0 / 72.0)) + 1.0e-9) * 0.75
-            push_form_clipped_fill(mut cmds, bar_rect, bar_h * 0.5, fill_w, Color.rgb(0u8, 117u8, 255u8))
-            push_form_stroke_rect(mut cmds, 0.375, bar_y + 0.375, std.f64.max(1.0, pw - 0.75), std.f64.max(1.0, bar_h - 0.75), std.f64.max(0.0, bar_h * 0.5 - 0.375), Color.rgba(118u8, 118u8, 118u8, 128u8))
-            return make_form_svg_box(mut state, node_id, sid, margin, pw, ph, move cmds, inherited_href)
-        }
-        _ => ()
-    }
-
-    let mw = resolve_form_dim(s.width, avail_w, 20.0, 100.0)
-    let mh = resolve_form_dim(s.height, avail_h, 4.5, 12.0)
-    let mn = parse_attr_f64_opt(state.dom, node_id, "min") ?? 0.0
-    let mx = parse_attr_f64_opt(state.dom, node_id, "max") ?? 1.0
-    let val = std.f64.clamp(parse_attr_f64_opt(state.dom, node_id, "value") ?? mn, mn, std.f64.max(mn, mx))
-    let ratio = if mx > mn { std.f64.clamp((val - mn) / (mx - mn), 0.0, 1.0) } else { 0.0 }
-    let low = parse_attr_f64_opt(state.dom, node_id, "low") ?? mn
-    let high = parse_attr_f64_opt(state.dom, node_id, "high") ?? mx
-    let fill_col = if val < low || val > high { Color.rgb(255u8, 185u8, 0u8) } else { Color.rgb(16u8, 124u8, 16u8) }
-    if parse_attr_f64_opt(state.dom, node_id, "optimum") is .Some(opt) {
-        if (opt >= high && val < low) || (opt <= low && val > high) {
-            fill_col = Color.rgb(216u8, 59u8, 1u8)
-        }
-    }
-    let bar_h = std.f64.min(mh, 4.5)
-    let bar_y = std.f64.max(0.0, mh - bar_h - 0.75)
-    let cmds: Vec<DrawCommand> = []
-    push_form_fill_rect(mut cmds, 0.0, bar_y, mw, bar_h, bar_h * 0.5, Color.rgb(239u8, 239u8, 239u8))
-    push_form_stroke_rect(mut cmds, 0.375, bar_y + 0.375, std.f64.max(1.0, mw - 0.75), std.f64.max(1.0, bar_h - 0.75), std.f64.max(0.0, bar_h * 0.5 - 0.375), Color.rgb(118u8, 118u8, 118u8))
-    let fill_w = std.f64.floor(ratio * std.f64.max(0.0, mw * (96.0 / 72.0) - 2.0) + 0.5) * 0.75
-    let inner_h = std.f64.max(1.0, bar_h - 1.5)
-    push_form_clipped_fill(mut cmds, Rect { x: 0.75, y: bar_y + 0.75, w: std.f64.max(0.0, mw - 1.5), h: inner_h }, inner_h * 0.5, fill_w, fill_col)
-    make_form_svg_box(mut state, node_id, sid, margin, mw, mh, move cmds, inherited_href)
 }
 
 // ============================================================================
@@ -4446,18 +5226,18 @@ priv fn push_inline_atomic_atom(
     let sid = state.styled.node_style_id(node_id)
     let s = state.styled.pool.styles[sid.to_u64()]
     let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style)
-    let is_check_or_radio = if state.dom.node_tag_is(node_id, "input") {
-        let it = std.text.ascii_lower_str(state.dom.node_get_attr(node_id, "type") ?? "text")
-        it == "checkbox" || it == "radio"
-    } else {
-        false
-    }
+    // a form control's baseline (layout_form_control): its text's, or its border-box bottom
+    let fc_base = if is_form_control_tag(state.dom.node_tag(node_id)) { state.fc_baseline } else { -1.0 }
     // CSS 2.1 §17.5 / Flexbox §8.5 / Grid §9: an inline table, flex or grid container sits on
     // the baseline of its first line (first row, first item); an inline-block on its last one.
     let first_bl_kind = atomic.kind == BoxKind.Table
         || s.display == Display.InlineFlex
         || s.display == Display.InlineGrid
-    let base_off = if first_bl_kind {
+    let base_off = if fc_base >= 0.0 {
+        std.f64.clamp(am.top + fc_base, 0.0, total_h)
+    } else if is_form_control_tag(state.dom.node_tag(node_id)) {
+        total_h
+    } else if first_bl_kind {
         if inline_atomic_first_baseline(atomic, state.edges, state.runs, 0u32) is .Some(first_bl_y) {
             std.f64.clamp(am.top + (first_bl_y - atomic.rect.y), 0.0, total_h)
         } else {
@@ -4469,8 +5249,6 @@ priv fn push_inline_atomic_atom(
         } else {
             total_h
         }
-    } else if is_check_or_radio {
-        am.top + atomic.rect.h
     } else {
         total_h
     }
@@ -7629,6 +8407,9 @@ priv fn layout_atomic_inline(
         .Some(target_w),
     )
     b.kind = BoxKind.InlineBlock
+    if tag == "button" {
+        fc_finish_button_element(mut state, mut fonts, mut b, node_id)
+    }
     b
 }
 
@@ -9829,13 +10610,18 @@ priv fn layout_block_push_legend(
     mut legend_boxes: Vec<LayoutBox>,
 ) -> () {
     let leg_b = layout_atomic_inline(mut state, mut fonts, cid, flow_w, child_avail_h, href)
-    if state.styled.pool.styles[leg_b.style_id.to_u64()].background_color.is_transparent() {
-        let ls = state.styled.pool.get(leg_b.style_id)
-        ls.background_color = Color.white()
-        leg_b.style_id = state.styled.pool.intern(move ls)
+    // Chromium places the rendered legend at the fieldset's content edge (its UA padding is 0 2px),
+    // or at its end or centre with align=right / center (html.css: justify-self)
+    let lm = box_margin(leg_b, state.edges)
+    let leg_outer = leg_b.rect.w + lm.left + lm.right
+    let align = std.text.ascii_lower_str((state.dom.node_get_attr(cid, "align") ?? "").trim())
+    let leg_x = if align == "right" {
+        content_x + std.f64.max(0.0, flow_w - leg_outer) + lm.left
+    } else if align == "center" {
+        content_x + std.f64.max(0.0, flow_w - leg_outer) * 0.5 + lm.left
+    } else {
+        content_x + lm.left
     }
-    // Chromium places the rendered legend at the fieldset's content edge (its UA padding is 0 2px).
-    let leg_x = content_x
     let leg_y = std.f64.max(0.0, border_top * 0.5 - leg_b.rect.h * 0.5)
     shift_box_tree(mut state, mut leg_b, leg_x - leg_b.rect.x, leg_y - leg_b.rect.y)
     legend_boxes.push(move leg_b)
@@ -10365,6 +11151,7 @@ priv fn layout_block_finalize_push(
     href: str,
     move children_boxes: Vec<LayoutBox>,
     mut out: Vec<LayoutBox>,
+    legend: Option<Rect>,
 ) -> () {
     let sid = state.styled.node_style_id(node_id)
     let cursor_y = cursor_y_in
@@ -10397,6 +11184,12 @@ priv fn layout_block_finalize_push(
         mut state, mut fonts, BoxKind.Block, node_id, sid, setup.pad, setup.border, margin,
         setup.box_w, box_h, setup.is_abs_cb, abs_mark, href, move children_boxes,
     )
+    if legend is .Some(lr) {
+        fieldset_paint_around_legend(mut state, mut b, setup.border, lr)
+    }
+    if state.dom.node_tag_is(node_id, "button") {
+        fc_finish_button_element(mut state, mut fonts, mut b, node_id)
+    }
     if mc_info.is_some() {
         let eidx = box_extra_ensure(mut b, mut state.extras)
         state.extras[eidx].column_rules = move col_rules
@@ -10406,6 +11199,17 @@ priv fn layout_block_finalize_push(
         }
     }
     out.push(move b)
+}
+
+// A <fieldset> with a rendered <legend> (Blink FieldsetPainter): its border and background start
+// at the legend's middle (the top border is centred on the legend) and the top border has a gap
+// where the legend is. Drawn as the box's own commands, with the CSS border and background off.
+priv fn fieldset_paint_around_legend(mut state: LayoutState, mut b: LayoutBox, border: EdgeValues, lr: Rect) -> () {
+    let st = state.styled.pool.get(b.style_id)
+    st.legend_off = std.f64.max(0.0, (lr.h - border.top) * 0.5).to_f32()
+    st.legend_x0 = (lr.x - b.rect.x).to_f32()
+    st.legend_x1 = (lr.x - b.rect.x + lr.w).to_f32()
+    b.style_id = state.styled.pool.intern(move st)
 }
 
 priv struct BlockFrame {
@@ -10681,7 +11485,24 @@ priv fn push_block_frame_or_leaf(
         }
         return
     }
-    let setup = compute_block_setup(state, node_id, avail_w, avail_h, forced_outer_w, !parent_floats.is_empty())
+    // A block-level <button> with an auto width is as wide as its content (Blink sizes buttons
+    // like fit-content), not as wide as its container
+    let forced_w = if forced_outer_w.is_none() && state.dom.node_tag_is(node_id, "button") && state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()].width.is_auto() {
+        let bs = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+        let bm = resolve_margin(bs, avail_w)
+        let iw = measure_node_intrinsic(state, fonts, node_id, 0u32)
+        let h_margin = std.f64.max(0.0, bm.left) + std.f64.max(0.0, bm.right)
+        let fit: Option<f64> = .Some(std.f64.max(0.0, std.f64.min(iw.max_w - h_margin + 0.05, avail_w - h_margin)))
+        fit
+    } else {
+        forced_outer_w
+    }
+    let setup = compute_block_setup(state, node_id, avail_w, avail_h, forced_w, !parent_floats.is_empty())
+    if forced_outer_w.is_none() && forced_w.is_some() {
+        // the fit-content button keeps its auto margins (margin: 0 auto centres it)
+        let bs = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+        resolve_auto_h_margins(bs.margin_left.is_auto(), bs.margin_right.is_auto(), avail_w, setup.box_w, block_cb_is_rtl(state, node_id, bs), mut setup.margin)
+    }
     let href = effective_href(state.dom, node_id, inherited_href)
 
     if setup.is_hr_leaf {
@@ -10705,6 +11526,18 @@ priv fn push_block_frame_or_leaf(
             layout_block_try_fast_leaf(mut state, mut fonts, node_id, avail_w, setup, avail_h, href, mut root_out)
         }
         if handled {
+            if state.dom.node_tag_is(node_id, "button") {
+                if !frames.is_empty() {
+                    let p_idx = frames.len() - 1u64
+                    if !frames[p_idx].children_boxes.is_empty() {
+                        let li = frames[p_idx].children_boxes.len() - 1u64
+                        fc_finish_button_element(mut state, mut fonts, mut frames[p_idx].children_boxes[li], node_id)
+                    }
+                } else if !root_out.is_empty() {
+                    let li = root_out.len() - 1u64
+                    fc_finish_button_element(mut state, mut fonts, mut root_out[li], node_id)
+                }
+            }
             counters_exit_node(mut state, prev_cdepth)
             return
         }
@@ -11921,6 +12754,7 @@ priv fn layout_block_push_into(
             }
         }
 
+        let legend_r: Option<Rect> = if frame.legend_boxes.is_empty() { .None } else { .Some(frame.legend_boxes[0].rect) }
         for lb in move frame.legend_boxes {
             frame.children_boxes.push(move lb)
         }
@@ -11943,12 +12777,12 @@ priv fn layout_block_push_into(
             let p_idx = frames.len() - 1u64
             layout_block_finalize_push(
                 mut state, mut fonts, frame.node_id, frame.avail_w, frame.setup, frame.margin, frame.avail_h,
-                frame.cursor_y, frame.abs_mark, frame.href, move frame.children_boxes, mut frames[p_idx].children_boxes,
+                frame.cursor_y, frame.abs_mark, frame.href, move frame.children_boxes, mut frames[p_idx].children_boxes, legend_r,
             )
         } else {
             layout_block_finalize_push(
                 mut state, mut fonts, frame.node_id, frame.avail_w, frame.setup, frame.margin, frame.avail_h,
-                frame.cursor_y, frame.abs_mark, frame.href, move frame.children_boxes, mut out,
+                frame.cursor_y, frame.abs_mark, frame.href, move frame.children_boxes, mut out, legend_r,
             )
         }
         state.layout_depth = saved_d
@@ -12872,6 +13706,9 @@ priv fn layout_flex_box_impl(
                     let h0 = b.rect.h
                     stretch_box_height(mut state, mut b, std.f64.max(floor_h, stretch_h))
                     if b.kind == BoxKind.Svg && std.f64.abs(b.rect.h - h0) > 0.001 { restretch_svg_img(mut state, mut fonts, mut b, it.node_id) }
+                    if std.f64.abs(b.rect.h - h0) > 0.001 && is_form_control_tag(state.dom.node_tag(it.node_id)) {
+                        restretch_form_control(mut state, mut fonts, mut b, it.node_id, child_avail_h)
+                    }
                 }
                 let cross_off = if !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
                     std.f64.max(bm.top, max_baseline - flex_first_baseline_offset(b, state.runs))
@@ -14058,6 +14895,9 @@ priv fn layout_grid_box_impl(
             let h0 = b.rect.h
             stretch_box_height(mut state, mut b, std.f64.max(floor_h, span_h - bm.top - bm.bottom))
             if b.kind == BoxKind.Svg && std.f64.abs(b.rect.h - h0) > 0.001 { restretch_svg_img(mut state, mut fonts, mut b, p.node_id) }
+            if std.f64.abs(b.rect.h - h0) > 0.001 && is_form_control_tag(state.dom.node_tag(p.node_id)) {
+                restretch_form_control(mut state, mut fonts, mut b, p.node_id, child_avail_h)
+            }
         }
         let y_off = match eff_align {
             AlignItems.FlexEnd => span_h - b.rect.h - bm.bottom
@@ -17114,7 +17954,7 @@ priv fn layout_element_push_non_block(
         return
     }
     if is_form_control_tag(tag) {
-        out.push(layout_form_control(mut state, mut fonts, node_id, eff_w, eff_h, inherited_href))
+        out.push(layout_form_control_sized(mut state, mut fonts, node_id, eff_w, eff_h, inherited_href, eff_forced, .None))
         return
     }
     let sid = state.styled.node_style_id(node_id)

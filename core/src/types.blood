@@ -1464,6 +1464,10 @@ pub struct ComputedStyle {
     // 0 = none) and the em/% factor applied since. Chromium keeps these so a generic `monospace`
     // element gets its smaller default size (13px instead of 16px, CSS Fonts 4 §2.5).
     pub font_size_kw: u8 = 4u8
+    // text-underline-offset (inherited): from the alphabetic baseline to the top of the underline
+    // in 1/64 px (Chrome rounds it to whole px), or UNDERLINE_OFFSET_AUTO (the font's position).
+    // An i16 here fits in the padding after font_size_kw: a bigger ComputedStyle costs memory.
+    pub text_underline_offset: i16 = UNDERLINE_OFFSET_AUTO
     pub font_size_kw_mult: f64 = 1.0
     pub font_weight: u16
     pub font_style: FontStyle
@@ -1611,6 +1615,20 @@ pub struct ComputedStyle {
     // On an SVG element: its own declarations, "!" before the important ones. On an HTML element:
     // the inherited SVG-only properties of it and its ancestors, which an <svg> inside inherits.
     pub svg_props: str = ""
+}
+
+// text-underline-offset: auto
+pub const UNDERLINE_OFFSET_AUTO: i16 = -32768i16
+
+// A text-underline-offset length (pt) as ComputedStyle stores it (1/64 px, clamped).
+pub fn underline_offset_from_pt(pt: f64) -> i16 {
+    let q = std.f64.floor(pt * (96.0 / 72.0) * 64.0 + 0.5)
+    std.f64.clamp(q, -32767.0, 32767.0).to_i16()
+}
+
+// The stored text-underline-offset in px (not for UNDERLINE_OFFSET_AUTO).
+pub fn underline_offset_px(v: i16) -> f64 {
+    v.to_f64() / 64.0
 }
 
 pub fn ComputedStyle.default() -> ComputedStyle {
@@ -2172,6 +2190,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.text_decoration_color != b.text_decoration_color
         || a.text_decoration_style != b.text_decoration_style
         || a.text_decoration_thickness != b.text_decoration_thickness
+        || a.text_underline_offset != b.text_underline_offset
         || a.font_variant != b.font_variant || a.direction != b.direction
         || a.font_numeric != b.font_numeric || a.font_feat_on != b.font_feat_on
         || a.font_feat_off != b.font_feat_off

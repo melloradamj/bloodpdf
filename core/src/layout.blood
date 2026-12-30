@@ -4411,6 +4411,9 @@ priv fn first_line_derive_sid(mut state: LayoutState, bsid: u32, sid: u32, mut c
         s.text_decoration_style = f.text_decoration_style
         s.text_decoration_thickness = f.text_decoration_thickness
     }
+    if f.text_underline_offset != b.text_underline_offset {
+        s.text_underline_offset = f.text_underline_offset
+    }
     if sid == bsid {
         // the block's own text: the ::first-line box's background is drawn behind it
         s.background_color = f.background_color

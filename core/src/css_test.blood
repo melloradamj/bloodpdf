@@ -2788,3 +2788,95 @@ test "css custom property keywords: initial makes var() take its fallback, inher
     if g.background_gradient is .Some(lg) { assert css_test_approx(lg.angle_deg, 90.0) }
     assert css_test_sty(st, tree, "j").color == Color.rgb(0, 0, 255)
 }
+
+// Tailwind v4 text sizes: `line-height: var(--tw-leading, var(--text-sm--line-height))` with
+// `--text-sm--line-height: calc(1.25 / .875)`. A unitless calc() is a multiplier like a bare
+// number; read as a length it gave a 1.4pt line height and every line overlapped.
+test "tailwind v4: a unitless calc() line-height is a multiplier" {
+    let html = """
+        <html><head><style>
+            :root { --text-sm: .875rem; --text-sm--line-height: calc(1.25 / .875) }
+            .t { font-size: var(--text-sm); line-height: var(--tw-leading, var(--text-sm--line-height)) }
+            .m { line-height: max(1.5, calc(2 / 2)) }
+        </style></head><body><p id="t" class="t">x</p><p id="m" class="m">y</p><p id="l" style="line-height: calc(10px + 2px)">z</p></body></html>
+    """
+    let dom = parse_html(html)
+    let st = compute_styles(dom, merge_stylesheets([parse_stylesheet(dom.styles[0])]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let t = css_test_sty(st, dom, "t")
+    assert t.line_height_is_mult
+    assert std.f64.abs(t.line_height - 1.25 / 0.875) < 0.001
+    let m = css_test_sty(st, dom, "m")
+    assert m.line_height_is_mult && css_test_approx(m.line_height, 1.5)
+    let l = css_test_sty(st, dom, "l")
+    assert !l.line_height_is_mult && css_test_approx(l.line_height, 9.0)
+}
+
+// Tailwind v4's rounded-full is `border-radius: calc(infinity * 1px)`.
+test "tailwind v4: calc() knows the infinity, pi and e constants" {
+    let r = parse_calc_expr("calc(infinity * 1px)", 12.0, 12.0, 600.0, 800.0)
+    assert r is .Some(_)
+    if r is .Some(l) { assert l.kind == LengthKind.Pt && l.value > 1000000.0 }
+    let z = parse_calc_expr("calc(infinity * 0px + 3px)", 12.0, 12.0, 600.0, 800.0)
+    if z is .Some(l) { assert css_test_approx(l.value, 2.25) } else { assert false }
+    let p = parse_calc_expr("calc(pi * 10px)", 12.0, 12.0, 600.0, 800.0)
+    if p is .Some(l) { assert std.f64.abs(l.value - 23.5619) < 0.01 } else { assert false }
+    let e = parse_calc_expr("calc(-e * 1pt)", 12.0, 12.0, 600.0, 800.0)
+    if e is .Some(l) { assert std.f64.abs(l.value + 2.71828) < 0.001 } else { assert false }
+    assert parse_calc_expr("calc(foo * 1px)", 12.0, 12.0, 600.0, 800.0) is .None
+}
+
+// Tailwind v4's ring: `--tw-ring-shadow: var(--tw-ring-inset,) 0 0 0 calc(1px + ...) ...`. The
+// empty fallback substitutes nothing; it used to make the whole box-shadow invalid.
+test "tailwind v4: var() with an empty fallback substitutes nothing" {
+    assert resolve_var_refs("var(--a,) 0 0 0 1px red", []) == " 0 0 0 1px red"
+    assert resolve_var_refs("var(--a,)", []) == ""
+    assert resolve_var_refs("var(--a, ) x", ["--a", "inset"]) == "inset x"
+    assert resolve_var_refs("var(--a) x", []) == ""
+    let html = """
+        <html><head><style>
+            .r { --tw-ring-color: red; --tw-ring-shadow: var(--tw-ring-inset,) 0 0 0 calc(1px + 0px) var(--tw-ring-color, currentcolor); box-shadow: var(--tw-ring-shadow) }
+        </style></head><body><div id="r" class="r">x</div></body></html>
+    """
+    let dom = parse_html(html)
+    let st = compute_styles(dom, merge_stylesheets([parse_stylesheet(dom.styles[0])]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let r = css_test_sty(st, dom, "r")
+    assert r.box_shadows.len() == 1
+}
+
+// Tailwind v4's divide-x sets `border-inline-style`, opacity-50 is `opacity: 50%`, and
+// underline-offset-2 is `text-underline-offset: 2px`.
+test "tailwind v4: border-inline/block longhand pairs, opacity percentages, text-underline-offset" {
+    let html = """
+        <html><head><style>
+            .x { border: 0 solid red; border-inline-style: dashed; border-inline-width: 1px 3px; border-block-color: blue; border-block-width: 2px }
+            .rtl { direction: rtl; border-inline-width: 1px 3px }
+            .o { opacity: 50% }
+            .u { text-underline-offset: 2px }
+            .u2 { text-underline-offset: 25% }
+        </style></head><body><div id="x" class="x">x</div><div id="rtl" class="rtl">x</div><div id="o" class="o">o</div>
+        <p id="u" class="u">u<span id="ui">i</span></p><p id="u2" class="u2" style="font-size: 20pt">v</p><p id="ua">w</p></body></html>
+    """
+    let dom = parse_html(html)
+    let st = compute_styles(dom, merge_stylesheets([parse_stylesheet(dom.styles[0])]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let x = css_test_sty(st, dom, "x")
+    assert x.border_left.style == BorderStyle.Dashed && x.border_right.style == BorderStyle.Dashed
+    assert x.border_top.style == BorderStyle.Solid
+    assert css_test_approx(x.border_left.width, 0.75) && css_test_approx(x.border_right.width, 2.25)
+    assert css_test_approx(x.border_top.width, 1.5) && css_test_approx(x.border_bottom.width, 1.5)
+    assert x.border_top.color == Color.rgb(0, 0, 255) && x.border_left.color == Color.rgb(255, 0, 0)
+    let rtl = css_test_sty(st, dom, "rtl")
+    assert css_test_approx(rtl.border_right.width, 0.75) && css_test_approx(rtl.border_left.width, 2.25)
+    assert css_test_approx(css_test_sty(st, dom, "o").opacity, 0.5)
+    let u = css_test_sty(st, dom, "u")
+    assert u.text_underline_offset == 128i16
+    let ui = css_test_sty(st, dom, "ui")
+    assert ui.text_underline_offset == 128i16
+    let u2 = css_test_sty(st, dom, "u2")
+    assert u2.text_underline_offset == underline_offset_from_pt(5.0)
+    assert css_test_sty(st, dom, "ua").text_underline_offset == UNDERLINE_OFFSET_AUTO
+    assert css_prop_is_read("border-inline-style", false)
+    assert css_prop_is_read("border-block-color", false)
+    assert css_prop_is_read("text-underline-offset", false)
+    assert css_prop_is_read("font-variation-settings", false)
+    assert css_prop_is_read("font-optical-sizing", false)
+}

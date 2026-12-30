@@ -3067,7 +3067,7 @@ test "engine warns once per render for each CSS property it does not read" {
     </style></head><body>
       <p class="a" style="writing-mode: vertical-rl; filter: blur(1px); background-repeat: space">x</p>
       <svg width="10" height="10"><rect width="10" height="10" style="fill: blue; stroke-width: 2; paint-order: stroke"/></svg>
-      <table><tr><td style="text-underline-offset: 2px">y</td></tr></table>
+      <table><tr><td style="text-emphasis-style: dot">y</td></tr></table>
     </body></html>
     """
     let res = render_html_to_pdf(html, RenderOptions.default())
@@ -3080,7 +3080,7 @@ test "engine warns once per render for each CSS property it does not read" {
     assert u[2] == "-webkit-line-clamp"
     assert u[3] == "writing-mode"
     assert u[4] == "paint-order"
-    assert u[5] == "text-underline-offset"
+    assert u[5] == "text-emphasis-style"
 }
 
 test "engine warns for unread CSS properties in the late rows of a streamed table" {

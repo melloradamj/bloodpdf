@@ -1658,6 +1658,9 @@ priv struct CssCalcVal {
 
 priv const CSS_MAX_DEPTH: u32 = 128
 
+// What calc() uses for `infinity`: Chrome's largest layout length (2^25 px, in px units).
+priv const CSS_CALC_INFINITY: f64 = 33554428.0
+
 priv struct CssCalcParser {
     src: str
     pos: u64
@@ -1913,6 +1916,26 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
         }
     }
     if p.pos == start {
+        // Math constants (CSS Values 4): `infinity` is how Tailwind v4 writes
+        // a pill radius (`calc(infinity * 1px)`). Chrome clamps an infinite
+        // length to its largest layout value, so use a large finite number
+        // (no NaN or inf reaches layout; `infinity * 0` stays 0).
+        while p.pos < p.src.len() && (std.text.is_ascii_alpha(p.src.byte(p.pos)) || p.src.byte(p.pos) == '-') {
+            p.pos += 1
+        }
+        let ident = std.text.ascii_lower_str(css_slice(p.src, start, p.pos))
+        if ident == "infinity" {
+            return .Some(CssCalcVal { pt: CSS_CALC_INFINITY, pct: 0.0, is_number: true })
+        }
+        if ident == "-infinity" {
+            return .Some(CssCalcVal { pt: -CSS_CALC_INFINITY, pct: 0.0, is_number: true })
+        }
+        if ident == "pi" {
+            return .Some(CssCalcVal { pt: 3.141592653589793, pct: 0.0, is_number: true })
+        }
+        if ident == "e" {
+            return .Some(CssCalcVal { pt: 2.718281828459045, pct: 0.0, is_number: true })
+        }
         return .None
     }
     let num_str = css_slice(p.src, start, p.pos)
@@ -1947,6 +1970,27 @@ priv fn parse_calc_expr_ch(raw: str, em_pt: f64, rem_pt: f64, vw_pt: f64, vh_pt:
     } else {
         .Some(Length.calc(v.pt, v.pct))
     }
+}
+
+// A calc()/min()/max()/clamp() whose result is a plain number (no unit), as
+// `line-height: calc(1.25 / .875)` (Tailwind v4's --text-sm--line-height).
+// `.None` when it is not a math function or the result has a unit.
+priv fn css_calc_number(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    let lower = std.text.ascii_lower_str(t)
+    let is_math = lower.starts_with("calc(") || lower.starts_with("min(") || lower.starts_with("max(") || lower.starts_with("clamp(")
+    if !is_math || !lower.ends_with(")") {
+        return .None
+    }
+    // Evaluate the whole token as one factor so min()/max()/clamp() work too.
+    let n = t.len()
+    let p = CssCalcParser { src: t, pos: 0, em_pt: 16.0, rem_pt: 16.0, vw_pt: 0.0, vh_pt: 0.0, ch_pt: 8.0, depth: 0 }
+    let .Some(v) = css_calc_parse_expr(mut p) else { return .None }
+    p.skip_ws()
+    if p.pos < n || !v.is_number {
+        return .None
+    }
+    .Some(v.pt)
 }
 
 pub fn parse_calc_expr(raw: str, em_pt: f64, rem_pt: f64, vw_pt: f64, vh_pt: f64) -> Option<Length> {
@@ -2237,9 +2281,13 @@ priv fn css_resolve_var_core(
                     .Some(cp) => css_slice(inner, cp + 1, inner.len()).trim()
                     .None => ""
                 }
+                // `var(--x,)` has an empty fallback: it substitutes nothing rather
+                // than making the declaration invalid (Tailwind v4's ring shadow
+                // starts with `var(--tw-ring-inset,)`).
+                let has_fallback = comma_pos is .Some(_)
                 // Cycle detection via visited set (CSS Custom Properties Level 1 §3)
                 if visited.contains(var_name.clone()) {
-                    if !fallback.is_empty() {
+                    if has_fallback {
                         if css_resolve_var_core(fallback, flat_kv, nodes, node_id, node_props, visited, depth + 1) is .Some(fb) {
                             out.push_str(fb)
                             i = j + 1
@@ -2262,7 +2310,7 @@ priv fn css_resolve_var_core(
                 }
                 if resolved_opt is .Some(val) {
                     out.push_str(val)
-                } else if !fallback.is_empty() {
+                } else if has_fallback {
                     if css_resolve_var_core(fallback, flat_kv, nodes, node_id, node_props, visited, depth + 1) is .Some(fb) {
                         out.push_str(fb)
                     } else {
@@ -5682,6 +5730,15 @@ priv fn css_apply_line_height(mut style: ComputedStyle, raw: str, em_pt: f64, ct
         style.line_height_is_normal = false
         return
     }
+    // A unitless calc() is a multiplier like a bare number, not a length.
+    if css_calc_number(t) is .Some(mult) {
+        if mult >= 0.0 {
+            style.line_height = mult
+            style.line_height_is_mult = true
+            style.line_height_is_normal = false
+        }
+        return
+    }
     if parse_length_value(raw, em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(l) {
         if l.kind == LengthKind.Pt {
             style.line_height = l.value
@@ -6062,10 +6119,10 @@ priv fn css_parse_text_decoration_style(v_lower: str) -> Option<TextDecorationSt
 }
 
 priv fn css_prop_is_inherited(prop: str) -> bool {
-    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;list-style-image;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;font-variant-numeric;font-feature-settings;", prop)
+    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;list-style-image;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;font-variant-numeric;font-feature-settings;text-underline-offset;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;list-style-image;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;list-style-image;text-underline-offset;"
 
 priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_parent: bool, prop: str) -> bool {
     let pid = packed_str_idx(CSS_COPY_PROPS, prop)
@@ -6134,6 +6191,7 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         59 => dst.font_numeric = src.font_numeric
         60 => { dst.font_feat_on = src.font_feat_on; dst.font_feat_off = src.font_feat_off }
         61 => dst.list_style_image_url = src.list_style_image_url.clone()
+        62 => dst.text_underline_offset = src.text_underline_offset
         _ => return false
     }
     true
@@ -6489,7 +6547,7 @@ priv fn css_resolve_logical_prop(prop: str, is_rtl: bool) -> str {
     "${pfx}${side}${tail}"
 }
 
-const CSS_BDR_PROPS: str = ";border;border-inline;border-block;border-top;border-right;border-bottom;border-left;border-width;border-style;border-color;border-top-width;border-right-width;border-bottom-width;border-left-width;border-top-style;border-right-style;border-bottom-style;border-left-style;border-top-color;border-right-color;border-bottom-color;border-left-color;"
+const CSS_BDR_PROPS: str = ";border;border-inline;border-block;border-top;border-right;border-bottom;border-left;border-width;border-style;border-color;border-top-width;border-right-width;border-bottom-width;border-left-width;border-top-style;border-right-style;border-bottom-style;border-left-style;border-top-color;border-right-color;border-bottom-color;border-left-color;border-inline-width;border-inline-style;border-inline-color;border-block-width;border-block-style;border-block-color;"
 
 priv fn css_apply_border_prop(
     mut bt: BorderSide,
@@ -6565,7 +6623,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;text-underline-offset;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -6577,6 +6635,21 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         if is_inh || prop != "flex" || v_lower == "unset" {
             if css_copy_single_prop(mut style, parent, is_inh, prop) { return }
         }
+    }
+    // border-inline-{width,style,color} / border-block-*: one value for both sides or
+    // `start end` (Tailwind's divide-x sets border-inline-style).
+    let lb = packed_str_idx(";border-inline-width;border-inline-style;border-inline-color;border-block-width;border-block-style;border-block-color;", prop)
+    if lb >= 0 {
+        let toks = css_split_ws_tokens(val)
+        if toks.len() == 1 || toks.len() == 2 {
+            let tail = match lb % 3 { 0 => "width", 1 => "style", _ => "color" }
+            let (s1, s2): (str, str) = if lb >= 3 { ("top", "bottom") } else if is_rtl { ("right", "left") } else { ("left", "right") }
+            let v1 = toks[0].clone()
+            let v2 = if toks.len() == 2 { toks[1].clone() } else { toks[0].clone() }
+            css_apply_declaration(mut style, parent, "border-$s1-$tail", v1, ctx)
+            css_apply_declaration(mut style, parent, "border-$s2-$tail", v2, ctx)
+        }
+        return
     }
     if prop.starts_with("border")
         && css_apply_border_prop(mut style.border_top, mut style.border_right, mut style.border_bottom, mut style.border_left, prop, val, style.color, ctx)
@@ -6627,7 +6700,18 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             if v_lower == "auto" { style.z_index = 0 }
             else if css_parse_i32(v_lower) is .Some(z) { style.z_index = z }
         }
-        8 => { if css_parse_f64(v_lower) is .Some(o) { style.opacity = std.f64.clamp(o, 0.0, 1.0) } }
+        8 => {
+            // <number> or <percentage> (CSS Color 4: Tailwind v4 writes `opacity: 50%`), or a
+            // unitless calc()
+            let o_opt: Option<f64> = if v_lower.ends_with("%") {
+                match css_parse_f64(css_slice(v_lower, 0, v_lower.len() - 1)) { .Some(p) => .Some(p / 100.0), .None => .None }
+            } else if css_parse_f64(v_lower) is .Some(o) {
+                .Some(o)
+            } else {
+                css_calc_number(v_lower)
+            }
+            if o_opt is .Some(o) { style.opacity = std.f64.clamp(o, 0.0, 1.0) }
+        }
         9 => css_set_len(mut style.top, val, ctx)
         10 => css_set_len(mut style.right, val, ctx)
         11 => css_set_len(mut style.bottom, val, ctx)
@@ -7066,6 +7150,18 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 if !uri.is_empty() { style.list_style_image_url = uri }
             }
         }
+        164 => {
+            if v_lower == "auto" {
+                style.text_underline_offset = UNDERLINE_OFFSET_AUTO
+            } else if v_lower.ends_with("%") {
+                // A percentage of the element's font size (CSS Text Decoration 4 §4.3)
+                if css_parse_f64(css_slice(v_lower, 0, v_lower.len() - 1)) is .Some(p) {
+                    style.text_underline_offset = underline_offset_from_pt(p / 100.0 * style.font_size)
+                }
+            } else if css_pt(val, ctx) is .Some(dv) {
+                style.text_underline_offset = underline_offset_from_pt(dv)
+            }
+        }
         _ => {}
     }
 }
@@ -7348,6 +7444,7 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.word_break_keep_all = parent.word_break_keep_all
     s.hyphens_none = parent.hyphens_none
     s.overflow_wrap_break = parent.overflow_wrap_break
+    s.text_underline_offset = parent.text_underline_offset
     if !parent.svg_props.is_empty() {
         s.svg_props = parent.svg_props.clone()
     }
@@ -9395,8 +9492,11 @@ pub fn resolve_page_style(
 
 // Properties with no effect on a printed page (or that bloodpdf draws like Chrome without
 // reading them: empty-cells), and prefixed names Chrome ignores too (-webkit-text-decoration*).
-// Skipping them draws what Chrome draws, so they get no warning.
-const CSS_NO_PAPER_PROPS: str = ";cursor;pointer-events;user-select;print-color-adjust;color-adjust;will-change;transition;transition-property;transition-duration;transition-timing-function;transition-delay;transition-behavior;font-smoothing;font-smooth;text-size-adjust;text-rendering;caret-color;accent-color;appearance;resize;touch-action;tap-highlight-color;touch-callout;overflow-scrolling;scrollbar-width;scrollbar-color;scrollbar-gutter;speak;empty-cells;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-skip;"
+// Skipping them draws what Chrome draws, so they get no warning. font-variation-settings and
+// font-optical-sizing only pick values on a variable font's axes; the fonts bloodpdf embeds are
+// static (no variation axes), so Chrome draws them unchanged too (Tailwind's preflight sets
+// `font-variation-settings: normal` on every page).
+const CSS_NO_PAPER_PROPS: str = ";font-variation-settings;font-optical-sizing;cursor;pointer-events;user-select;print-color-adjust;color-adjust;will-change;transition;transition-property;transition-duration;transition-timing-function;transition-delay;transition-behavior;font-smoothing;font-smooth;text-size-adjust;text-rendering;caret-color;accent-color;appearance;resize;touch-action;tap-highlight-color;touch-callout;overflow-scrolling;scrollbar-width;scrollbar-color;scrollbar-gutter;speak;empty-cells;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-skip;"
 
 // Whether the engine reads a property (CSS_DECL_PROPS, CSS_BDR_PROPS, their logical forms, the
 // -webkit- aliases; on SVG elements also SVG_PROP_NAMES), or skipping it changes nothing on

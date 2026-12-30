@@ -5057,6 +5057,27 @@ pub fn FontRegistry.subset_glyph_ink(reg: FontRegistry, font_id: u32, gid: u16) 
     }
 }
 
+// The advance (pt) a run glyph id has in layout (measure_text's, not the /W array's rounded
+// 1/1000 em) at `font_size`; -1 when unknown (Standard 14 fonts, width-adjusted alias glyphs).
+pub fn FontRegistry.subset_glyph_layout_adv(reg: FontRegistry, font_id: u32, gid: u16, font_size: f64) -> f64 {
+    if font_id < 14 {
+        return -1.0
+    }
+    let idx = (font_id - 14).to_u64()
+    if idx >= reg.ttfs.len() {
+        return -1.0
+    }
+    let g = gid.to_u64()
+    if g >= reg.ttfs[idx].new_to_orig.len() {
+        return -1.0
+    }
+    if g < reg.ttfs[idx].gid_adv_override.len() && reg.ttfs[idx].gid_adv_override[g] != 0xFFFFu16 {
+        return -1.0
+    }
+    let orig = reg.ttfs[idx].new_to_orig[g]
+    ttf_raw_advance_width(reg.ttfs[idx].ttf, orig).to_f64() * font_adv_pt_per_unit(font_size, reg.ttfs[idx].ttf.units_per_em)
+}
+
 // Zero-copy glyf bounding-box horizontal center in 1000-unit space for fallback mark centering
 priv fn ttf_glyph_bbox_x_center_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<f64> {
     let g = orig_gid.to_u64()

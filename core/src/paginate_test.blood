@@ -2043,6 +2043,58 @@ test "paginate cull_run_to_clip trims glyphs outside the clip like Chrome's PDF 
     }
 }
 
+test "paginate cull_run_to_clip drops each glyph whose ink misses the clip, keeping the others in place" {
+    // Synthetic 'A' ink y 0..700, 'ğ' 0..850 (font size 10pt, baseline 20): a clip ending at
+    // y = 12 meets the tall glyphs only. Skia drops the 'A' between them; the second 'ğ' stays
+    // where it was (the dropped advance goes into the kern after the first one).
+    let (fonts, run) = pt_synth_font_run("ğAğ", 0.0, 20.0)
+    assert run.gids.len() == 3u64
+    if cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 0.0, w: 200.0, h: 12.0 }, fonts) is .Some(r) {
+        assert r.gids.len() == 2u64
+        assert r.gids[0] == run.gids[0] && r.gids[1] == run.gids[2]
+        assert pt_approx(r.x, run.x, 0.001)
+        assert pt_approx(r.width, run.width, 0.01)
+        assert r.kerns.len() >= 1u64
+        let k0 = if run.kerns.is_empty() { 0.0 } else { run.kerns[0] + run.kerns[1] }
+        assert pt_approx(r.kerns[0], k0 + 680.0, 0.01)
+    } else {
+        assert false
+    }
+}
+
+test "paginate cull_run_to_clip tests glyphs at their layout places, not the PDF's rounded widths" {
+    // At 10pt a 1000-unit em advances 13.328125px in layout (FreeType's 26.6 size), but the run's
+    // /W widths at Blink's 0.01px-quantized size (13.33px): the tenth 'A' (680 units) starts at
+    // 9 x 6.7973pt = 61.176pt in layout, 61.185pt by the widths. A clip ending at 61.18pt keeps
+    // it, as Chrome does.
+    let (fonts, run) = pt_synth_font_run("AAAAAAAAAA", 0.0, 20.0)
+    if cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 0.0, w: 61.18, h: 100.0 }, fonts) is .Some(r) {
+        assert r.gids.len() == 10u64
+    } else {
+        assert false
+    }
+    if cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 0.0, w: 61.17, h: 100.0 }, fonts) is .Some(r) {
+        assert r.gids.len() == 9u64
+    } else {
+        assert false
+    }
+}
+
+test "paginate a shrunk page culls at Chrome's page clip, the page area truncated to a LayoutUnit" {
+    // A4 (596pt) with 39pt margins at a 2/3 scale: the page area is 1036px in layout, 518pt drawn;
+    // Chrome clips the page content at that truncated to a LayoutUnit in page space
+    // (690.65625px = 517.9921875pt), in layout units 776.98828pt, 1/64 px short of the 777pt
+    // the shrunk document is laid out on
+    let opts = RenderOptions.default()
+    opts.margin_left = 39.0
+    opts.margin_right = 39.0
+    opts.content_scale = 2.0 / 3.0
+    let pb = new_page_builder(Stylesheet { rules: [], page_rules: [], font_faces: [] }, opts, 0u32)
+    assert pt_approx(pb.content_w, 777.0, 0.001)
+    let clip = page_content_clip(pb)
+    assert pt_approx(clip.w, 517.9921875 * 1.5, 0.0001)
+}
+
 // A list item whose lines are split across pages (or moved whole by orphans) keeps its marker,
 // on the page of its first line.
 test "paginate list item split across pages keeps its marker with its first line" {
@@ -2588,3 +2640,5 @@ test "paint fx: background-position with edge offsets" {
     }
     assert n == 1u32
 }
+
+

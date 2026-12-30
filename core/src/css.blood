@@ -1784,8 +1784,10 @@ priv fn css_unit_to_pt(val: f64, unit_lower: str, em_pt: f64, rem_pt: f64, vw_pt
     if idx < 0 {
         // Small, large and dynamic viewport units (svh, lvw, dvmin, ...) and
         // the logical vi/vb are all the one print viewport (horizontal text).
+        // Container query units with no container laid out (css_resolve_cq_units replaces those
+        // that have one) are the small viewport's: cqw, cqh, cqmin, cqmax, cqi, cqb.
         let vidx = packed_str_idx(
-            ";svw;svh;svmin;svmax;lvw;lvh;lvmin;lvmax;dvw;dvh;dvmin;dvmax;vi;vb;svi;svb;lvi;lvb;dvi;dvb;",
+            ";svw;svh;svmin;svmax;lvw;lvh;lvmin;lvmax;dvw;dvh;dvmin;dvmax;vi;vb;svi;svb;lvi;lvb;dvi;dvb;cqw;cqh;cqmin;cqmax;cqi;cqb;",
             unit_lower,
         )
         if vidx < 0 { return .None }
@@ -1795,7 +1797,7 @@ priv fn css_unit_to_pt(val: f64, unit_lower: str, em_pt: f64, rem_pt: f64, vw_pt
             2 => std.f64.min(vw_pt, vh_pt) / 100.0
             _ => std.f64.max(vw_pt, vh_pt) / 100.0
         }
-        let vmult = if vidx >= 12 { if vidx % 2 == 0 { vw_pt / 100.0 } else { vh_pt / 100.0 } } else { mult }
+        let vmult = if vidx >= 20 && vidx < 24 { mult } else if vidx >= 12 { if vidx % 2 == 0 { vw_pt / 100.0 } else { vh_pt / 100.0 } } else { mult }
         return .Some(CssCalcVal { pt: val * vmult, pct: 0.0, is_number: false })
     }
     if idx == 17 { return .Some(CssCalcVal { pt: 0.0, pct: val, is_number: false }) }
@@ -9056,7 +9058,8 @@ priv fn css_add_sheet_rules(
     mut has_cq: bool,
 ) {
     for r in sheet.rules {
-        if r.container != 0u32 || (!is_ua && (for d in r.declarations { if css_value_has_cq_unit(d.value) { break true } } else { false })) {
+        // A rule inside @container, a cq unit, or a query container (cq units in style="" use it).
+        if r.container != 0u32 || (!is_ua && (for d in r.declarations { if css_value_has_cq_unit(d.value) || d.property == "container-type" || d.property == "container" { break true } } else { false })) {
             has_cq = true
         }
         if css_parse_complex_selector(r.selector) is .Some(cs) {

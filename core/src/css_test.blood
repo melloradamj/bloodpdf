@@ -3370,3 +3370,13 @@ test "animations print at time 0: first keyframe, fill modes, delays, directions
     // Ended with a forwards fill: the last keyframe.
     assert css_test_approx(css_test_sty(st, tree, "a20").opacity, 1.0)
 }
+
+test "cq units with no container are the small viewport's" {
+    let l = parse_length_value("10cqw", 12.0, 12.0, 600.0, 800.0)
+    assert l is .Some(_)
+    if l is .Some(v) { assert css_test_approx(v.value, 60.0) }
+    let h = parse_length_value("10cqb", 12.0, 12.0, 600.0, 800.0)
+    if h is .Some(v) { assert css_test_approx(v.value, 80.0) } else { assert false }
+    let m = parse_length_value("10cqmax", 12.0, 12.0, 600.0, 800.0)
+    if m is .Some(v) { assert css_test_approx(v.value, 80.0) } else { assert false }
+}

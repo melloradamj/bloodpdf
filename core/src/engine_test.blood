@@ -1346,6 +1346,33 @@ test "engine shrinks a document wider than the page to fit, like Chrome printing
     assert !engine_test_bytes_contains_ascii(fits.pdf_bytes.view_of(), " re\nW n\n")
 }
 
+priv fn engine_test_mc_doc(wide: u64) -> str {
+    let blocks = ""
+    for i in 1..9u64 {
+        let w = if i == wide { "500px" } else { "auto" }
+        blocks.push("<div style=\"height:100px;width:$w;background:#ccc\"></div>")
+    }
+    "<html><body><div style=\"height:900px\"></div><div style=\"column-count:2;column-gap:0\">$blocks</div></body></html>"
+}
+
+// Chrome decides shrink to fit after laying multi-column content out page by page. Eight 100px
+// blocks in two columns after a 900px spacer: the page's last 109px hold blocks 1 and 2 side by
+// side, the next page blocks 3-5 and 6-8. A 500px wide block (its 333px column overflowed)
+// in a left column stays inside the page; in a right column it passes the page edge
+// (8 + 333 + 500 = 841px on a 682px page area: shrunk to 81%). The layout's single run of
+// columns (blocks 1-4, then 5-8) put block 5 on the right and block 2 on the left.
+test "engine shrinks multi-column content to fit as laid out on the pages, like Chrome" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let left = render_html_to_pdf(engine_test_mc_doc(5u64), opts)
+    assert left.page_count == 2u32
+    assert left.warnings.is_empty()
+    let right = render_html_to_pdf(engine_test_mc_doc(2u64), opts)
+    assert right.page_count == 2u32
+    assert right.warnings.len() == 1u64
+    assert right.warnings[0].starts_with("info: content wider than page: shrunk to 81%")
+}
+
 test "engine shrinks at most to two thirds and cuts content still wider" {
     let opts = RenderOptions.default()
     opts.compress = false
@@ -1786,11 +1813,12 @@ test "the measuring pass runs only for enough table rows and hands the input bac
     assert p.take_kept_input() == expect
 }
 
-test "engine warns when multi-column content lands in the last column past the page edge" {
+test "engine shrinks the page when multi-column content lands in the last column past its edge" {
     // 260pt x 160pt page area; the columns start 100pt down, so 3 lines fit per column there.
     // Laid out unbounded (10 lines a column) the long word is in the first column and stays on
     // the page; on the page it lands in the second column and passes the page edge, where
-    // Chrome (which lays columns out page by page) would shrink the page.
+    // Chrome (which lays columns out page by page) shrinks the page: so does the engine, laying
+    // the document out again.
     let b = std.bytes.Bytes.new()
     b.push_str("<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; } p { margin: 0; } .m { columns: 2; column-gap: 0; }</style></head><body><div style=\"height: 100pt\"></div><div class=\"m\">")
     for i in 1..21 {
@@ -1806,7 +1834,7 @@ test "engine warns when multi-column content lands in the last column past the p
     let html = b.to_str()?
     let res = render_html_to_pdf(html, RenderOptions.default())
     assert res.warnings.len() == 1u64
-    assert res.warnings[0].starts_with("content wider than page: multi-column")
+    assert res.warnings[0].starts_with("info: content wider than page: shrunk to ")
     // The same columns with the word short enough for its column: no warning.
     let short = html.replace("WWWWWWWWWWWWWWWWWWWW", "WWWWWWWW")
     let ok = render_html_to_pdf(short, RenderOptions.default())

@@ -19924,7 +19924,19 @@ priv fn layout_document_fit_impl(
     let cache = std.mem.replace(mut ext_images, ImageCache.new())
     let state = layout_state_new(move dom, move styled, move cache, viewport_w, viewport_h, move named_dims, enable_lazy_tables, options.table_col_hints.clone())
     let root_box = layout_state_root(mut state, mut fonts, content_w, content_h)
-    let doc_w = document_overflow_right(root_box, state.styled.pool, state.edges, state.runs)
+    // The content of multi-column containers that pagination lays out again page by page does
+    // not count here: whether it passes the page edge is known once it is on the pages
+    // (PaginationOutput.mc_over), and the engine then lays the document out again at least
+    // that wide (options.force_doc_w). When other content makes the document wider than the
+    // page, the columns count as laid out here.
+    let (doc_w_flow, doc_w_all) = document_overflow_right_split(root_box, state.styled.pool, state.edges, state.runs, state.extras.view_of())
+    let doc_w = if options.force_doc_w > 0.0 {
+        std.f64.max(doc_w_flow, options.force_doc_w)
+    } else if doc_w_flow > content_w + PRINT_SHRINK_TOLERANCE_PT {
+        doc_w_all
+    } else {
+        doc_w_flow
+    }
     if doc_w <= content_w + PRINT_SHRINK_TOLERANCE_PT || content_w <= 0.0 {
         return layout_state_finish(move state, move root_box, mut ext_images, move anon_undo)
     }

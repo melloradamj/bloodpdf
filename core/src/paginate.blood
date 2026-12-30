@@ -22,12 +22,16 @@ pub struct PaginationOutput {
     pub pages: Vec<PageDisplayList>
     pub outlines: Vec<OutlineEntry>
     pub warnings: Vec<str>
+    // How far right the content of multi-column containers in the block flow reaches, as
+    // placed on the pages (Paginator.mc_over)
+    pub mc_over: f64 = 0.0
 }
 
 pub struct CompressedPaginationOutput {
     pub pages: Vec<CompressedPage>
     pub outlines: Vec<OutlineEntry>
     pub warnings: Vec<str>
+    pub mc_over: f64 = 0.0
 }
 
 @derive(Copy)
@@ -139,6 +143,13 @@ priv struct Paginator {
     // page end: it goes on at the top of the next page, at its offset below the break, while the
     // flow goes on after the box itself (Chrome fragments overflow; what follows overlaps it).
     overflow_pending: Vec<OverflowPiece>
+    // The right edge (from the page area's left, in layout units) of the content of the
+    // multi-column containers in the block flow, as placed on the pages: Chrome measures the
+    // document for shrink to fit after it has laid the columns out page by page, which the
+    // layout's one unfragmented run of columns does not show (document_overflow_right_split
+    // leaves it out). Only kept when the document has such containers (has_flow_mc).
+    mc_over: f64
+    has_flow_mc: bool
     // Things the paginator found that Chrome would do differently (the render should fall back)
     warnings: Vec<str>
     // Space the box being placed must leave after its last fragment: the block-end border and
@@ -577,6 +588,8 @@ priv fn Paginator.new(
         abs_next_token: 0u32
         abs_pending: []
         overflow_pending: []
+        mc_over: 0.0
+        has_flow_mc: extras_have_flow_mc(extras.view_of())
         warnings: []
         end_reserve: 0.0
         after_forced_break: false
@@ -2353,6 +2366,12 @@ priv fn Paginator.place_atomic(mut p: Paginator, move box: LayoutBox, x_offset: 
     if box.rect.h > rem + FRAG_EPS && !p.page_is_empty {
         p.advance_page()
     }
+    if p.has_flow_mc {
+        let mc_r = flow_mc_content_right(box, p.style_pool, p.run_pool, p.extras.view_of(), 0u32)
+        if mc_r > 0.0 {
+            p.note_mc_right(mc_r + x_offset)
+        }
+    }
     // Monolithic content taller than the page: Chrome slices it at each page end and prints
     // the rest on the next pages; what follows comes after its end there.
     if box.rect.h > p.remaining_h() + FRAG_EPS && p.page_is_empty && p.page_content_h() > 1.0 {
@@ -2730,9 +2749,7 @@ priv fn Paginator.place_multicol_slot(mut p: Paginator, mut slot: Option<LayoutB
         // wider than the page, and Chrome shrinks the page (which this layout did not see).
         for k in kids.view_of() {
             let (_, _, kx1, _) = box_scrollable_overflow(k, p.style_pool, p.run_pool, 0u32)
-            if kx1 + x_offset > p.pages[p.cur_page.to_u64()].content_w + 0.75 && p.warnings.is_empty() {
-                p.warnings.push("content wider than page: multi-column content passes the page edge (Chrome would shrink the page)")
-            }
+            p.note_mc_right(kx1 + x_offset)
         }
         let rect = Rect { x: ox, y: oy, w: bw, h }
         let cr = Rect {
@@ -5914,6 +5931,135 @@ priv fn box_scrollable_overflow(
         )
     }
     (x0, y0, x1, y1)
+}
+
+// A multi-column container that pagination lays out again page by page (no set height): its
+// columns on the pages differ from the layout's single run of them.
+priv fn is_refragmentable_mc(b: LayoutBox, extras: [LayoutExtra]) -> bool {
+    if b.extra_id == BOX_EXTRA_NONE || b.extra_id.to_u64() >= extras.len() {
+        return false
+    }
+    let ex = extras[b.extra_id.to_u64()]
+    if ex.multicol_info() is .Some(info) {
+        return info.fixed_h < 0.0 && !ex.mc_flow.is_empty()
+    }
+    false
+}
+
+priv fn extras_have_flow_mc(extras: [LayoutExtra]) -> bool {
+    for ex in extras {
+        if !ex.mc_info.is_empty() && !ex.mc_flow.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+// A box in the block flow whose content's overflow counts for the document as it is: a block
+// (or anonymous block), in flow, not floated, transformed or clipping. The paginator reaches a
+// multi-column container through such boxes only by placing it (or a block around it).
+priv fn in_block_flow_chain(b: LayoutBox, style_pool: StylePool) -> bool {
+    let sid = b.style_id.to_u64()
+    if sid >= style_pool.styles.len() || (b.kind != BoxKind.Block && b.kind != BoxKind.Anonymous) {
+        return false
+    }
+    let st = style_pool.styles[sid]
+    (st.position == Position.Static || st.position == Position.Relative)
+        && st.float == FloatKind.None
+        && st.transforms.is_empty()
+        && st.overflow == Overflow.Visible
+}
+
+// box_scrollable_overflow without the content of the multi-column containers that pagination
+// lays out again, reached through the block flow (in_block_flow_chain); `mc_x1` gets how far
+// right that content reaches in the layout's single run of columns.
+priv fn box_overflow_without_flow_mc(
+    b: LayoutBox,
+    style_pool: StylePool,
+    run_pool: TextRunPool,
+    extras: [LayoutExtra],
+    depth: u32,
+    mut mc_x1: f64,
+) -> (f64, f64, f64, f64) {
+    if depth >= MAX_PAGINATE_DEPTH || !in_block_flow_chain(b, style_pool) {
+        return box_scrollable_overflow(b, style_pool, run_pool, depth)
+    }
+    let x0 = b.rect.x
+    let y0 = b.rect.y
+    let x1 = b.rect.x + std.f64.max(0.0, b.rect.w)
+    let y1 = b.rect.y + std.f64.max(0.0, b.rect.h)
+    let is_mc = is_refragmentable_mc(b, extras)
+    let rs = b.run_start.to_u64()
+    for k in 0..b.run_len.to_u64() {
+        if rs + k >= run_pool.len() {
+            break
+        }
+        let rc = run_pool.get(rs + k)
+        let rx = rc.x.to_f64()
+        x0 = std.f64.min(x0, rx)
+        x1 = std.f64.max(x1, rx + std.f64.max(0.0, rc.width.to_f64()))
+    }
+    for i in 0..b.children.len() {
+        if is_mc {
+            let (_, _, cx1, _) = box_scrollable_overflow(b.children[i], style_pool, run_pool, depth + 1u32)
+            mc_x1 = std.f64.max(mc_x1, cx1)
+        } else {
+            let (cx0, cy0, cx1, cy1) = box_overflow_without_flow_mc(b.children[i], style_pool, run_pool, extras, depth + 1u32, mut mc_x1)
+            x0 = std.f64.min(x0, cx0)
+            y0 = std.f64.min(y0, cy0)
+            x1 = std.f64.max(x1, cx1)
+            y1 = std.f64.max(y1, cy1)
+        }
+    }
+    (x0, y0, x1, y1)
+}
+
+// The document's right edge as document_overflow_right gives it, and without the content of
+// the multi-column containers in the block flow that pagination lays out again page by page
+// (first): Chrome measures the document after that, so whether those columns pass the page
+// edge is known only once they are on the pages (PaginationOutput.mc_over).
+pub fn document_overflow_right_split(
+    root: LayoutBox,
+    style_pool: StylePool,
+    edge_pool: EdgePool,
+    run_pool: TextRunPool,
+    extras: [LayoutExtra],
+) -> (f64, f64) {
+    let eid = root.edges_id.to_u64()
+    let root_x = if eid < edge_pool.edges.len() { edge_pool.edges[eid].margin.left } else { 0.0 }
+    let mc_x1 = 0.0
+    let (_, _, x1, _) = box_overflow_without_flow_mc(root, style_pool, run_pool, extras, 0u32, mut mc_x1)
+    (root_x + x1, root_x + std.f64.max(x1, mc_x1))
+}
+
+// The right edge of the content of the multi-column containers inside a box placed whole
+// (reached through the block flow), in layout units: 0 when there is none.
+priv fn flow_mc_content_right(b: LayoutBox, style_pool: StylePool, run_pool: TextRunPool, extras: [LayoutExtra], depth: u32) -> f64 {
+    if depth >= MAX_PAGINATE_DEPTH || !in_block_flow_chain(b, style_pool) {
+        return 0.0
+    }
+    let r = 0.0
+    if is_refragmentable_mc(b, extras) {
+        for i in 0..b.children.len() {
+            let (_, _, cx1, _) = box_scrollable_overflow(b.children[i], style_pool, run_pool, depth + 1u32)
+            r = std.f64.max(r, cx1)
+        }
+        return r
+    }
+    for i in 0..b.children.len() {
+        r = std.f64.max(r, flow_mc_content_right(b.children[i], style_pool, run_pool, extras, depth + 1u32))
+    }
+    r
+}
+
+// Notes how far right multi-column content placed on a page reaches (x1, from the page area's
+// left). Past the page edge Chrome shrinks the page, which the engine then does by laying the
+// document out again; a renderer that cannot is warned.
+priv fn Paginator.note_mc_right(mut p: Paginator, x1: f64) -> () {
+    p.mc_over = std.f64.max(p.mc_over, x1)
+    if x1 > p.pages[p.cur_page.to_u64()].content_w + 0.75 && p.warnings.is_empty() && p.options.force_doc_w <= 0.0 {
+        p.warnings.push("content wider than page: multi-column content passes the page edge (Chrome would shrink the page)")
+    }
 }
 
 // The right edge of a laid-out document's content (in layout units, from the
@@ -9120,6 +9266,7 @@ pub fn paginate_document(
 priv struct BuiltPagination {
     pages: Vec<PageBuilder>
     warnings: Vec<str>
+    mc_over: f64
     page_links: Vec<Vec<LinkAnnotation>>
     outlines: Vec<OutlineEntry>
     canvas_bg: Color
@@ -9268,6 +9415,7 @@ priv fn paginate_into_builders_impl(
     BuiltPagination {
         pages: move p.pages
         warnings: move p.warnings
+        mc_over: p.mc_over
         page_links: move page_links
         outlines: move p.outlines
         canvas_bg: p.canvas_bg
@@ -9476,6 +9624,7 @@ pub fn paginate_document_with_images(
         pages: move out_pages
         outlines: move built.outlines
         warnings: move built.warnings
+        mc_over: built.mc_over
     }
 }
 
@@ -9580,6 +9729,7 @@ pub fn paginate_document_compressed(
         pages: move out_pages
         outlines: move built.outlines
         warnings: move built.warnings
+        mc_over: built.mc_over
     }
 }
 

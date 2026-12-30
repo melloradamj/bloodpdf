@@ -3429,3 +3429,207 @@ test "cq units with no container are the small viewport's" {
     let m = parse_length_value("10cqmax", 12.0, 12.0, 600.0, 800.0)
     if m is .Some(v) { assert css_test_approx(v.value, 80.0) } else { assert false }
 }
+
+// ============================================================================
+// Rare paint effects (ComputedStyle.fx): background-clip / -origin, mask-*, clip, border-image,
+// -webkit-text-fill-color / -webkit-text-stroke, clip-path boxes and url()
+// ============================================================================
+
+test "css fx: background-clip and background-origin lists, the -webkit- alias and the shorthand" {
+    let html = """
+        <html><body>
+        <p id="a" style="background-clip: padding-box, content-box; background-origin: border-box">a</p>
+        <p id="b" style="-webkit-background-clip: text; background-clip: text">b</p>
+        <p id="c" style="background: padding-box linear-gradient(red, blue), border-box #333">c</p>
+        <p id="d" style="background: url(x.png) content-box border-box">d</p>
+        <p id="e" style="background-clip: border-box; background-origin: padding-box">e</p>
+        <p id="f" style="background-origin: text">f</p>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.fx.len() == 1
+    assert a.fx[0].bg_clip.len() == 2 && a.fx[0].bg_clip[0] == FX_BOX_PADDING && a.fx[0].bg_clip[1] == FX_BOX_CONTENT
+    assert a.fx[0].bg_origin.len() == 1 && a.fx[0].bg_origin[0] == FX_BOX_BORDER
+    let b = css_test_sty(st, tree, "b")
+    assert b.fx.len() == 1 && b.fx[0].bg_clip[0] == FX_BOX_TEXT
+    // One box keyword in a layer is both origin and clip; two are origin then clip
+    let c = css_test_sty(st, tree, "c")
+    assert c.fx[0].bg_clip.len() == 2 && c.fx[0].bg_clip[0] == FX_BOX_PADDING && c.fx[0].bg_clip[1] == FX_BOX_BORDER
+    assert c.fx[0].bg_origin[0] == FX_BOX_PADDING && c.fx[0].bg_origin[1] == FX_BOX_BORDER
+    assert c.background_color == Color.rgb(0x33u8, 0x33u8, 0x33u8) && c.background_gradient.is_some()
+    let d = css_test_sty(st, tree, "d")
+    assert d.fx[0].bg_origin[0] == FX_BOX_CONTENT && d.fx[0].bg_clip.is_empty()
+    // The initial values (and an invalid origin) leave no StyleFx
+    assert css_test_sty(st, tree, "e").fx.is_empty()
+    assert css_test_sty(st, tree, "f").fx.is_empty()
+}
+
+test "css fx: clip rect() applies to absolutely positioned boxes only" {
+    let html = """
+        <html><body>
+        <span id="a" style="position: absolute; clip: rect(0, 0, 0, 0)">a</span>
+        <div id="b" style="position: fixed; clip: rect(10px 150px auto auto)">b</div>
+        <div id="c" style="position: relative; clip: rect(0, 0, 0, 0)">c</div>
+        <div id="d" style="position: absolute; clip: auto">d</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.fx.len() == 1
+    match a.fx[0].clip_rect {
+        ClipPathSpec.Inset { top, right, bottom, left, .. } => {
+            // right / bottom are measured from the left / top edge: inset = 100% - value
+            assert top.resolve(100.0) == 0.0 && left.resolve(100.0) == 0.0
+            assert right.resolve(100.0) == 100.0 && bottom.resolve(80.0) == 80.0
+        }
+        _ => assert false
+    }
+    let b = css_test_sty(st, tree, "b")
+    match b.fx[0].clip_rect {
+        ClipPathSpec.Inset { top, right, bottom, left, .. } => {
+            assert css_test_approx(top.resolve(100.0), 7.5)
+            assert css_test_approx(right.resolve(200.0), 200.0 - 112.5)
+            assert bottom.resolve(100.0) == 0.0 && left.resolve(100.0) == 0.0
+        }
+        _ => assert false
+    }
+    assert css_test_sty(st, tree, "c").fx.is_empty()
+    assert css_test_sty(st, tree, "d").fx.is_empty()
+}
+
+test "css fx: mask layers from mask-image, the mask shorthand and the per-layer longhands" {
+    let html = """
+        <html><body>
+        <div id="a" style="-webkit-mask-image: linear-gradient(black, transparent); mask-size: 50% 20px; mask-repeat: no-repeat; mask-position: right 10px bottom 5px; mask-origin: content-box; mask-clip: padding-box; mask-mode: luminance">a</div>
+        <div id="b" style="mask: radial-gradient(#000, transparent) center / contain no-repeat padding-box, linear-gradient(red, red) intersect">b</div>
+        <div id="c" style="mask-size: 10px; mask-image: none">c</div>
+        <div id="d" style="mask: url(#m)">d</div>
+        <div id="e" style="-webkit-mask-composite: source-in; -webkit-mask-image: linear-gradient(red, red), linear-gradient(red, red)">e</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.fx.len() == 1 && a.fx[0].masks.len() == 1
+    let m = a.fx[0].masks[0]
+    assert m.image.linear.is_some() && m.size.kind == BackgroundSizeKind.Explicit
+    assert m.repeat == BackgroundRepeat.no_repeat() && m.luminance
+    assert m.origin == FX_BOX_CONTENT && m.clip == FX_BOX_PADDING
+    // right 10px bottom 5px: 100% less the offsets
+    assert css_test_approx(m.position.x.resolve(100.0), 92.5) && css_test_approx(m.position.y.resolve(100.0), 96.25)
+    let b = css_test_sty(st, tree, "b")
+    assert b.fx[0].masks.len() == 2
+    assert b.fx[0].masks[0].image.radial.is_some() && b.fx[0].masks[0].size.kind == BackgroundSizeKind.Contain
+    assert b.fx[0].masks[0].origin == FX_BOX_PADDING && b.fx[0].masks[0].clip == FX_BOX_PADDING
+    assert b.fx[0].masks[1].composite == 2u8
+    // Longhands with no mask image mask nothing
+    assert css_test_sty(st, tree, "c").fx.is_empty()
+    // An SVG <mask> reference is not drawn: no mask layer, and a note for the warning
+    let d = css_test_sty(st, tree, "d")
+    assert d.fx.len() == 1 && d.fx[0].masks.is_empty() && d.fx[0].unsupported == "mask-image: url(#id)"
+    let e = css_test_sty(st, tree, "e")
+    assert e.fx[0].masks.len() == 2 && e.fx[0].masks[0].composite == 2u8 && e.fx[0].masks[1].composite == 2u8
+    assert e.fx[0].unsupported.is_empty()
+    // subtract and exclude are not drawn: they warn
+    let t2 = parse_html("<div id=\"s\" style=\"mask-image: linear-gradient(red, red), linear-gradient(red, red); mask-composite: subtract\">s</div>")
+    let st2 = compute_styles(t2, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_sty(st2, t2, "s").fx[0].unsupported == "mask-composite"
+}
+
+test "css fx: border-image shorthand and longhands" {
+    let html = """
+        <html><body>
+        <div id="a" style="border: 20px solid; border-image: linear-gradient(red, blue) 30 fill / 10px 2 / 5px round stretch">a</div>
+        <div id="b" style="border-image-source: url(data:image/png;base64,AAAA); border-image-slice: 10% 20; border-image-width: auto; border-image-repeat: space">b</div>
+        <div id="c" style="border-image: none">c</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.fx.len() == 1 && a.fx[0].border_image.len() == 1
+    let bi = a.fx[0].border_image[0]
+    assert bi.image.linear.is_some() && bi.fill
+    assert bi.slice.len() == 4 && bi.slice[0] == 30.0 && bi.slice[3] == 30.0 && bi.slice_pct == 0u8
+    // width: 10px (a length) top/bottom, 2 (a number: twice the border width) left/right
+    assert css_test_approx(bi.width[0].value, 7.5) && (bi.width_num & 1u8) == 0u8
+    assert bi.width[1].value == 2.0 && (bi.width_num & 2u8) != 0u8
+    assert css_test_approx(bi.outset[0].value, 3.75) && bi.outset_num == 0u8
+    assert bi.repeat.x == RepeatStyle.Round && bi.repeat.y == RepeatStyle.NoRepeat
+    let b = css_test_sty(st, tree, "b")
+    let bb = b.fx[0].border_image[0]
+    assert !bb.image.url.is_empty() && bb.slice_pct == 5u8 && bb.slice[0] == 10.0 && bb.slice[1] == 20.0
+    assert bb.width[0].is_auto() && bb.repeat.x == RepeatStyle.Space && bb.repeat.y == RepeatStyle.Space
+    assert css_test_sty(st, tree, "c").fx.is_empty()
+}
+
+test "css fx: -webkit-text-fill-color and -webkit-text-stroke are inherited" {
+    let html = """
+        <html><body>
+        <div id="a" style="color: red; -webkit-text-fill-color: transparent; -webkit-text-stroke: 2px blue"><span id="b">b</span></div>
+        <div id="c" style="-webkit-text-stroke-width: thin; -webkit-text-stroke-color: currentcolor; -webkit-text-fill-color: currentcolor">c</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.text_fill == .Some(Color.transparent()) || (a.text_fill is .Some(c) && c.a == 0u8)
+    assert css_test_approx(a.text_stroke_w.to_f64(), 1.5) && a.text_stroke_color == .Some(Color.rgb(0u8, 0u8, 255u8))
+    assert a.text_paint_color().a == 0u8
+    let b = css_test_sty(st, tree, "b")
+    assert b.text_fill is .Some(_) && css_test_approx(b.text_stroke_w.to_f64(), 1.5)
+    let c = css_test_sty(st, tree, "c")
+    assert c.text_fill.is_none() && c.text_stroke_color.is_none() && css_test_approx(c.text_stroke_w.to_f64(), 0.75)
+}
+
+test "css fx: clip-path radius keywords, path(), url() and the reference box" {
+    let html = """
+        <html><body>
+        <div id="a" style="clip-path: circle(farthest-side at 20% 50%)">a</div>
+        <div id="b" style="clip-path: ellipse(closest-side farthest-side)">b</div>
+        <div id="c" style="clip-path: path(evenodd, 'M0 0 L10 0 L5 10 Z')">c</div>
+        <div id="d" style="clip-path: url(#clip)">d</div>
+        <div id="e" style="clip-path: inset(0) padding-box">e</div>
+        <div id="f" style="clip-path: content-box">f</div>
+        <div id="g" style="clip-path: circle(at 10px 20px)">g</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    match css_test_sty(st, tree, "a").clip_path {
+        ClipPathSpec.Circle { radius, cx, .. } => assert radius.is_none() && css_test_approx(cx.resolve(100.0), 20.0)
+        _ => assert false
+    }
+    match css_test_sty(st, tree, "b").clip_path {
+        ClipPathSpec.Ellipse { rx, ry, .. } => assert rx.is_auto() && ry.is_none()
+        _ => assert false
+    }
+    match css_test_sty(st, tree, "c").clip_path {
+        ClipPathSpec.Path { ops, fill_rule, bbox_units } => assert ops.len() == 4 && fill_rule == FillRule.EvenOdd && !bbox_units
+        _ => assert false
+    }
+    match css_test_sty(st, tree, "d").clip_path {
+        ClipPathSpec.Url { id } => assert id == "clip"
+        _ => assert false
+    }
+    let e = css_test_sty(st, tree, "e")
+    assert e.fx.len() == 1 && e.fx[0].clip_path_box == FX_BOX_PADDING && e.clip_path is ClipPathSpec.Inset { .. }
+    let f = css_test_sty(st, tree, "f")
+    assert f.fx[0].clip_path_box == FX_BOX_CONTENT && f.clip_path is ClipPathSpec.Inset { .. }
+    match css_test_sty(st, tree, "g").clip_path {
+        ClipPathSpec.Circle { radius, cx, cy } => assert radius.is_auto() && css_test_approx(cx.resolve(100.0), 7.5) && css_test_approx(cy.resolve(100.0), 15.0)
+        _ => assert false
+    }
+}
+
+test "css fx: the properties are read (no unsupported-property warning)" {
+    for p in ["background-clip", "-webkit-background-clip", "background-origin", "mask", "-webkit-mask", "mask-image", "-webkit-mask-image",
+        "mask-size", "mask-position", "mask-repeat", "mask-origin", "mask-clip", "mask-mode", "mask-composite", "-webkit-mask-composite", "clip",
+        "border-image", "border-image-source", "border-image-slice", "border-image-width", "border-image-outset", "border-image-repeat",
+        "-webkit-text-fill-color", "-webkit-text-stroke", "-webkit-text-stroke-width", "-webkit-text-stroke-color"] {
+        assert css_prop_is_read(p, false)
+    }
+}

@@ -2380,3 +2380,211 @@ test "paint background-repeat space and round like Chrome" {
     }
     assert found
 }
+
+// ============================================================================
+// Rare paint effects: clip, background-clip / -origin, background-clip: text, mask-image,
+// clip-path url() / basic shapes / reference box, border-image
+// ============================================================================
+
+priv fn pt_fx_opts() -> RenderOptions {
+    let opts = RenderOptions.default()
+    opts.margin_left = 0.0
+    opts.margin_top = 0.0
+    opts
+}
+
+priv fn pt_fx_page(body: str) -> PageDisplayList {
+    let html = "<html><head><style>body{margin:0;font-family:Helvetica}</style></head><body>$body</body></html>"
+    let out = pt_run_paginate(html, pt_fx_opts())
+    out.pages[0].clone()
+}
+
+// The rects of the ClipRect commands of a page.
+priv fn pt_fx_clip_rects(page: PageDisplayList) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for cmd in page.commands {
+        if cmd is DrawCommand.ClipRect { rect, .. } { out.push(rect) }
+    }
+    out
+}
+
+priv fn pt_fx_has_rect(rects: [Rect], x: f64, y: f64, w: f64, h: f64) -> bool {
+    for r in rects {
+        if pt_approx(r.x, x, 0.01) && pt_approx(r.y, y, 0.01) && pt_approx(r.w, w, 0.01) && pt_approx(r.h, h, 0.01) { return true }
+    }
+    false
+}
+
+test "paint fx: clip rect() on an absolutely positioned box clips it and culls its hidden text" {
+    let page = pt_fx_page("<div style=\"position:absolute;left:40px;top:40px;width:200px;height:100px;background:#ff0000;clip:rect(10px,150px,80px,20px)\">Clipped words</div><p>Visible <span style=\"position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap\">Hidden reader text</span></p>")
+    // The box at (30, 30) pt: the clip from (30 + 15, 30 + 7.5), 97.5 x 52.5 pt
+    assert pt_fx_has_rect(pt_fx_clip_rects(page).view_of(), 45.0, 37.5, 97.5, 52.5)
+    // Tailwind's sr-only text draws nothing (Chrome leaves it out of the PDF)
+    assert !pt_page_contains_text(page, "Hidden")
+    assert pt_page_contains_text(page, "Visible")
+    // On a box that is not absolutely positioned clip does nothing
+    let rel = pt_fx_page("<div style=\"position:relative;width:200px;height:100px;background:#ff0000;clip:rect(0,0,0,0)\">Shown</div>")
+    assert pt_fx_clip_rects(rel).is_empty() && pt_page_contains_text(rel, "Shown")
+}
+
+test "paint fx: background-clip and background-origin pick the box of each layer" {
+    // 160 x 60 px content, 15px padding, 10px border: border box 210 x 110 px at (0, 0)
+    let bx = "width:160px;height:60px;padding:15px;border:10px dashed rgba(0,0,0,.4)"
+    let a = pt_fx_page("<div style=\"$bx;background:#ff0000;background-clip:content-box\"></div>")
+    let fa = pt_page_fills(a, 255u8, 0u8, 0u8)
+    assert fa.len() == 1 && pt_approx(fa[0].x, 18.75, 0.01) && pt_approx(fa[0].y, 18.75, 0.01) && pt_approx(fa[0].w, 120.0, 0.01) && pt_approx(fa[0].h, 45.0, 0.01)
+    let b = pt_fx_page("<div style=\"$bx;background:padding-box #ff0000\"></div>")
+    let fb = pt_page_fills(b, 255u8, 0u8, 0u8)
+    assert fb.len() == 1 && pt_approx(fb[0].x, 7.5, 0.01) && pt_approx(fb[0].w, 142.5, 0.01)
+    // The colour takes the bottom layer's clip
+    let c = pt_fx_page("<div style=\"$bx;background-image:linear-gradient(red,blue);background-color:#ff0000;background-clip:border-box,content-box\"></div>")
+    let fc = pt_page_fills(c, 255u8, 0u8, 0u8)
+    assert fc.len() == 1 && pt_approx(fc[0].x, 0.0, 0.01) && pt_approx(fc[0].w, 157.5, 0.01)
+    // background-origin: content-box places a 50 x 30 px gradient tile at the content box
+    let d = pt_fx_page("<div style=\"$bx;background:linear-gradient(red,blue) no-repeat;background-size:50px 30px;background-origin:content-box\"></div>")
+    let tiles: u32 = 0u32
+    for cmd in d.commands {
+        if cmd is DrawCommand.FillGradientTiles { clip, tiles: t, .. } {
+            assert pt_approx(t.x0, 18.75, 0.01) && pt_approx(t.y0, 18.75, 0.01) && pt_approx(t.w, 37.5, 0.01)
+            // painted over the border box (background-clip: border-box)
+            assert pt_approx(clip.x, 0.0, 0.01) && pt_approx(clip.w, 157.5, 0.01)
+            tiles += 1u32
+        }
+    }
+    assert tiles == 1u32
+    // A picture with background-clip: padding-box is clipped to the padding box
+    let pic = lt_make_rgb_png_data_uri(10u32, 10u32)
+    let e = pt_fx_page("<div style=\"$bx;background:url($pic);background-clip:padding-box\"></div>")
+    assert pt_fx_has_rect(pt_fx_clip_rects(e).view_of(), 7.5, 7.5, 142.5, 67.5)
+}
+
+test "paint fx: background-clip text clips the background to the glyphs of the box and its children" {
+    let page = pt_fx_page("<h1 style=\"font-size:40px;background:linear-gradient(90deg,red,blue);-webkit-background-clip:text;color:transparent\">Gradient <span style=\"font-style:italic\">text</span></h1>")
+    let clip_at: i64 = -1
+    let grad_at: i64 = -1
+    let clip_runs: u64 = 0
+    for i in 0..page.commands.len() {
+        match page.commands[i] {
+            DrawCommand.ClipText { runs } => {
+                if clip_at < 0 { clip_at = i.to_i64() }
+                clip_runs = runs.len()
+                let joined: str = ""
+                for r in runs { joined.push(r.text) }
+                assert joined.contains("Gradient") && joined.contains("text")
+            }
+            DrawCommand.FillLinearGradient { .. } => { if grad_at < 0 { grad_at = i.to_i64() } }
+            _ => ()
+        }
+    }
+    assert clip_at >= 0 && grad_at > clip_at && clip_runs >= 1u64
+    // The text itself is drawn transparent on top
+    let t = pt_page_find_text_run(page, "Gradient") ?? TextRun { x: 0.0, y: 0.0, font_id: 0u32, font_size: 0.0, color: Color.black(), text: "", gids: [], letter_spacing: 0.0, word_spacing: 0.0, width: 0.0 }
+    assert t.color.a == 0u8
+    // -webkit-text-fill-color fills the text instead of color; -webkit-text-stroke strokes it
+    let f = pt_fx_page("<p style=\"color:#ff0000;-webkit-text-fill-color:#00ff00;-webkit-text-stroke:2px #0000ff\">Filled</p>")
+    let r = pt_page_find_text_run(f, "Filled") ?? TextRun { x: 0.0, y: 0.0, font_id: 0u32, font_size: 0.0, color: Color.black(), text: "", gids: [], letter_spacing: 0.0, word_spacing: 0.0, width: 0.0 }
+    assert r.color == Color.rgb(0u8, 255u8, 0u8)
+    assert pt_approx(r.stroke_w, 1.5, 0.001) && r.stroke_color == Color.rgb(0u8, 0u8, 255u8)
+}
+
+test "paint fx: mask-image draws the box in a group under a soft mask" {
+    let page = pt_fx_page("<div style=\"width:200px;height:100px;background:#ff0000;mask-image:linear-gradient(black,transparent)\">Masked</div>")
+    let mask_at: i64 = -1
+    let group_at: i64 = -1
+    let fill_at: i64 = -1
+    for i in 0..page.commands.len() {
+        match page.commands[i] {
+            DrawCommand.SoftMask { cmds, luminosity, bbox } => {
+                mask_at = i.to_i64()
+                assert !luminosity && bbox.w >= 150.0
+                let grads: u32 = 0u32
+                for c in cmds { if c is DrawCommand.FillLinearGradient { rect, .. } { grads += 1u32; assert pt_approx(rect.w, 150.0, 0.01) && pt_approx(rect.h, 75.0, 0.01) } }
+                assert grads == 1u32
+            }
+            DrawCommand.BeginOpacityGroup { alpha, blend: BLEND_NORMAL } => { if group_at < 0 && alpha == 1.0 { group_at = i.to_i64() } }
+            DrawCommand.FillRect { color, .. } => { if color == Color.rgb(255u8, 0u8, 0u8) && fill_at < 0 { fill_at = i.to_i64() } }
+            _ => ()
+        }
+    }
+    assert mask_at >= 0 && group_at > mask_at && fill_at > group_at
+    // mask-composite: intersect: one soft mask and group per layer
+    let two = pt_fx_page("<div style=\"width:200px;height:100px;background:#ff0000;mask-image:linear-gradient(black,transparent),linear-gradient(90deg,black,transparent);mask-composite:intersect;mask-mode:luminance\"></div>")
+    let masks: u32 = 0u32
+    for c in two.commands { if c is DrawCommand.SoftMask { luminosity, .. } { masks += 1u32; assert luminosity } }
+    assert masks == 2u32
+    // An SVG <mask> reference is not drawn: the box is not masked
+    let svgm = pt_fx_page("<div style=\"width:200px;height:100px;background:#ff0000;mask:url(#m)\"></div>")
+    for c in svgm.commands { assert !(c is DrawCommand.SoftMask { .. }) }
+    assert pt_page_fills(svgm, 255u8, 0u8, 0u8).len() == 1
+}
+
+test "paint fx: clip-path url() uses the SVG clipPath, and the basic shapes size like Chrome" {
+    let defs = "<svg width=\"0\" height=\"0\" style=\"position:absolute\"><clipPath id=\"c1\"><circle cx=\"60\" cy=\"50\" r=\"40\"/></clipPath><clipPath id=\"c2\" clipPathUnits=\"objectBoundingBox\"><rect x=\"0.5\" y=\"0\" width=\"0.5\" height=\"1\"/></clipPath></svg>"
+    let bx = "width:200px;height:100px;background:#ff0000"
+    let page = pt_fx_page("$defs<div style=\"$bx;clip-path:url(#c1)\"></div><div style=\"$bx;clip-path:url(#c2)\"></div><div style=\"$bx;clip-path:url(#missing)\"></div>")
+    let paths: Vec<Rect> = []
+    for c in page.commands {
+        if c is DrawCommand.ClipPath { ops, .. } { paths.push(compute_path_bbox(ops.view_of())) }
+    }
+    assert paths.len() == 2
+    // user space: the border box's top-left is the origin (the 0-height <svg> takes no room)
+    assert pt_approx(paths[0].x, 15.0, 0.01) && pt_approx(paths[0].y, 7.5, 0.01) && pt_approx(paths[0].w, 60.0, 0.01) && pt_approx(paths[0].h, 60.0, 0.01)
+    // objectBoundingBox: fractions of the 150 x 75 pt box (the second box, 75pt lower)
+    assert pt_approx(paths[1].x, 75.0, 0.01) && pt_approx(paths[1].y, 75.0, 0.01) && pt_approx(paths[1].w, 75.0, 0.01) && pt_approx(paths[1].h, 75.0, 0.01)
+    // circle(40%): 40% of sqrt(w² + h²) / sqrt(2); farthest-side; ellipse closest-side
+    let shapes = pt_fx_page("<div style=\"$bx;clip-path:circle(40%)\"></div><div style=\"$bx;clip-path:circle(farthest-side at 25% 50%)\"></div><div style=\"$bx;clip-path:ellipse(closest-side closest-side at 20% 50%)\"></div><div style=\"$bx;clip-path:path('M0,0 L100,0 L50,80 Z')\"></div>")
+    let bbs: Vec<Rect> = []
+    for c in shapes.commands {
+        if c is DrawCommand.ClipPath { ops, .. } { bbs.push(compute_path_bbox(ops.view_of())) }
+    }
+    assert bbs.len() == 4
+    let r40 = 0.4 * std.f64.sqrt(150.0 * 150.0 + 75.0 * 75.0) / std.f64.sqrt(2.0)
+    assert pt_approx(bbs[0].w, 2.0 * r40, 0.01)
+    assert pt_approx(bbs[1].w, 2.0 * 112.5, 0.01)
+    assert pt_approx(bbs[2].w, 2.0 * 30.0, 0.01) && pt_approx(bbs[2].h, 75.0, 0.01)
+    assert pt_approx(bbs[3].w, 75.0, 0.01) && pt_approx(bbs[3].h, 60.0, 0.01)
+    // The reference box: inset(0) padding-box clips to the padding box
+    let pb = pt_fx_page("<div style=\"$bx;border:10px solid #000;clip-path:inset(0) padding-box\"></div>")
+    assert pt_fx_has_rect(pt_fx_clip_rects(pb).view_of(), 7.5, 7.5, 150.0, 75.0)
+}
+
+test "paint fx: border-image draws the nine parts of the picture instead of the border" {
+    let page = pt_fx_page("<div style=\"width:150px;height:70px;border:20px solid #000000;border-image:linear-gradient(red,blue) 1\"></div>")
+    let grads: u32 = 0u32
+    let strokes: u32 = 0u32
+    for c in page.commands {
+        match c {
+            DrawCommand.FillLinearGradient { .. } => { grads += 1u32 }
+            DrawCommand.StrokeRect { .. } => { strokes += 1u32 }
+            _ => ()
+        }
+    }
+    // four corners and four edges (no fill), no border strokes
+    assert grads == 8u32 && strokes == 0u32
+    let clips = pt_fx_clip_rects(page)
+    // top-left corner 15 x 15 pt, top edge 112.5 pt wide between the corners
+    assert pt_fx_has_rect(clips.view_of(), 0.0, 0.0, 15.0, 15.0)
+    assert pt_fx_has_rect(clips.view_of(), 15.0, 0.0, 112.5, 15.0)
+    // fill draws the middle too; round repeats a 30-slice edge a whole number of times
+    let f = pt_fx_page("<div style=\"width:150px;height:70px;border:20px solid #000;border-image:linear-gradient(red,blue) 1 fill\"></div>")
+    let fg: u32 = 0u32
+    for c in f.commands { if c is DrawCommand.FillLinearGradient { .. } { fg += 1u32 } }
+    assert fg == 9u32
+    let pic = lt_make_rgb_png_data_uri(30u32, 30u32)
+    let r = pt_fx_page("<div style=\"width:150px;height:70px;border:20px solid #000;border-image:url($pic) 10 round\"></div>")
+    // top edge: 112.5 pt long, tiles of 15 pt (10px slice scaled to the 15pt width): 8 tiles; left edge 52.5 pt: 4 tiles
+    assert pt_page_images(r).len() == 4 + 2 * 8 + 2 * 4
+}
+
+test "paint fx: background-position with edge offsets" {
+    let page = pt_fx_page("<div style=\"width:200px;height:100px;background:linear-gradient(red,blue) no-repeat;background-size:40px 20px;background-position:right 10px bottom 20%\"></div>")
+    let n: u32 = 0u32
+    for c in page.commands {
+        if c is DrawCommand.FillGradientTiles { tiles: t, .. } {
+            assert pt_approx(t.x0, 150.0 - 30.0 - 7.5, 0.01)
+            assert pt_approx(t.y0, (75.0 - 15.0) * 0.8, 0.01)
+            n += 1u32
+        }
+    }
+    assert n == 1u32
+}

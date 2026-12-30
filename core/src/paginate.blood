@@ -725,6 +725,7 @@ priv fn is_plain_table_style(st: ComputedStyle) -> bool {
         && st.visibility != Visibility.Hidden
         && st.transforms.is_empty()
         && no_clip
+        && st.fx.is_empty()
         && st.box_shadows.is_empty()
         && st.border_radius.is_zero()
         && st.background_gradient.is_none()
@@ -1879,6 +1880,7 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
         || bdr.left > 0.0
         || (style_pool.styles[sid].outline.width > 0.0 && style_pool.styles[sid].outline.style != BorderStyle.None)
         || !(style_pool.styles[sid].clip_path is ClipPathSpec.None)
+        || !style_pool.styles[sid].fx.is_empty()
         || style_pool.styles[sid].overflow == Overflow.Hidden
         || style_pool.styles[sid].opacity < 1.0
         || !style_pool.styles[sid].transforms.is_empty()
@@ -5983,10 +5985,23 @@ priv fn emit_clip_path(mut cmds: Vec<DrawCommand>, clip: ClipPathSpec, rect: Rec
             true
         }
         ClipPathSpec.Circle { radius, cx, cy } => {
-            let cx_v = rect.x + (if cx.is_auto() { rect.w * 0.5 } else { cx.resolve(rect.w) })
-            let cy_v = rect.y + (if cy.is_auto() { rect.h * 0.5 } else { cy.resolve(rect.h) })
-            let diag = std.f64.min(rect.w, rect.h) * 0.5
-            let r_v = if radius.is_auto() { diag } else { radius.resolve(diag * 2.0) }
+            let cxr = if cx.is_auto() { rect.w * 0.5 } else { cx.resolve(rect.w) }
+            let cyr = if cy.is_auto() { rect.h * 0.5 } else { cy.resolve(rect.h) }
+            let cx_v = rect.x + cxr
+            let cy_v = rect.y + cyr
+            // closest-side (auto) / farthest-side (none): the nearest / farthest box side from
+            // the centre; a percentage is of sqrt(w² + h²) / sqrt(2) (CSS Shapes 1 §3.2.1)
+            let near_x = std.f64.min(std.f64.abs(cxr), std.f64.abs(rect.w - cxr))
+            let near_y = std.f64.min(std.f64.abs(cyr), std.f64.abs(rect.h - cyr))
+            let far_x = std.f64.max(std.f64.abs(cxr), std.f64.abs(rect.w - cxr))
+            let far_y = std.f64.max(std.f64.abs(cyr), std.f64.abs(rect.h - cyr))
+            let r_v = if radius.is_auto() {
+                std.f64.min(near_x, near_y)
+            } else if radius.is_none() {
+                std.f64.max(far_x, far_y)
+            } else {
+                radius.resolve(std.f64.sqrt(rect.w * rect.w + rect.h * rect.h) / std.f64.sqrt(2.0))
+            }
             let ops: Vec<PathOp> = []
             push_ellipse_path_ops(mut ops, cx_v, cy_v, std.f64.max(0.1, r_v), std.f64.max(0.1, r_v))
             cmds.push(DrawCommand.SaveState)
@@ -5994,10 +6009,24 @@ priv fn emit_clip_path(mut cmds: Vec<DrawCommand>, clip: ClipPathSpec, rect: Rec
             true
         }
         ClipPathSpec.Ellipse { rx, ry, cx, cy } => {
-            let cx_v = rect.x + (if cx.is_auto() { rect.w * 0.5 } else { cx.resolve(rect.w) })
-            let cy_v = rect.y + (if cy.is_auto() { rect.h * 0.5 } else { cy.resolve(rect.h) })
-            let rx_v = if rx.is_auto() { rect.w * 0.5 } else { rx.resolve(rect.w) }
-            let ry_v = if ry.is_auto() { rect.h * 0.5 } else { ry.resolve(rect.h) }
+            let cxr = if cx.is_auto() { rect.w * 0.5 } else { cx.resolve(rect.w) }
+            let cyr = if cy.is_auto() { rect.h * 0.5 } else { cy.resolve(rect.h) }
+            let cx_v = rect.x + cxr
+            let cy_v = rect.y + cyr
+            let rx_v = if rx.is_auto() {
+                std.f64.min(std.f64.abs(cxr), std.f64.abs(rect.w - cxr))
+            } else if rx.is_none() {
+                std.f64.max(std.f64.abs(cxr), std.f64.abs(rect.w - cxr))
+            } else {
+                rx.resolve(rect.w)
+            }
+            let ry_v = if ry.is_auto() {
+                std.f64.min(std.f64.abs(cyr), std.f64.abs(rect.h - cyr))
+            } else if ry.is_none() {
+                std.f64.max(std.f64.abs(cyr), std.f64.abs(rect.h - cyr))
+            } else {
+                ry.resolve(rect.h)
+            }
             let ops: Vec<PathOp> = []
             push_ellipse_path_ops(mut ops, cx_v, cy_v, std.f64.max(0.1, rx_v), std.f64.max(0.1, ry_v))
             cmds.push(DrawCommand.SaveState)
@@ -6023,6 +6052,32 @@ priv fn emit_clip_path(mut cmds: Vec<DrawCommand>, clip: ClipPathSpec, rect: Rec
             cmds.push(DrawCommand.ClipPath { ops: move ops, fill_rule })
             true
         }
+        ClipPathSpec.Path { ops, fill_rule, bbox_units } => {
+            let px: f64 = 0.75
+            let (sx, sy) = if bbox_units { (rect.w, rect.h) } else { (px, px) }
+            let m = Matrix2D { a: sx, b: 0.0, c: 0.0, d: sy, e: rect.x, f: rect.y }
+            let out: Vec<PathOp> = Vec.with_capacity<PathOp>(ops.len())
+            for op in ops {
+                out.push(match op {
+                    PathOp.MoveTo { x, y } => PathOp.MoveTo { x: m.a * x + m.e, y: m.d * y + m.f }
+                    PathOp.LineTo { x, y } => PathOp.LineTo { x: m.a * x + m.e, y: m.d * y + m.f }
+                    PathOp.CurveTo { x1, y1, x2, y2, x, y } => PathOp.CurveTo {
+                        x1: m.a * x1 + m.e, y1: m.d * y1 + m.f, x2: m.a * x2 + m.e, y2: m.d * y2 + m.f
+                        x: m.a * x + m.e, y: m.d * y + m.f
+                    }
+                    PathOp.Close => PathOp.Close
+                })
+            }
+            cmds.push(DrawCommand.SaveState)
+            // An empty <clipPath> clips everything away
+            if out.is_empty() {
+                cmds.push(DrawCommand.ClipRect { rect: Rect { x: rect.x, y: rect.y, w: 0.0, h: 0.0 }, radii: CornerRadii.zero() })
+            } else {
+                cmds.push(DrawCommand.ClipPath { ops: move out, fill_rule })
+            }
+            true
+        }
+        ClipPathSpec.Url { .. } => false
     }
 }
 
@@ -6173,12 +6228,14 @@ priv fn bg_layer_tiles(
     }
 }
 
+// A picture layer placed in the positioning area `pos_area` and painted (repeated and clipped)
+// in `rect` with corners `radii`.
 priv fn paint_background_image(
     mut cmds: Vec<DrawCommand>,
     img_id: u32,
     rect: Rect,
     radii: CornerRadii,
-    border: EdgeValues,
+    pos_area: Rect,
     size: BackgroundSize,
     pos: BackgroundPosition,
     rep: BackgroundRepeat,
@@ -6205,7 +6262,7 @@ priv fn paint_background_image(
             break
         }
     }
-    let tl = bg_layer_tiles(size, pos, rep, .Some((nat_w, nat_h)), bg_positioning_area(rect, border), rect)
+    let tl = bg_layer_tiles(size, pos, rep, .Some((nat_w, nat_h)), pos_area, rect)
     if tl.nx == 0u32 || tl.ny == 0u32 {
         return
     }
@@ -6311,9 +6368,10 @@ priv fn bg_position_offset(l: Length, room: f64) -> f64 {
     }
 }
 
-// One background layer: a gradient (one of the three) or a picture, with its size, position
-// and repeat. `bg_r` / `bg_rad` is the painting area (the border box, or inset on rounded
-// boxes with a solid border).
+// One background (or mask) layer: a gradient (one of the three) or a picture, with its size,
+// position and repeat, placed in the positioning area `pos_area`. A gradient fills the
+// painting area `bg_r` / `bg_rad`, a picture is clipped to `paint_r` / `radii` (they differ for
+// the border box: bg_r is inset on rounded boxes with a solid border).
 priv fn paint_bg_layer(
     mut cmds: Vec<DrawCommand>,
     linear: Option<LinearGradient>,
@@ -6325,7 +6383,7 @@ priv fn paint_bg_layer(
     radii: CornerRadii,
     bg_r: Rect,
     bg_rad: CornerRadii,
-    bdr: EdgeValues,
+    pos_area: Rect,
     images: [DecodedImage],
 ) -> () {
     let (size, pos, rep) = props
@@ -6333,7 +6391,7 @@ priv fn paint_bg_layer(
         || rep.x == RepeatStyle.Space || rep.y == RepeatStyle.Space || rep.x == RepeatStyle.Round || rep.y == RepeatStyle.Round
     if linear is .Some(grad) {
         if tiled && grad.stops.len() >= 2u64 {
-            let tl = bg_layer_tiles(size, pos, rep, .None, bg_positioning_area(paint_r, bdr), bg_r)
+            let tl = bg_layer_tiles(size, pos, rep, .None, pos_area, bg_r)
             tl.linear = .Some(grad.clone())
             cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
         } else {
@@ -6342,7 +6400,7 @@ priv fn paint_bg_layer(
     }
     if radial is .Some(rgrad) {
         if tiled && rgrad.stops.len() >= 2u64 {
-            let tl = bg_layer_tiles(size, pos, rep, .None, bg_positioning_area(paint_r, bdr), bg_r)
+            let tl = bg_layer_tiles(size, pos, rep, .None, pos_area, bg_r)
             tl.radial = .Some(rgrad.clone())
             cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
         } else {
@@ -6351,7 +6409,7 @@ priv fn paint_bg_layer(
     }
     if conic is .Some(cgrad) {
         if tiled && cgrad.stops.len() >= 2u64 {
-            let tl = bg_layer_tiles(size, pos, rep, .None, bg_positioning_area(paint_r, bdr), bg_r)
+            let tl = bg_layer_tiles(size, pos, rep, .None, pos_area, bg_r)
             tl.conic = .Some(cgrad.clone())
             cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
         } else {
@@ -6359,8 +6417,315 @@ priv fn paint_bg_layer(
         }
     }
     if img_id is .Some(id) {
-        paint_background_image(mut cmds, id, paint_r, radii, bdr, size, pos, rep, images)
+        paint_background_image(mut cmds, id, paint_r, radii, pos_area, size, pos, rep, images)
     }
+}
+
+// ============================================================================
+// Rare paint effects (ComputedStyle.fx): background-clip / -origin, background-clip: text,
+// mask-image, clip, border-image
+// ============================================================================
+
+// The corner radii of a box inset by the given widths per side (CSS Backgrounds 3 §5.2: the
+// inner radius is the outer one less the border width, never below 0).
+priv fn inset_radii(r: CornerRadii, top: f64, right: f64, bottom: f64, left: f64) -> CornerRadii {
+    if r.is_zero() { return r }
+    let tl_y = if r.tl_y < 0.0f32 { r.tl } else { r.tl_y.to_f64() }
+    let tr_y = if r.tr_y < 0.0f32 { r.tr } else { r.tr_y.to_f64() }
+    let br_y = if r.br_y < 0.0f32 { r.br } else { r.br_y.to_f64() }
+    let bl_y = if r.bl_y < 0.0f32 { r.bl } else { r.bl_y.to_f64() }
+    CornerRadii.elliptical(
+        std.f64.max(0.0, r.tl - left), std.f64.max(0.0, r.tr - right),
+        std.f64.max(0.0, r.br - right), std.f64.max(0.0, r.bl - left),
+        std.f64.max(0.0, tl_y - top), std.f64.max(0.0, tr_y - top),
+        std.f64.max(0.0, br_y - bottom), std.f64.max(0.0, bl_y - bottom),
+    )
+}
+
+// The border, padding, content or margin box (FX_BOX_*) of a box whose border box is
+// `paint_r` with corners `radii`, and its corners.
+priv fn fx_box_rect(paint_r: Rect, radii: CornerRadii, e: BoxEdges, which: u8) -> (Rect, CornerRadii) {
+    if which == FX_BOX_PADDING || which == FX_BOX_CONTENT {
+        let t = e.border.top + (if which == FX_BOX_CONTENT { e.padding.top } else { 0.0 })
+        let r = e.border.right + (if which == FX_BOX_CONTENT { e.padding.right } else { 0.0 })
+        let b = e.border.bottom + (if which == FX_BOX_CONTENT { e.padding.bottom } else { 0.0 })
+        let l = e.border.left + (if which == FX_BOX_CONTENT { e.padding.left } else { 0.0 })
+        let rect = Rect { x: paint_r.x + l, y: paint_r.y + t, w: std.f64.max(0.0, paint_r.w - l - r), h: std.f64.max(0.0, paint_r.h - t - b) }
+        return (rect, inset_radii(radii, t, r, b, l))
+    }
+    if which == FX_BOX_MARGIN {
+        let m = e.margin
+        let rect = Rect {
+            x: paint_r.x - m.left, y: paint_r.y - m.top
+            w: std.f64.max(0.0, paint_r.w + m.left + m.right), h: std.f64.max(0.0, paint_r.h + m.top + m.bottom)
+        }
+        return (rect, radii)
+    }
+    (paint_r, radii)
+}
+
+// The bounding box of the clip emit_clip_path just pushed (the text outside it is culled, as
+// Chrome leaves glyphs outside a clip's bounds out of the PDF).
+priv fn last_clip_bbox(cmds: [DrawCommand]) -> Rect {
+    if cmds.is_empty() { return paint_clip_unbounded() }
+    match cmds[cmds.len() - 1u64] {
+        DrawCommand.ClipRect { rect, .. } => rect
+        DrawCommand.ClipPath { ops, .. } => if ops.is_empty() { paint_clip_unbounded() } else { compute_path_bbox(ops.view_of()) }
+        _ => paint_clip_unbounded()
+    }
+}
+
+// Whether a per-layer box list has no item `v`.
+priv fn fx_layer_boxes_lack(list: [u8], v: u8) -> bool {
+    for x in list {
+        if x == v { return false }
+    }
+    true
+}
+
+// Item `i` of a per-layer list (a shorter list repeats), or `dflt` for an empty list.
+priv fn fx_layer_box(list: [u8], i: u64, dflt: u8) -> u8 {
+    if list.is_empty() { dflt } else { list[i % list.len()] }
+}
+
+// A text run as the painter draws it: Blink/Skia snaps non-transformed TTF text baselines to
+// integer CSS px (Round(line_top) + Floor(asc + half_leading)), preserving fractional sub/sup
+// shifts and padded inline <code> span baselines.
+priv fn snap_paint_run(mut run: TextRun, b: LayoutBox, paint_r: Rect, box_e: BoxEdges, transformed: bool, fonts: FontRegistry) -> () {
+    if !transformed && fonts.is_truetype(run.font_id) {
+        if b.kind == BoxKind.Inline && box_e.padding.top > 0.0 {
+            let asc = fonts.ascent_pt(run.font_id, run.font_size)
+            run.y = paint_r.y + box_e.border.top + box_e.padding.top + asc
+        } else if run.snap_y {
+            run.y = blink_snap_px_pt(run.y)
+        }
+    }
+}
+
+// The text runs of box `b` and the boxes inside it (background-clip: text clips the background
+// to them), where the painter draws them. A transformed box inside is left out (its text is
+// drawn in other coordinates).
+priv fn collect_clip_text_runs(
+    b: LayoutBox, own_transformed: bool, depth: u32,
+    style_pool: StylePool, edge_pool: EdgePool, run_pool: TextRunPool, fonts: FontRegistry, mut out: Vec<TextRun>,
+) -> () {
+    if depth > 64u32 || out.len() > 20000u64 { return }
+    if b.run_len > 0u16 {
+        let paint_r = snap_rect_px(b.rect)
+        let box_e = edge_pool.edges[b.edges_id.to_u64()]
+        let rs = b.run_start.to_u64()
+        for ri in 0..b.run_len.to_u64() {
+            if rs + ri >= run_pool.len() { break }
+            let run = run_pool.materialize(rs + ri)
+            snap_paint_run(mut run, b, paint_r, box_e, own_transformed, fonts)
+            out.push(move run)
+        }
+    }
+    for c in b.children {
+        if !style_pool.styles[c.style_id.to_u64()].transforms.is_empty() { continue }
+        collect_clip_text_runs(c, false, depth + 1u32, style_pool, edge_pool, run_pool, fonts, mut out)
+    }
+}
+
+// One mask layer drawn into a soft-mask group: like a background layer, placed in its origin
+// box and painted in its clip box.
+priv fn paint_mask_layer(mut cmds: Vec<DrawCommand>, m: MaskLayer, paint_r: Rect, radii: CornerRadii, e: BoxEdges, images: [DecodedImage]) -> () {
+    let (pos_area, _) = fx_box_rect(paint_r, radii, e, m.origin)
+    let (clip_r, clip_rad) = fx_box_rect(paint_r, radii, e, if m.clip == 255u8 { FX_BOX_BORDER } else { m.clip })
+    let img: Option<u32> = if m.image.img_id != 0u32 { .Some(m.image.img_id) } else { .None }
+    paint_bg_layer(
+        mut cmds, m.image.linear, m.image.radial, m.image.conic, img, (m.size, m.position, m.repeat),
+        clip_r, clip_rad, clip_r, clip_rad, pos_area, images,
+    )
+}
+
+// Starts the masks of a box (CSS Masking 1 §7): each soft mask is set in a saved graphics state
+// and the box is painted in a group under it. Layers combine with `add` in one mask; with
+// `intersect` each layer is a mask of its own around the next group (their product). Returns
+// the number of groups opened (each one EndOpacityGroup and RestoreState to close).
+priv fn begin_masks(mut cmds: Vec<DrawCommand>, masks: [MaskLayer], paint_r: Rect, radii: CornerRadii, e: BoxEdges, images: [DecodedImage]) -> u32 {
+    if masks.is_empty() { return 0u32 }
+    let n = masks.len()
+    // The layers below the top one combine by the top one's operator up the list
+    let intersect = for i in 0..(n - 1u64) { if masks[i].composite == 2u8 { break true } } else { false }
+    // The mask is transparent outside its layers' clip boxes, which lie in the border box
+    let bbox = paint_r
+    let groups: u32 = 0u32
+    if intersect {
+        // Bottom layer first: each one masks what the next ones leave
+        let li = n
+        while li > 0u64 {
+            let m = masks[li - 1u64]
+            let mc: Vec<DrawCommand> = []
+            paint_mask_layer(mut mc, m, paint_r, radii, e, images)
+            cmds.push(DrawCommand.SaveState)
+            cmds.push(DrawCommand.SoftMask { cmds: mc, luminosity: m.luminance, bbox })
+            cmds.push(DrawCommand.BeginOpacityGroup { alpha: 1.0, blend: BLEND_NORMAL })
+            groups += 1u32
+            li -= 1u64
+        }
+        return groups
+    }
+    let mc: Vec<DrawCommand> = []
+    let li = n
+    while li > 0u64 {
+        paint_mask_layer(mut mc, masks[li - 1u64], paint_r, radii, e, images)
+        li -= 1u64
+    }
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.SoftMask { cmds: mc, luminosity: masks[0].luminance, bbox })
+    cmds.push(DrawCommand.BeginOpacityGroup { alpha: 1.0, blend: BLEND_NORMAL })
+    1u32
+}
+
+// One piece of a border image: the part `src` (x, y, w, h in the picture's pt) of a picture of
+// size iw x ih drawn into `dst`.
+priv fn paint_border_image_piece(mut cmds: Vec<DrawCommand>, bi: BorderImage, src: Rect, iw: f64, ih: f64, dst: Rect, images: [DecodedImage]) -> () {
+    if dst.w <= 0.01 || dst.h <= 0.01 || src.w <= 0.0 || src.h <= 0.0 { return }
+    let sx = dst.w / src.w
+    let sy = dst.h / src.h
+    let full = Rect { x: dst.x - src.x * sx, y: dst.y - src.y * sy, w: iw * sx, h: ih * sy }
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.ClipRect { rect: dst, radii: CornerRadii.zero() })
+    if bi.image.img_id != 0u32 {
+        push_picture_draw(images, mut cmds, bi.image.img_id, full)
+    } else if bi.image.linear is .Some(g) {
+        cmds.push(DrawCommand.FillLinearGradient { rect: full, radii: CornerRadii.zero(), gradient: g.clone() })
+    } else if bi.image.radial is .Some(g) {
+        cmds.push(DrawCommand.FillRadialGradient { rect: full, radii: CornerRadii.zero(), gradient: g.clone() })
+    } else if bi.image.conic is .Some(g) {
+        cmds.push(DrawCommand.FillConicGradient { rect: full, radii: CornerRadii.zero(), gradient: g.clone() })
+    }
+    cmds.push(DrawCommand.RestoreState)
+}
+
+// The tiles along one axis of a border image part (CSS Backgrounds 3 §6.5): tile size `t`
+// (scaled from the picture) over [a0, a0 + len]. Returns (first start, size, step, count).
+priv fn border_image_axis(style: RepeatStyle, t: f64, a0: f64, len: f64) -> (f64, f64, f64, u64) {
+    if len <= 0.01 || t <= 0.01 || style == RepeatStyle.NoRepeat {
+        return (a0, len, len, if len > 0.01 { 1u64 } else { 0u64 })
+    }
+    if style == RepeatStyle.Round {
+        let n = std.f64.max(1.0, std.f64.round(len / t))
+        return (a0, len / n, len / n, n.to_u64())
+    }
+    if style == RepeatStyle.Space {
+        let n = std.f64.floor(len / t + 1.0e-9)
+        if n < 1.0 { return (a0, t, t, 0u64) }
+        let gap = (len - n * t) / (n + 1.0)
+        return (a0 + gap, t, t + gap, n.to_u64())
+    }
+    // repeat: centred on the part
+    let half = (len - t) * 0.5
+    let k = std.f64.ceil(half / t - 1.0e-9)
+    let start = a0 + half - k * t
+    (start, t, t, (2.0 * k + 1.0).to_u64())
+}
+
+// Draws one border image part `src` into `dst` with the tile sizes tw x th (the picture part
+// scaled), repeated per `rep` on each axis.
+priv fn paint_border_image_part(mut cmds: Vec<DrawCommand>, bi: BorderImage, src: Rect, iw: f64, ih: f64, dst: Rect, tw: f64, th: f64, rep: BackgroundRepeat, images: [DecodedImage]) -> () {
+    if dst.w <= 0.01 || dst.h <= 0.01 || src.w <= 0.0 || src.h <= 0.0 { return }
+    let (x0, w, sx, nx) = border_image_axis(rep.x, tw, dst.x, dst.w)
+    let (y0, h, sy, ny) = border_image_axis(rep.y, th, dst.y, dst.h)
+    if nx * ny > 4000u64 { return }
+    let clip = nx > 1u64 || ny > 1u64 || rep.x == RepeatStyle.Repeat || rep.y == RepeatStyle.Repeat
+    if clip {
+        cmds.push(DrawCommand.SaveState)
+        cmds.push(DrawCommand.ClipRect { rect: dst, radii: CornerRadii.zero() })
+    }
+    for j in 0u64..ny {
+        for i in 0u64..nx {
+            let t = Rect { x: x0 + i.to_f64() * sx, y: y0 + j.to_f64() * sy, w, h }
+            paint_border_image_piece(mut cmds, bi, src, iw, ih, t, images)
+        }
+    }
+    if clip { cmds.push(DrawCommand.RestoreState) }
+}
+
+// border-image (CSS Backgrounds 3 §6): the picture cut in nine by border-image-slice, drawn in
+// the border image area (the border box grown by border-image-outset) with the corners in the
+// border-image-width boxes, the edges scaled and repeated between them, and the middle with
+// `fill`. Returns false when there is no picture to draw (the borders are drawn as usual).
+priv fn paint_border_image(mut cmds: Vec<DrawCommand>, bi: BorderImage, rect: Rect, bw: [f64], images: [DecodedImage]) -> bool {
+    let has_grad = bi.image.linear.is_some() || bi.image.radial.is_some() || bi.image.conic.is_some()
+    if bi.image.img_id == 0u32 && !has_grad { return false }
+    // border-image-outset
+    let os: Vec<f64> = []
+    for i in 0u64..4u64 {
+        let o = bi.outset[i]
+        os.push(if (bi.outset_num & (1u8 << i.to_u8())) != 0u8 { o.value * bw[i] } else { o.resolve(0.0) })
+    }
+    let area = Rect { x: rect.x - os[3], y: rect.y - os[0], w: rect.w + os[1] + os[3], h: rect.h + os[0] + os[2] }
+    if area.w <= 0.0 || area.h <= 0.0 { return true }
+    // The picture's size in pt: a raster image's px, an SVG picture's size; a gradient is the
+    // size of the border image area
+    let iw = area.w
+    let ih = area.h
+    if bi.image.img_id != 0u32 {
+        let found = for im in images {
+            if im.id == bi.image.img_id {
+                if im.format == ImageFormat.Svg {
+                    iw = im.svg_w
+                    ih = im.svg_h
+                } else {
+                    iw = im.width.to_f64() * 0.75
+                    ih = im.height.to_f64() * 0.75
+                }
+                break true
+            }
+        } else { false }
+        if !found || iw <= 0.0 || ih <= 0.0 { return false }
+    }
+    // border-image-slice in pt, clamped to the picture
+    let sl: Vec<f64> = []
+    for i in 0u64..4u64 {
+        let dim = if i == 0u64 || i == 2u64 { ih } else { iw }
+        let v = if (bi.slice_pct & (1u8 << i.to_u8())) != 0u8 { bi.slice[i] / 100.0 * dim } else { bi.slice[i] * 0.75 }
+        sl.push(std.f64.min(v, dim))
+    }
+    // border-image-width
+    let wd: Vec<f64> = []
+    for i in 0u64..4u64 {
+        let l = bi.width[i]
+        let dim = if i == 0u64 || i == 2u64 { area.h } else { area.w }
+        wd.push(if (bi.width_num & (1u8 << i.to_u8())) != 0u8 { l.value * bw[i] } else if l.is_auto() { sl[i] } else { l.resolve(dim) })
+    }
+    // Overlapping widths are scaled down together (§6.4)
+    let f = 1.0
+    if wd[1] + wd[3] > area.w && wd[1] + wd[3] > 0.0 { f = std.f64.min(f, area.w / (wd[1] + wd[3])) }
+    if wd[0] + wd[2] > area.h && wd[0] + wd[2] > 0.0 { f = std.f64.min(f, area.h / (wd[0] + wd[2])) }
+    for i in 0u64..4u64 { wd[i] = wd[i] * f }
+    let (wt, wr, wb, wl) = (wd[0], wd[1], wd[2], wd[3])
+    let (st, sr, sb, slf) = (sl[0], sl[1], sl[2], sl[3])
+    let mid_sw = std.f64.max(0.0, iw - slf - sr)
+    let mid_sh = std.f64.max(0.0, ih - st - sb)
+    let x1 = area.x + wl
+    let x2 = area.x + area.w - wr
+    let y1 = area.y + wt
+    let y2 = area.y + area.h - wb
+    let mw = std.f64.max(0.0, x2 - x1)
+    let mh = std.f64.max(0.0, y2 - y1)
+    let stretch = BackgroundRepeat.no_repeat()
+    // Corners
+    paint_border_image_part(mut cmds, bi, Rect { x: 0.0, y: 0.0, w: slf, h: st }, iw, ih, Rect { x: area.x, y: area.y, w: wl, h: wt }, wl, wt, stretch, images)
+    paint_border_image_part(mut cmds, bi, Rect { x: iw - sr, y: 0.0, w: sr, h: st }, iw, ih, Rect { x: x2, y: area.y, w: wr, h: wt }, wr, wt, stretch, images)
+    paint_border_image_part(mut cmds, bi, Rect { x: iw - sr, y: ih - sb, w: sr, h: sb }, iw, ih, Rect { x: x2, y: y2, w: wr, h: wb }, wr, wb, stretch, images)
+    paint_border_image_part(mut cmds, bi, Rect { x: 0.0, y: ih - sb, w: slf, h: sb }, iw, ih, Rect { x: area.x, y: y2, w: wl, h: wb }, wl, wb, stretch, images)
+    // Edges: scaled to the border image width across, repeated along
+    let rx = BackgroundRepeat { x: bi.repeat.x, y: RepeatStyle.NoRepeat }
+    let ry = BackgroundRepeat { x: RepeatStyle.NoRepeat, y: bi.repeat.y }
+    if st > 0.0 { paint_border_image_part(mut cmds, bi, Rect { x: slf, y: 0.0, w: mid_sw, h: st }, iw, ih, Rect { x: x1, y: area.y, w: mw, h: wt }, mid_sw * wt / st, wt, rx, images) }
+    if sb > 0.0 { paint_border_image_part(mut cmds, bi, Rect { x: slf, y: ih - sb, w: mid_sw, h: sb }, iw, ih, Rect { x: x1, y: y2, w: mw, h: wb }, mid_sw * wb / sb, wb, rx, images) }
+    if slf > 0.0 { paint_border_image_part(mut cmds, bi, Rect { x: 0.0, y: st, w: slf, h: mid_sh }, iw, ih, Rect { x: area.x, y: y1, w: wl, h: mh }, wl, mid_sh * wl / slf, ry, images) }
+    if sr > 0.0 { paint_border_image_part(mut cmds, bi, Rect { x: iw - sr, y: st, w: sr, h: mid_sh }, iw, ih, Rect { x: x2, y: y1, w: wr, h: mh }, wr, mid_sh * wr / sr, ry, images) }
+    // The middle (fill): scaled like the top and left edges (the bottom / right when those are 0)
+    if bi.fill {
+        let hs = if st > 0.0 && wt > 0.0 { wt / st } else if sb > 0.0 && wb > 0.0 { wb / sb } else { 1.0 }
+        let vs = if slf > 0.0 && wl > 0.0 { wl / slf } else if sr > 0.0 && wr > 0.0 { wr / sr } else { 1.0 }
+        paint_border_image_part(mut cmds, bi, Rect { x: slf, y: st, w: mid_sw, h: mid_sh }, iw, ih, Rect { x: x1, y: y1, w: mw, h: mh }, mid_sw * hs, mid_sh * vs, bi.repeat, images)
+    }
+    true
 }
 
 priv fn expand_radii(r: CornerRadii, delta: f64) -> CornerRadii {
@@ -6684,6 +7049,9 @@ priv fn paint_clip_intersect(c: Rect, r: Rect) -> Rect {
     if !paint_clip_active(c) {
         return r
     }
+    if !paint_clip_active(r) {
+        return c
+    }
     let x0 = std.f64.max(c.x, r.x)
     let y0 = std.f64.max(c.y, r.y)
     let x1 = std.f64.min(c.x + c.w, r.x + r.w)
@@ -6692,8 +7060,9 @@ priv fn paint_clip_intersect(c: Rect, r: Rect) -> Rect {
 }
 
 // Does the box [x0, x1] x [y0, y1] touch the clip? (Skia: SkRect::intersects.)
+// An empty clip (clip: rect(0, 0, 0, 0)) touches nothing, as in Skia.
 priv fn paint_clip_touches(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
-    !paint_clip_active(c) || (x0 < c.x + c.w && x1 > c.x && y0 < c.y + c.h && y1 > c.y)
+    !paint_clip_active(c) || (c.w > 0.0 && c.h > 0.0 && x0 < c.x + c.w && x1 > c.x && y0 < c.y + c.h && y1 > c.y)
 }
 
 priv fn paint_clip_contains_box(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
@@ -6810,7 +7179,11 @@ priv enum PaintTask {
         radii: CornerRadii
         visible: bool
         clip_overflow: bool
-        pushed_clip_path: bool
+        // RestoreStates for clip-path and clip, and mask groups to end before them
+        clip_saves: u32
+        mask_groups: u32
+        // Style id when the box draws a border-image instead of its borders, else STYLE_NONE_PAINT
+        border_image_sid: u32
         pushed_transform: bool
         pushed_opacity: bool
         // Where the box's filtered commands start (FX_NONE: no filter), and its style
@@ -7006,10 +7379,26 @@ priv fn run_paint_stack(
                     cmds.push(DrawCommand.Transform { matrix: mat })
                 }
 
-                let pushed_clip_path = if paint_r.w > 0.0 && paint_r.h > 0.0 {
-                    emit_clip_path(mut cmds, style_pool.styles[sid].clip_path, paint_r)
-                } else {
-                    false
+                let fx_on = !style_pool.styles[sid].fx.is_empty()
+                let clip_saves: u32 = 0u32
+                if paint_r.w > 0.0 && paint_r.h > 0.0 {
+                    // clip-path in its reference box, then clip: rect() (CSS Masking 1 §6, §5.1)
+                    let ref_box = if fx_on {
+                        fx_box_rect(paint_r, CornerRadii.zero(), edge_pool.edges[b.edges_id.to_u64()], style_pool.styles[sid].fx[0].clip_path_box).0
+                    } else {
+                        paint_r
+                    }
+                    // Text outside the clip's bounds is culled (not under a rotation or scale:
+                    // Chrome culls by the bounds on the page, which are larger)
+                    let cull_by_clip = !pushed_transform || is_pure_translate
+                    if emit_clip_path(mut cmds, style_pool.styles[sid].clip_path, ref_box) {
+                        clip_saves += 1u32
+                        if cull_by_clip { box_clip = paint_clip_intersect(box_clip, last_clip_bbox(cmds.view_of())) }
+                    }
+                    if fx_on && emit_clip_path(mut cmds, style_pool.styles[sid].fx[0].clip_rect, paint_r) {
+                        clip_saves += 1u32
+                        if cull_by_clip { box_clip = paint_clip_intersect(box_clip, last_clip_bbox(cmds.view_of())) }
+                    }
                 }
                 // The box and its content are drawn from here; Exit applies the filter to them.
                 let fx_start = if style_pool.styles[sid].filters.is_empty() { FX_NONE } else { cmds.len() }
@@ -7030,6 +7419,11 @@ priv fn run_paint_stack(
                     radii.br = 0.0
                     radii.tr_y = -1.0f32
                     radii.br_y = -1.0f32
+                }
+                let mask_groups = if fx_on && !style_pool.styles[sid].fx[0].masks.is_empty() && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                    begin_masks(mut cmds, style_pool.styles[sid].fx[0].masks.view_of(), paint_r, radii, edge_pool.edges[b.edges_id.to_u64()], images)
+                } else {
+                    0u32
                 }
                 let has_extra = b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len()
                 // A box entirely outside the clip paints none of its own decoration (children
@@ -7070,50 +7464,70 @@ priv fn run_paint_stack(
                     if bg_blends {
                         cmds.push(DrawCommand.BeginOpacityGroup { alpha: 1.0, blend: BLEND_NORMAL })
                     }
+                    // background-clip / -origin per layer (CSS Backgrounds 3 §3.7-3.8); the colour
+                    // takes the bottom layer's clip. background-clip: text clips to the glyphs of
+                    // the box's text and of the boxes inside it.
+                    let box_e = edge_pool.edges[b.edges_id.to_u64()]
+                    let empty_boxes: Vec<u8> = []
+                    let bgc = if fx_on { style_pool.styles[sid].fx[0].bg_clip.view_of() } else { empty_boxes.view_of() }
+                    let bgo = if fx_on { style_pool.styles[sid].fx[0].bg_origin.view_of() } else { empty_boxes.view_of() }
+                    let n_more = style_pool.styles[sid].bg_more_images.len()
+                    let text_runs: Vec<TextRun> = []
+                    if !fx_layer_boxes_lack(bgc, FX_BOX_TEXT) {
+                        collect_clip_text_runs(b, pushed_transform, 0u32, style_pool, edge_pool, run_pool, fonts, mut text_runs)
+                    }
                     if !style_pool.styles[sid].background_color.is_transparent() {
-                        cmds.push(DrawCommand.FillRect {
-                            rect: bg_r
-                            radii: bg_rad
-                            color: style_pool.styles[sid].background_color
-                        })
+                        let cc = fx_layer_box(bgc, n_more, FX_BOX_BORDER)
+                        let col = style_pool.styles[sid].background_color
+                        if cc == FX_BOX_BORDER {
+                            cmds.push(DrawCommand.FillRect { rect: bg_r, radii: bg_rad, color: col })
+                        } else if cc == FX_BOX_TEXT {
+                            cmds.push(DrawCommand.SaveState)
+                            cmds.push(DrawCommand.ClipText { runs: text_runs.clone() })
+                            cmds.push(DrawCommand.FillRect { rect: paint_r, radii: CornerRadii.zero(), color: col })
+                            cmds.push(DrawCommand.RestoreState)
+                        } else {
+                            let (cr, crad) = fx_box_rect(paint_r, radii, box_e, cc)
+                            cmds.push(DrawCommand.FillRect { rect: cr, radii: crad, color: col })
+                        }
                     }
                     // Background layers, the bottom one first (CSS Backgrounds 3 §2.2).
-                    let bg_bdr = edge_pool.edges[b.edges_id.to_u64()].border
-                    let n_more = style_pool.styles[sid].bg_more_images.len()
-                    let li = n_more
+                    let li = n_more + 1u64
                     while li > 0u64 {
-                        let layer = style_pool.styles[sid].bg_more_images[li - 1u64]
-                        let more_id: Option<u32> = if layer.img_id != 0u32 { .Some(layer.img_id) } else { .None }
-                        let lb = if bg_blends { bg_blend_of(style_pool.styles[sid], li) } else { BLEND_NORMAL }
+                        let k = li - 1u64
+                        li -= 1u64
+                        let (lin, rad, con, img_id) = if k == 0u64 {
+                            let fid: Option<u32> = if has_extra { extras[b.extra_id.to_u64()].background_image_id } else { .None }
+                            (style_pool.styles[sid].background_gradient.clone(), style_pool.styles[sid].background_radial_gradient.clone(), style_pool.styles[sid].background_conic_gradient.clone(), fid)
+                        } else {
+                            let layer = style_pool.styles[sid].bg_more_images[k - 1u64].clone()
+                            let more_id: Option<u32> = if layer.img_id != 0u32 { .Some(layer.img_id) } else { .None }
+                            (layer.linear.clone(), layer.radial.clone(), layer.conic.clone(), more_id)
+                        }
+                        if lin.is_none() && rad.is_none() && con.is_none() && img_id.is_none() { continue }
+                        let lc = fx_layer_box(bgc, k, FX_BOX_BORDER)
+                        let pos_area = fx_box_rect(paint_r, radii, box_e, fx_layer_box(bgo, k, FX_BOX_PADDING)).0
+                        let props = bg_layer_props(style_pool.styles[sid], k)
+                        // background-blend-mode of this layer (paint-effects)
+                        let lb = if bg_blends { bg_blend_of(style_pool.styles[sid], k) } else { BLEND_NORMAL }
                         if lb != BLEND_NORMAL {
                             cmds.push(DrawCommand.SaveState)
                             cmds.push(DrawCommand.SetBlendMode { blend: lb })
                         }
-                        paint_bg_layer(
-                            mut cmds, layer.linear, layer.radial, layer.conic, more_id,
-                            bg_layer_props(style_pool.styles[sid], li), paint_r, radii, bg_r, bg_rad, bg_bdr, images,
-                        )
+                        if lc == FX_BOX_BORDER {
+                            paint_bg_layer(mut cmds, lin, rad, con, img_id, props, paint_r, radii, bg_r, bg_rad, pos_area, images)
+                        } else if lc == FX_BOX_TEXT {
+                            cmds.push(DrawCommand.SaveState)
+                            cmds.push(DrawCommand.ClipText { runs: text_runs.clone() })
+                            paint_bg_layer(mut cmds, lin, rad, con, img_id, props, paint_r, CornerRadii.zero(), paint_r, CornerRadii.zero(), pos_area, images)
+                            cmds.push(DrawCommand.RestoreState)
+                        } else {
+                            let (cr, crad) = fx_box_rect(paint_r, radii, box_e, lc)
+                            paint_bg_layer(mut cmds, lin, rad, con, img_id, props, cr, crad, cr, crad, pos_area, images)
+                        }
                         if lb != BLEND_NORMAL {
                             cmds.push(DrawCommand.RestoreState)
                         }
-                        li -= 1u64
-                    }
-                    let first_id: Option<u32> = if has_extra { extras[b.extra_id.to_u64()].background_image_id } else { .None }
-                    let lb0 = if bg_blends { bg_blend_of(style_pool.styles[sid], 0u64) } else { BLEND_NORMAL }
-                    if lb0 != BLEND_NORMAL {
-                        cmds.push(DrawCommand.SaveState)
-                        cmds.push(DrawCommand.SetBlendMode { blend: lb0 })
-                    }
-                    paint_bg_layer(
-                        mut cmds,
-                        style_pool.styles[sid].background_gradient,
-                        style_pool.styles[sid].background_radial_gradient,
-                        style_pool.styles[sid].background_conic_gradient,
-                        first_id,
-                        bg_layer_props(style_pool.styles[sid], 0u64), paint_r, radii, bg_r, bg_rad, bg_bdr, images,
-                    )
-                    if lb0 != BLEND_NORMAL {
-                        cmds.push(DrawCommand.RestoreState)
                     }
                     if bg_blends {
                         cmds.push(DrawCommand.EndOpacityGroup)
@@ -7281,7 +7695,9 @@ priv fn run_paint_stack(
                     radii
                     visible: deco_visible
                     clip_overflow
-                    pushed_clip_path
+                    clip_saves
+                    mask_groups
+                    border_image_sid: if fx_on && !style_pool.styles[sid].fx[0].border_image.is_empty() { sid.to_u32() } else { 0xFFFF_FFFFu32 }
                     pushed_transform
                     pushed_opacity
                     fx_start
@@ -7303,7 +7719,9 @@ priv fn run_paint_stack(
                 radii,
                 visible,
                 clip_overflow,
-                pushed_clip_path,
+                clip_saves,
+                mask_groups,
+                border_image_sid,
                 pushed_transform,
                 pushed_opacity,
                 fx_start,
@@ -7330,7 +7748,19 @@ priv fn run_paint_stack(
                         // itself is hidden, checked when the table exits below).
                         deferred_collapsed.push((rect, border_top, border_right, border_bottom, border_left))
                     } else if visible {
-                        paint_borders_sides(mut cmds, rect, radii, border_top, border_right, border_bottom, border_left)
+                        // border-image draws instead of the border styles (CSS Backgrounds 3 §6)
+                        let drew = if border_image_sid != 0xFFFF_FFFFu32 {
+                            let bw: Vec<f64> = []
+                            for sd in [border_top, border_right, border_bottom, border_left] {
+                                bw.push(if sd.style == BorderStyle.None { 0.0 } else { sd.width })
+                            }
+                            paint_border_image(mut cmds, style_pool.styles[border_image_sid.to_u64()].fx[0].border_image[0], rect, bw.view_of(), images)
+                        } else {
+                            false
+                        }
+                        if !drew {
+                            paint_borders_sides(mut cmds, rect, radii, border_top, border_right, border_bottom, border_left)
+                        }
                     }
                 }
                 if is_table_box && !deferred_collapsed.is_empty() {
@@ -7365,10 +7795,14 @@ priv fn run_paint_stack(
                         style: outline.style
                     })
                 }
+                for _ in 0u32..mask_groups {
+                    cmds.push(DrawCommand.EndOpacityGroup)
+                    cmds.push(DrawCommand.RestoreState)
+                }
                 if fx_start != FX_NONE {
                     fx_apply_filters(mut cmds, fx_start, style_pool.styles[fx_sid.to_u64()].filters.view_of(), images, fonts)
                 }
-                if pushed_clip_path {
+                for _ in 0u32..clip_saves {
                     cmds.push(DrawCommand.RestoreState)
                 }
                 if pushed_transform {
@@ -8147,6 +8581,8 @@ priv fn box_tree_needs_writer_objects(
             || style_pool.styles[sid].background_radial_gradient.is_some()
             || style_pool.styles[sid].background_conic_gradient.is_some()
             || !style_pool.styles[sid].bg_more_images.is_empty()
+            || (!style_pool.styles[sid].fx.is_empty()
+                && (!style_pool.styles[sid].fx[0].masks.is_empty() || !style_pool.styles[sid].fx[0].border_image.is_empty()))
         {
             return true
         }

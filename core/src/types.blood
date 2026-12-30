@@ -978,6 +978,90 @@ pub enum ClipPathSpec {
         points: Vec<LengthPoint>
         fill_rule: FillRule
     }
+    // path() (CSS px from the reference box's top-left corner), or the shapes of the SVG
+    // <clipPath> a url(#id) names: in CSS px of user space (the reference box's top-left is
+    // its origin), or with `bbox_units` in fractions of the reference box (objectBoundingBox).
+    Path {
+        ops: Vec<PathOp>
+        fill_rule: FillRule
+        bbox_units: bool
+    }
+    // clip-path: url(#id) until compute_styles finds the <clipPath> (css_resolve_clip_path_urls).
+    Url { id: str }
+}
+
+// A box of CSS Backgrounds 3 / CSS Masking (background-clip, background-origin, mask-clip,
+// mask-origin, the clip-path reference box).
+pub const FX_BOX_BORDER: u8 = 0u8
+pub const FX_BOX_PADDING: u8 = 1u8
+pub const FX_BOX_CONTENT: u8 = 2u8
+// background-clip: text
+pub const FX_BOX_TEXT: u8 = 3u8
+pub const FX_BOX_MARGIN: u8 = 4u8
+
+// One layer of mask-image (CSS Masking 1 §7): its picture and how it is sized and placed.
+pub struct MaskLayer {
+    pub image: BgLayerImage
+    pub size: BackgroundSize
+    pub position: BackgroundPosition
+    pub repeat: BackgroundRepeat
+    // mask-mode: luminance (else alpha; match-source is alpha for pictures and gradients)
+    pub luminance: bool = false
+    pub origin: u8 = FX_BOX_BORDER
+    pub clip: u8 = FX_BOX_BORDER
+    // mask-composite with the layers below it: 0 add, 1 subtract, 2 intersect, 3 exclude
+    pub composite: u8 = 0u8
+}
+
+// border-image (CSS Backgrounds 3 §6). Sides are top, right, bottom, left.
+pub struct BorderImage {
+    pub image: BgLayerImage
+    // border-image-slice: numbers (picture px) or percentages (bit i of slice_pct for side i)
+    pub slice: Vec<f64>
+    pub slice_pct: u8 = 0u8
+    pub fill: bool = false
+    // border-image-width: a length / percentage, `auto`, or a number (a multiple of the border
+    // width: bit i of width_num, the number in .value)
+    pub width: Vec<Length>
+    pub width_num: u8 = 15u8
+    // border-image-outset: a length, or a number (bit i of outset_num) times the border width
+    pub outset: Vec<Length>
+    pub outset_num: u8 = 15u8
+    // border-image-repeat per axis; NoRepeat stands for stretch
+    pub repeat: BackgroundRepeat
+}
+
+pub fn BorderImage.initial() -> BorderImage {
+    BorderImage {
+        image: BgLayerImage {}
+        slice: [100.0, 100.0, 100.0, 100.0]
+        slice_pct: 15u8
+        width: [Length.pt(1.0), Length.pt(1.0), Length.pt(1.0), Length.pt(1.0)]
+        outset: [Length.pt(0.0), Length.pt(0.0), Length.pt(0.0), Length.pt(0.0)]
+        repeat: BackgroundRepeat.no_repeat()
+    }
+}
+
+// The rarely used paint effects of a box (background-clip / -origin, mask-*, clip, the
+// clip-path reference box, border-image), kept out of ComputedStyle's fixed part: a style holds
+// one StyleFx when any of them is set, else none.
+pub struct StyleFx {
+    // background-clip / background-origin per layer (0 = top); a shorter list repeats.
+    // Empty: border-box / padding-box.
+    pub bg_clip: Vec<u8> = []
+    pub bg_origin: Vec<u8> = []
+    // mask-image layers (0 = top); empty: none
+    pub masks: Vec<MaskLayer> = []
+    // clip: rect() of an absolutely positioned box, as an inset of its border box
+    // (ClipPathSpec.Inset or None)
+    pub clip_rect: ClipPathSpec = ClipPathSpec.None
+    // The clip-path reference box
+    pub clip_path_box: u8 = FX_BOX_BORDER
+    // border-image (none: empty)
+    pub border_image: Vec<BorderImage> = []
+    // A value of these properties bloodpdf cannot draw (layout warns "unsupported CSS value:
+    // <this>"), "" for none
+    pub unsupported: str = ""
 }
 
 @derive(Copy)
@@ -1797,6 +1881,18 @@ pub struct ComputedStyle {
     // On an SVG element: its own declarations, "!" before the important ones. On an HTML element:
     // the inherited SVG-only properties of it and its ancestors, which an <svg> inside inherits.
     pub svg_props: str = ""
+    // Rare paint effects (StyleFx): empty, or one entry
+    pub fx: Vec<StyleFx> = []
+    // -webkit-text-fill-color (inherited): None is currentcolor
+    pub text_fill: Option<Color> = .None
+    // -webkit-text-stroke (inherited): width in pt (0: none) and colour (None: currentcolor)
+    pub text_stroke_w: f32 = 0.0f32
+    pub text_stroke_color: Option<Color> = .None
+}
+
+// The colour a style's text is filled with: -webkit-text-fill-color, else color.
+pub fn ComputedStyle.text_paint_color(s: ComputedStyle) -> Color {
+    s.text_fill ?? s.color
 }
 
 // text-underline-offset: auto
@@ -2260,7 +2356,87 @@ priv fn clip_path_eq(a: ClipPathSpec, b: ClipPathSpec) -> bool {
             }
             _ => false
         }
+        ClipPathSpec.Path { ops, fill_rule, bbox_units } => match b {
+            ClipPathSpec.Path { ops: bo, fill_rule: bf, bbox_units: bb } =>
+                fill_rule == bf && bbox_units == bb && path_ops_eq(ops.view_of(), bo.view_of())
+            _ => false
+        }
+        ClipPathSpec.Url { id } => match b {
+            ClipPathSpec.Url { id: bid } => id == bid
+            _ => false
+        }
     }
+}
+
+priv fn path_ops_eq(a: [PathOp], b: [PathOp]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same = match a[i] {
+            PathOp.MoveTo { x, y } => match b[i] { PathOp.MoveTo { x: bx, y: by } => x == bx && y == by, _ => false }
+            PathOp.LineTo { x, y } => match b[i] { PathOp.LineTo { x: bx, y: by } => x == bx && y == by, _ => false }
+            PathOp.CurveTo { x1, y1, x2, y2, x, y } => match b[i] {
+                PathOp.CurveTo { x1: bx1, y1: by1, x2: bx2, y2: by2, x: bx, y: by } =>
+                    x1 == bx1 && y1 == by1 && x2 == bx2 && y2 == by2 && x == bx && y == by
+                _ => false
+            }
+            PathOp.Close => match b[i] { PathOp.Close => true, _ => false }
+        }
+        if !same { return false }
+    }
+    true
+}
+
+priv fn bg_layer_image_eq(x: BgLayerImage, y: BgLayerImage) -> bool {
+    x.url == y.url && opt_lin_grad_eq(x.linear, y.linear) && opt_rad_grad_eq(x.radial, y.radial) && opt_conic_grad_eq(x.conic, y.conic)
+}
+
+priv fn bg_size_eq(x: BackgroundSize, y: BackgroundSize) -> bool {
+    x.kind == y.kind && len_eq(x.width, y.width) && len_eq(x.height, y.height)
+}
+
+priv fn len_vec_eq(a: [Length], b: [Length]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !len_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn style_fx_eq(a: [StyleFx], b: [StyleFx]) -> bool {
+    if a.len() != b.len() { return false }
+    if a.is_empty() { return true }
+    let x = a[0]
+    let y = b[0]
+    if x.bg_clip != y.bg_clip || x.bg_origin != y.bg_origin || x.clip_path_box != y.clip_path_box
+        || x.unsupported != y.unsupported
+        || !clip_path_eq(x.clip_rect, y.clip_rect)
+        || x.masks.len() != y.masks.len() || x.border_image.len() != y.border_image.len()
+    {
+        return false
+    }
+    for i in 0..x.masks.len() {
+        let m = x.masks[i]
+        let n = y.masks[i]
+        if !bg_layer_image_eq(m.image, n.image) || !bg_size_eq(m.size, n.size)
+            || !len_eq(m.position.x, n.position.x) || !len_eq(m.position.y, n.position.y)
+            || m.repeat != n.repeat || m.luminance != n.luminance || m.origin != n.origin
+            || m.clip != n.clip || m.composite != n.composite
+        {
+            return false
+        }
+    }
+    for i in 0..x.border_image.len() {
+        let m = x.border_image[i]
+        let n = y.border_image[i]
+        if !bg_layer_image_eq(m.image, n.image) || m.slice != n.slice || m.slice_pct != n.slice_pct
+            || m.fill != n.fill || !len_vec_eq(m.width.view_of(), n.width.view_of()) || m.width_num != n.width_num
+            || !len_vec_eq(m.outset.view_of(), n.outset.view_of()) || m.outset_num != n.outset_num
+            || m.repeat != n.repeat
+        {
+            return false
+        }
+    }
+    true
 }
 
 priv fn counter_ops_eq(a: [CounterOp], b: [CounterOp]) -> bool {
@@ -2415,6 +2591,9 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         && grid_tracks_eq(a.grid_auto_columns.view_of(), b.grid_auto_columns.view_of())
         && content_vec_eq(a.content.view_of(), b.content.view_of())
         && clip_path_eq(a.clip_path, b.clip_path)
+        && style_fx_eq(a.fx.view_of(), b.fx.view_of())
+        && a.text_fill == b.text_fill && a.text_stroke_w == b.text_stroke_w
+        && a.text_stroke_color == b.text_stroke_color
         && string_sets_eq(a.string_set.view_of(), b.string_set.view_of())
         && counter_ops_eq(a.counter_reset.view_of(), b.counter_reset.view_of())
         && counter_ops_eq(a.counter_increment.view_of(), b.counter_increment.view_of())
@@ -2495,6 +2674,7 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     h = fnv_mix_u64(h, s.grid_template_columns.len())
     h = fnv_mix_str(h, s.page_name)
     h = fnv_mix_str(h, s.svg_props)
+    h = fnv_mix_u64(h, s.fx.len())
     h
 }
 
@@ -2775,6 +2955,9 @@ pub struct TextRun {
     pub pos_marks: bool = false
     // text-shadow of the run's text, in paint order of the list (first = top-most)
     pub shadows: Vec<BoxShadow> = []
+    // -webkit-text-stroke: width in pt (0: none) and colour
+    pub stroke_w: f64 = 0.0
+    pub stroke_color: Color = Color.transparent()
 }
 
 // ============================================================================
@@ -2975,6 +3158,12 @@ pub enum DrawCommand {
     // <mask>, a gradient or pattern stroke). Outside what `mask` draws the content is hidden.
     BeginSoftMask { mask: Vec<DrawCommand>, alpha: bool }
     EndSoftMask
+    // Clips to the glyphs of `runs` (background-clip: text; PDF text render mode 7). Only the
+    // runs' positions and glyphs count, not their colour.
+    ClipText { runs: Vec<TextRun> }
+    // Sets the soft mask of the graphics state (mask-image): `cmds` drawn in a group over the
+    // area `bbox` give the mask, by their alpha or, with `luminosity`, by their luminance.
+    SoftMask { cmds: Vec<DrawCommand>, luminosity: bool, bbox: Rect }
 }
 
 // The shape `ops` (current coordinates, y down) filled with `cell` repeated every cell_w x cell_h
@@ -3112,6 +3301,8 @@ pub struct RunStyle {
     pub flags: u16
     // 1-based index into TextRunPool.shadow_sets (0 = no text-shadow)
     pub shadow_idx: u16 = 0u16
+    // 1-based index into TextRunPool.stroke_sets (0 = no -webkit-text-stroke)
+    pub stroke_idx: u16 = 0u16
 }
 
 // 32-byte zero-padding compact text run (down from 40 B -> 32 B!)
@@ -3143,6 +3334,8 @@ pub struct TextRunPool {
     pub last_rs_idx: u16 = 0u16
     pub retain_all_text: bool
     pub shadow_sets: Vec<Vec<BoxShadow>> = []
+    // -webkit-text-stroke width (pt) and colour of runs that have one
+    pub stroke_sets: Vec<(f64, Color)> = []
 }
 
 pub fn TextRunPool.new() -> TextRunPool {
@@ -3184,12 +3377,26 @@ pub fn TextRunPool.intern_run_style_sh(
     flags: u16,
     shadow_idx: u16,
 ) -> u16 {
+    pool.intern_run_style_full(font_size, color, font_id, spacing_idx, flags, shadow_idx, 0u16)
+}
+
+pub fn TextRunPool.intern_run_style_full(
+    mut pool: TextRunPool,
+    font_size: f32,
+    color: Color,
+    font_id: u16,
+    spacing_idx: u16,
+    flags: u16,
+    shadow_idx: u16,
+    stroke_idx: u16,
+) -> u16 {
     let n = pool.run_styles.len()
     let mru = pool.last_rs_idx.to_u64()
     if mru < n {
         let s = pool.run_styles[mru]
         if s.font_id == font_id && s.font_size == font_size && s.color == color
             && s.spacing_idx == spacing_idx && s.flags == flags && s.shadow_idx == shadow_idx
+            && s.stroke_idx == stroke_idx
         {
             return pool.last_rs_idx
         }
@@ -3202,6 +3409,7 @@ pub fn TextRunPool.intern_run_style_sh(
             && s.spacing_idx == spacing_idx
             && s.flags == flags
             && s.shadow_idx == shadow_idx
+            && s.stroke_idx == stroke_idx
         {
             pool.last_rs_idx = i.to_u16()
             return pool.last_rs_idx
@@ -3210,7 +3418,7 @@ pub fn TextRunPool.intern_run_style_sh(
     if n >= 65535 {
         return 0u16
     }
-    pool.run_styles.push(RunStyle { font_size, color, font_id, spacing_idx, flags, shadow_idx })
+    pool.run_styles.push(RunStyle { font_size, color, font_id, spacing_idx, flags, shadow_idx, stroke_idx })
     pool.last_rs_idx = n.to_u16()
     pool.last_rs_idx
 }
@@ -3584,7 +3792,7 @@ pub fn TextRunPool.mark_actual_text(mut pool: TextRunPool, run_idx: u32, text: s
     let ri = run_idx.to_u64()
     let r = pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK]
     let rs = pool.get_run_style(r.run_style_idx)
-    let nidx = pool.intern_run_style_sh(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, rs.flags | COMPACT_RUN_FLAG_ACTUAL_TEXT, rs.shadow_idx)
+    let nidx = pool.intern_run_style_full(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, rs.flags | COMPACT_RUN_FLAG_ACTUAL_TEXT, rs.shadow_idx, rs.stroke_idx)
     pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK].run_style_idx = nidx
 }
 
@@ -3609,7 +3817,30 @@ pub fn TextRunPool.set_run_shadows(mut pool: TextRunPool, run_idx: u32, shadows:
     let ri = run_idx.to_u64()
     let r = pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK]
     let rs = pool.get_run_style(r.run_style_idx)
-    let nidx = pool.intern_run_style_sh(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, rs.flags | COMPACT_RUN_FLAG_SHADOW, set_idx.to_u16())
+    let nidx = pool.intern_run_style_full(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, rs.flags | COMPACT_RUN_FLAG_SHADOW, set_idx.to_u16(), rs.stroke_idx)
+    pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK].run_style_idx = nidx
+}
+
+// Gives a run a -webkit-text-stroke (width in pt, colour): the PDF writer strokes its glyphs.
+pub fn TextRunPool.set_run_stroke(mut pool: TextRunPool, run_idx: u32, width: f64, color: Color) {
+    if run_idx.to_u64() >= pool.run_count || width <= 0.0 {
+        return
+    }
+    let set_idx: u64 = for i in 0..pool.stroke_sets.len() {
+        if pool.stroke_sets[i].0 == width && pool.stroke_sets[i].1 == color {
+            break i + 1
+        }
+    } else {
+        pool.stroke_sets.push((width, color))
+        pool.stroke_sets.len()
+    }
+    if set_idx > 65535 {
+        return
+    }
+    let ri = run_idx.to_u64()
+    let r = pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK]
+    let rs = pool.get_run_style(r.run_style_idx)
+    let nidx = pool.intern_run_style_full(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, rs.flags, rs.shadow_idx, set_idx.to_u16())
     pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK].run_style_idx = nidx
 }
 
@@ -3713,6 +3944,9 @@ pub fn TextRunPool.push_text_run(mut pool: TextRunPool, run: TextRun) -> u32 {
     if !run.shadows.is_empty() {
         pool.set_run_shadows(idx, run.shadows.view_of())
     }
+    if run.stroke_w > 0.0 {
+        pool.set_run_stroke(idx, run.stroke_w, run.stroke_color)
+    }
     idx
 }
 
@@ -3771,6 +4005,8 @@ pub fn TextRunPool.materialize(pool: TextRunPool, run_idx: u64) -> TextRun {
         } else {
             []
         }
+        stroke_w: if rs.stroke_idx != 0u16 && rs.stroke_idx.to_u64() <= pool.stroke_sets.len() { pool.stroke_sets[rs.stroke_idx.to_u64() - 1].0 } else { 0.0 }
+        stroke_color: if rs.stroke_idx != 0u16 && rs.stroke_idx.to_u64() <= pool.stroke_sets.len() { pool.stroke_sets[rs.stroke_idx.to_u64() - 1].1 } else { Color.transparent() }
     }
 }
 

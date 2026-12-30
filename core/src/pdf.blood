@@ -2512,7 +2512,10 @@ priv fn emit_text_run(
     fonts: [PdfFontResource],
     tt_end_id: u32,
 ) -> () {
-    if run.color.is_transparent() {
+    // -webkit-text-stroke: the outline stroked over the fill (render mode 2), or alone when the
+    // fill is transparent (mode 1)
+    let has_stroke = run.stroke_w > 0.0 && !run.stroke_color.is_transparent()
+    if run.color.is_transparent() && !has_stroke {
         return
     }
     if run.text.is_empty() && run.gids.is_empty() {
@@ -2521,15 +2524,24 @@ priv fn emit_text_run(
     if !run.shadows.is_empty() {
         emit_text_shadows(mut w, mut tr, mut s, mut st, run, page_h, fonts, tt_end_id)
     }
-    let has_alpha = run.color.a < 255
+    let has_alpha = run.color.a < 255 || (has_stroke && run.stroke_color.a < 255)
     let has_actual_text = run.actual_text && !run.text.is_empty()
-    let isolated = has_alpha || has_actual_text
+    let isolated = has_alpha || has_actual_text || has_stroke
     if isolated {
         end_text_if_open(mut st, mut s)
-        if has_alpha {
-            let gs_idx = get_or_add_gs(mut w, mut tr, run.color.alpha_f64(), run.color.alpha_f64())
+        if has_alpha || has_stroke {
             s.push_str("q ")
+        }
+        if has_alpha {
+            let sa = if has_stroke { run.stroke_color.alpha_f64() } else { run.color.alpha_f64() }
+            let gs_idx = get_or_add_gs(mut w, mut tr, run.color.alpha_f64(), sa)
             push_gs_op(mut s, gs_idx)
+        }
+        if has_stroke {
+            push_rgb_triplet(mut s, run.stroke_color)
+            s.push_str(" RG ")
+            push_num(mut s, run.stroke_w)
+            s.push_str(if run.color.is_transparent() { " w 4 M 1 Tr\n" } else { " w 4 M 2 Tr\n" })
         }
         if has_actual_text {
             s.push_str("/Span << /ActualText ")
@@ -2698,7 +2710,7 @@ priv fn emit_text_run(
         if has_actual_text {
             s.push_str("EMC\n")
         }
-        if has_alpha {
+        if has_alpha || has_stroke {
             s.push_str("Q\n")
         } else {
             st.has_fill = true
@@ -3323,6 +3335,71 @@ priv fn emit_draw_commands_range(
             DrawCommand.DrawText { run } => {
                 emit_text_run(mut w, mut tr, mut s, mut st, run, page_h, fonts, tt_end_id)
             }
+            DrawCommand.ClipText { runs } => {
+                end_text_if_open(mut st, mut s)
+                if runs.is_empty() {
+                    s.push_str("0 0 0 0 re W n\n")
+                } else {
+                    // One text object: its glyphs (render mode 7) make the clip at ET. A run whose
+                    // own fill is visible is drawn again on top: its clip copy is an artifact, so
+                    // text extraction sees the text once.
+                    s.push_str("BT\n7 Tr\n")
+                    st.in_text = true
+                    st.has_pos = false
+                    for run in runs {
+                        let r = run.clone()
+                        let visible = !r.color.is_transparent()
+                        r.color = Color.rgb(0u8, 0u8, 0u8)
+                        r.shadows = []
+                        r.actual_text = false
+                        r.stroke_w = 0.0
+                        if visible { s.push_str("/Artifact BMC\n") }
+                        emit_text_run(mut w, mut tr, mut s, mut st, r, page_h, fonts, tt_end_id)
+                        if visible { s.push_str("EMC\n") }
+                    }
+                    end_text_if_open(mut st, mut s)
+                    s.push_str("0 Tr\n")
+                }
+            }
+            DrawCommand.SoftMask { cmds: mcmds, luminosity, bbox } => {
+                end_text_if_open(mut st, mut s)
+                if group_depth < 8u32 {
+                    let sub_tr = tracker_new_sub(tr)
+                    let sub_s = std.bytes.Bytes.with_capacity(mcmds.len() * 48 + 64)
+                    let sub_st = PdfStreamState.unknown()
+                    emit_draw_commands_range(
+                        mut w, mut sub_tr, mut sub_s, mut sub_st, mcmds.view_of(), 0u64, mcmds.len(),
+                        page_w, page_h, fonts, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids,
+                        compress, group_depth + 1u32, tt_end_id,
+                    )
+                    end_text_if_open(mut sub_st, mut sub_s)
+                    let fd = std.bytes.Bytes.with_capacity(256)
+                    fd.push_str("/Type /XObject /Subtype /Form /BBox [")
+                    push_num(mut fd, bbox.x - 1.0)
+                    fd.push_byte(32u8)
+                    push_num(mut fd, page_h - bbox.y - bbox.h - 1.0)
+                    fd.push_byte(32u8)
+                    push_num(mut fd, bbox.x + bbox.w + 1.0)
+                    fd.push_byte(32u8)
+                    push_num(mut fd, page_h - bbox.y + 1.0)
+                    fd.push_str("] /Group << /Type /Group /S /Transparency /CS /DeviceRGB >> /Resources ")
+                    push_resources_dict(mut fd, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, sub_tr)
+                    let sub_vec = std.bytes.Bytes.into_vec(move sub_s)
+                    let form_id = pdf_add_stream_object(mut w, fd.view_of(), sub_vec.view_of(), compress)
+                    // Streamed: the forms drawn inside the mask are listed in the shared dict
+                    if tr.shared_xobj_dict != 0u32 {
+                        for fi in 0..sub_tr.form_obj_ids.len() {
+                            tr.form_obj_ids.push(sub_tr.form_obj_ids[fi])
+                        }
+                    }
+                    let gs_b = std.bytes.Bytes.new()
+                    gs_b.push_str(if luminosity { "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G " } else { "<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G " })
+                    gs_b.push_u64(form_id.to_u64())
+                    gs_b.push_str(" 0 R >> >>")
+                    let gs_obj_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move gs_b))
+                    push_gs_op(mut s, add_custom_gs(mut tr, gs_obj_id))
+                }
+            }
             DrawCommand.FillPattern { fill } => {
                 end_text_if_open(mut st, mut s)
                 if group_depth < 8u32 {
@@ -3601,6 +3678,10 @@ pub fn PageStreamEncoder.emit_pool_run_fast(
 ) -> bool {
     let r = pool.get(run_idx)
     let rs = pool.get_run_style(r.run_style_idx)
+    // -webkit-text-stroke: drawn by emit_text_run (even with a transparent fill)
+    if rs.stroke_idx != 0u16 {
+        return false
+    }
     if rs.color.is_transparent() {
         return true
     }
@@ -3958,6 +4039,7 @@ pub fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
             | DrawCommand.FillRadialGradient { .. }
             | DrawCommand.FillConicGradient { .. }
             | DrawCommand.FillGradientTiles { .. }
+            | DrawCommand.SoftMask { .. }
             | DrawCommand.FillPattern { .. }
             | DrawCommand.BeginSoftMask { .. } => return true
             DrawCommand.DrawPath { path } => {

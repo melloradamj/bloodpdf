@@ -2193,3 +2193,74 @@ test "resolve_page_content_area zooms the page box before it rounds it, like Bli
     assert std.f64.abs(w2 - 1080.0 * 0.75) < 0.001
     assert std.f64.abs(h2 - 1572.0 * 0.75) < 0.001
 }
+
+// ============================================================================
+// Chrome's page-fit rule: nothing passes the page end (LayoutUnit compare)
+// ============================================================================
+
+// A 600 x 400px page with no margins: the page area is exactly 400px (300pt) tall.
+priv fn pt_fit_html(body: str) -> str {
+    "<html><head><style>@page { size: 600px 400px; margin: 0; } body { margin: 0; font-family: Helvetica; font-size: 12px; } td { padding: 0; line-height: 20px; }</style></head><body>$body</body></html>"
+}
+
+test "paginate a line that ends exactly at the page end stays on the page" {
+    let html = pt_fit_html("<div style=\"height: 380px\"></div><div style=\"line-height: 20px\">FIT-EXACT</div><div>FIT-NEXT</div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert pt_page_contains_text(out.pages[0], "FIT-EXACT")
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[1], "FIT-NEXT")
+}
+
+test "paginate a line that passes the page end by a quarter px moves to the next page" {
+    // Chrome compares LayoutUnits: 380.25px + 20px > 400px, so the line breaks to page 2.
+    let html = pt_fit_html("<div style=\"height: 380.25px\"></div><div style=\"line-height: 20px\">FIT-OVER</div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "FIT-OVER")
+    assert pt_page_contains_text(out.pages[1], "FIT-OVER")
+}
+
+test "paginate a table row that passes the page end by a quarter px moves to the next page" {
+    let sb = "<div style=\"height: 0.25px\"></div><table style=\"border-spacing: 0\">"
+    for i in 0..30 {
+        sb.push("<tr><td style=\"height: 20px\">TR-$i</td></tr>")
+    }
+    sb.push("</table>")
+    let out = pt_run_paginate(pt_fit_html(sb), RenderOptions.default())
+    assert pt_page_contains_text(out.pages[0], "TR-18")
+    assert !pt_page_contains_text(out.pages[0], "TR-19")
+    assert pt_page_contains_text(out.pages[1], "TR-19")
+}
+
+test "paginate a table row fits by its border box, without the border-spacing below it" {
+    // Rows start at 16 + 4 + 24i: row 15 ends at exactly 400px; the 4px spacing after it is cut.
+    let sb = "<div style=\"height: 16px\"></div><table style=\"border-spacing: 4px\">"
+    for i in 0..30 {
+        sb.push("<tr><td style=\"height: 20px\">SP-$i;</td></tr>")
+    }
+    sb.push("</table>")
+    let out = pt_run_paginate(pt_fit_html(sb), RenderOptions.default())
+    assert pt_page_contains_text(out.pages[0], "SP-15;")
+    assert pt_page_contains_text(out.pages[1], "SP-16;")
+}
+
+test "paginate the last table row keeps the table's block-end border on its page" {
+    // The last row ends at 398px; with the table's 5px bottom border it would pass 400px.
+    let sb = "<div style=\"height: 198px\"></div><table style=\"border-spacing: 0; border-bottom: 5px solid #000\">"
+    for i in 0..10 {
+        sb.push("<tr><td style=\"height: 20px\">LR-$i;</td></tr>")
+    }
+    sb.push("</table>")
+    let out = pt_run_paginate(pt_fit_html(sb), RenderOptions.default())
+    assert pt_page_contains_text(out.pages[0], "LR-8;")
+    assert !pt_page_contains_text(out.pages[0], "LR-9;")
+    assert pt_page_contains_text(out.pages[1], "LR-9;")
+}
+
+test "paginate the last flex row keeps the container's block-end padding on its page" {
+    // The line ends at 395px; the flex container's 10px bottom padding would pass 400px.
+    let html = pt_fit_html("<div style=\"height: 375px\"></div><div style=\"display: flex; padding-bottom: 10px\"><div style=\"line-height: 20px\">FX-LAST</div></div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert !pt_page_contains_text(out.pages[0], "FX-LAST")
+    assert pt_page_contains_text(out.pages[1], "FX-LAST")
+}

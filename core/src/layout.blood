@@ -13904,7 +13904,10 @@ pub fn layout_lazy_table_rows_for_page(
         let e_mark = state.extras.len()
         let row_box = layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts)
         let rh = row_box.rect.h
-        let fits = (acc_h + rh + spacing_v + reserve_tfoot_h) <= avail_h_budget + 0.5
+        // Chrome: a row fits by its border box; the spacing below it is needed only before a
+        // repeated footer (paginate.blood table_row_tail_need).
+        let row_tail = if reserve_tfoot_h > 0.0 { spacing_v + reserve_tfoot_h } else { 0.0 }
+        let fits = (acc_h + rh + row_tail) <= avail_h_budget + FRAG_EPS
         if ri > start_ri && !fits {
             state.runs.rewind(r_mark)
             state.extras.truncate(e_mark)

@@ -2269,6 +2269,11 @@ test "font text_run_outline places simple and composite glyph outlines like the 
 // Synthetic TTF with an OpenType 'tnum' feature: GIDs 0=.notdef, 1='1' (adv 300), 2='2' (adv 600),
 // 3='.' (250), 4=' ' (250), 5='1' tabular (600). 'tnum' is one SingleSubst Fmt2 lookup 1 -> 5.
 priv fn font_test_build_tnum_ttf() -> Vec<u8> {
+    font_test_build_tnum_ttf_ex([])
+}
+
+// font_test_build_tnum_ttf with more cmap entries (to glyphs 0-5).
+priv fn font_test_build_tnum_ttf_ex(extra: [GlyphUnicodeEntry]) -> Vec<u8> {
     let num_glyphs: u16 = 6
     let advs: [u16; 6] = [500, 300, 600, 250, 250, 600]
     let head = std.bytes.Bytes.new()
@@ -2308,6 +2313,7 @@ priv fn font_test_build_tnum_ttf() -> Vec<u8> {
         GlyphUnicodeEntry { gid: 1, codepoint: 0x31 },
         GlyphUnicodeEntry { gid: 2, codepoint: 0x32 },
     ]
+    for e in extra { entries.push(e) }
     let cmap_bytes = font_build_subset_cmap(entries.view_of())
     // GSUB: Header(10), ScriptList(4) at 10, FeatureList at 14 (count 1 + record 6 -> Feature at +8),
     // LookupList at 28 (count 1, Lookup at +4), Lookup at 32 (SingleSubst, subtable at +8),
@@ -2483,4 +2489,79 @@ test "font forms the 3-glyph ffi ligature like HarfBuzz liga" {
     assert std.f64.abs(run.width - 1650.0 * k) < 1.0e-6
     // letter-spacing turns ligatures off (Chrome)
     assert std.f64.abs(reg.measure_text(fid, "ffi", 12.0, 1.0) - (850.0 * k + 3.0)) < 1.0e-9
+}
+
+// CSS Fonts 4 §5.2: above 500 the heavier faces come first, so with Inter at 300/400/700/900
+// (MintRender's faces when Tailwind writes weights through var()) font-extrabold (800) is drawn
+// with 900, as in Chrome; a plain distance tied 700 and 900 and took 700.
+test "font registry weight matching follows the css fonts order" {
+    let reg = FontRegistry.new()
+    let ids: Vec<u32> = []
+    for w in [300u16, 400u16, 700u16, 900u16] {
+        let id = try {
+            reg.register_ttf(FontInput {
+                family: "WTest", weight: w, style: FontStyle.Normal,
+                data: font_test_build_custom_ttf("WTest", "WTest-W", 1000, false, w, false, false, 8)
+            })?
+        } catch { PdfError { .. } => { assert false; return } }
+        ids.push(id)
+    }
+    assert reg.resolve(["WTest"], 800, FontStyle.Normal) == ids[3]
+    assert reg.resolve(["WTest"], 600, FontStyle.Normal) == ids[2]
+    assert reg.resolve(["WTest"], 500, FontStyle.Normal) == ids[1]
+    assert reg.resolve(["WTest"], 450, FontStyle.Normal) == ids[1]
+    assert reg.resolve(["WTest"], 350, FontStyle.Normal) == ids[0]
+    assert reg.resolve(["WTest"], 200, FontStyle.Normal) == ids[0]
+    assert reg.resolve(["WTest"], 1000, FontStyle.Normal) == ids[3]
+    let it = try {
+        reg.register_ttf(FontInput {
+            family: "WTest", weight: 300, style: FontStyle.Italic,
+            data: font_test_build_custom_ttf("WTest", "WTest-LightItalic", 1000, false, 300, true, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // style still comes before weight
+    assert reg.resolve(["WTest"], 900, FontStyle.Italic) == it
+    // 450 between 400 and 500: a 500 face wins over 400
+    let r2 = FontRegistry.new()
+    let w4 = try { r2.register_ttf(FontInput { family: "W2", weight: 400, style: FontStyle.Normal, data: font_test_build_custom_ttf("W2", "W2-4", 1000, false, 400, false, false, 8) })? } catch { PdfError { .. } => { assert false; return } }
+    let w5 = try { r2.register_ttf(FontInput { family: "W2", weight: 500, style: FontStyle.Normal, data: font_test_build_custom_ttf("W2", "W2-5", 1000, false, 500, false, false, 8) })? } catch { PdfError { .. } => { assert false; return } }
+    assert r2.resolve(["W2"], 450, FontStyle.Normal) == w5
+    assert r2.resolve(["W2"], 420, FontStyle.Normal) == w5
+    assert r2.resolve(["W2"], 300, FontStyle.Normal) == w4
+}
+
+// `ch` is the advance of "0" in the element's font (Tailwind's max-w-prose is 65ch): the style
+// session gets the registered faces' advances; without them it stays 0.5em.
+test "css ch unit uses the registered font's zero advance" {
+    let reg = FontRegistry.new()
+    let id = try {
+        // "0" is glyph 2 (600 of 1000 units)
+        reg.register_ttf(FontInput { family: "TnumSynth", weight: 400, style: FontStyle.Normal, data: font_test_build_tnum_ttf_ex([GlyphUnicodeEntry { gid: 2, codepoint: 0x30 }]) })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let zero = reg.ch_pt(id, 1000.0) / 100.0
+    assert std.f64.abs(zero - 5.0) > 0.3
+    let html = """
+        <html><head><style>
+            body { font-family: TnumSynth, sans-serif; font-size: 10pt }
+            .w { width: 10ch }
+            .v { --cw: 4ch; width: var(--cw) }
+        </style></head><body><div id="w" class="w">x</div><div id="v" class="v">y</div><p id="n" style="font-family: Helvetica; width: 10ch">z</p></body></html>
+    """
+    let dom = parse_html(html)
+    let sheet = merge_stylesheets([parse_stylesheet(dom.styles[0])])
+    let sess = CssStyleSession.new(sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    sess.ch_faces = reg.ch_faces()
+    sess.style_initial(dom)
+    let st = sess.into_styled_tree()
+    let w = st.style_of(css_find_id(dom, "w"))
+    assert std.f64.abs(w.width.value - 10.0 * zero) < 0.02
+    let v = st.style_of(css_find_id(dom, "v"))
+    assert std.f64.abs(v.width.value - 4.0 * zero) < 0.02
+    // Helvetica resolves to the registered sans-serif face, as FontRegistry.resolve does
+    let n = st.style_of(css_find_id(dom, "n"))
+    assert std.f64.abs(n.width.value - 10.0 * zero) < 0.02
+    assert font_ch_ratio(reg.ch_faces().view_of(), ["TnumSynth"], 700, FontStyle.Italic) is .Some(_)
+    // without registered faces (compute_styles) `ch` stays 0.5em
+    let st0 = compute_styles(dom, sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert std.f64.abs(st0.style_of(css_find_id(dom, "w")).width.value - 50.0) < 0.01
 }

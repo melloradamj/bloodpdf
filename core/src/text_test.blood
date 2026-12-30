@@ -1004,3 +1004,31 @@ test "counter styles beyond decimal alpha roman match Chrome marker text" {
     assert format_list_marker_signed(ListStyleType.DisclosureClosed, 1) == "▸ "
     assert format_list_marker_signed(ListStyleType.StringMarker, 1) == ""
 }
+
+// text-underline-offset (Tailwind's underline-offset-2): Chrome puts the underline's top that many
+// px (rounded) below the baseline, whatever its thickness (measured against headless Chrome).
+test "text-underline-offset puts the underline top below the baseline" {
+    let st = ComputedStyle.default()
+    st.text_underline = true
+    st.text_underline_offset = underline_offset_from_pt(1.5) // 2px
+    let run = TextRun {
+        x: 20.0, y: 50.0, font_id: 0, font_size: 15.0, color: Color.black(),
+        text: "Test", gids: [], letter_spacing: 0.0, word_spacing: 0.0, width: 30.0
+    }
+    let m = std14_metrics(Standard14Font.Helvetica)
+    let decs = build_text_decoration_commands(run, st, m)
+    assert decs.len() == 1
+    // 15pt = 20px: thickness round(20 / 12) = 2px, centre = 50 + (2 + 1) * 0.75
+    if decs[0] is DrawCommand.DrawLine { y1, width, .. } {
+        assert std.f64.abs(width - 1.5) < 0.001
+        assert std.f64.abs(y1 - 52.25) < 0.001
+    } else { assert false }
+    // 2.5px rounds to 3px
+    st.text_underline_offset = underline_offset_from_pt(1.875)
+    let d2 = build_text_decoration_commands(run, st, m)
+    if d2[0] is DrawCommand.DrawLine { y1, .. } { assert std.f64.abs(y1 - 53.0) < 0.001 } else { assert false }
+    // auto keeps the font's position
+    st.text_underline_offset = UNDERLINE_OFFSET_AUTO
+    let d3 = build_text_decoration_commands(run, st, m)
+    if d3[0] is DrawCommand.DrawLine { y1, .. } { assert std.f64.abs(y1 - 52.25) > 0.1 } else { assert false }
+}

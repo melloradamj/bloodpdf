@@ -2229,7 +2229,13 @@ pub fn build_text_decoration_commands_geom(
         } else {
             upem * 0.095
         }
-        let u_top_px = std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
+        // With a text-underline-offset length, Chrome puts the underline's top that many px
+        // (rounded) below the alphabetic baseline, whatever its thickness.
+        let u_top_px = if style.text_underline_offset != UNDERLINE_OFFSET_AUTO {
+            std.f64.floor(underline_offset_px(style.text_underline_offset) + 0.5)
+        } else {
+            std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
+        }
         let uy = y + (u_top_px + h_px * 0.5) * 0.75
         text_push_decoration_cmd(mut cmds, x1, uy, x2, dec_color, thickness, dec_style)
     }

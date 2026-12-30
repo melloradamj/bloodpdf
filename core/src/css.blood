@@ -2317,6 +2317,10 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
             tokens.push(ContentToken.Text { value: std.text.from_utf8_lossy(buf.view_of()) })
             continue
         }
+        // `/ "alt text"` after the content list: not drawn.
+        if b == '/' {
+            break
+        }
         // Function token: counter(...), attr(...), string(...)
         let start = i
         while i < n && t.byte(i) != '(' && !css_is_space(t.byte(i)) {
@@ -2342,7 +2346,7 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
             if i < n && t.byte(i) == ')' {
                 i += 1
             }
-            match packed_str_idx(";counter;counters;attr;string;content;", fn_name) {
+            match packed_str_idx(";counter;counters;attr;string;content;url;", fn_name) {
                 0 => {
                     let cargs = css_split_top_level(arg, ',')
                     let raw_name = if !cargs.is_empty() { cargs[0].trim() } else { "page" }
@@ -2378,6 +2382,11 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
                     }
                 }
                 4 => tokens.push(ContentToken.Text { value: "__content__" })
+                5 => {
+                    // A picture bloodpdf cannot load (not data: or bloodpdf://) draws nothing.
+                    let url = css_extract_url_source("url($arg)", true)
+                    if !url.is_empty() { tokens.push(ContentToken.Image { url }) }
+                }
                 _ => {}
             }
         } else {

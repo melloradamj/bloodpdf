@@ -5264,3 +5264,46 @@ test "layout quirks mode drops quirky UA margins collapsing into the body or a c
     assert lt_approx(lt_must_id(q2, "cp").rect.y, lt_must_id(q2, "c").rect.y, 0.01)
     assert lt_approx(lt_must_id(s2, "cp").rect.y, lt_must_id(s2, "c").rect.y + 12.0, 0.01)
 }
+
+// Rects of the boxes of one kind (pictures: BoxKind.Image / BoxKind.Svg), in tree order.
+priv fn lt_kind_rects(b: LayoutBox, kind: BoxKind, mut out: Vec<Rect>) -> () {
+    if b.kind == kind {
+        out.push(b.rect)
+    }
+    for i in 0..b.children.len() {
+        lt_kind_rects(b.children[i], kind, mut out)
+    }
+}
+
+test "layout content url() on ::before and ::after is a picture at its natural size on the baseline" {
+    let pic = lt_make_rgb_png_data_uri(40u32, 30u32)
+    let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Crect width='16' height='16' fill='red'/%3E%3C/svg%3E"
+    let html = "<html><head><style>body{margin:0;font-family:Helvetica,sans-serif;font-size:12px;line-height:20px}p{margin:0}#a::before{content:url($pic)}#b::after{content:\"x \" url($pic) / \"alt words\"}#c::before{content:url(\"$svg\");margin-right:6px}#d::before{content:url($pic);display:block}#e{position:relative;padding-left:40px}#e::before{content:url($pic);position:absolute;left:0;top:0}#f::before{content:url($pic);width:200px;height:5px}</style></head><body><p id=\"a\">After</p><p id=\"b\">Before</p><p id=\"c\">Icon</p><div id=\"d\">Below</div><div id=\"e\">Beside</div><p id=\"f\">Natural</p></body></html>"
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let imgs: Vec<Rect> = []
+    lt_kind_rects(lo.root, BoxKind.Image, mut imgs)
+    assert imgs.len() == 5
+    // 40x30px = 30x22.5pt; the text follows the picture on the line.
+    assert lt_approx(imgs[0].x, 0.0, 0.01) && lt_approx(imgs[0].w, 30.0, 0.01) && lt_approx(imgs[0].h, 22.5, 0.01)
+    let a_x = lt_run_with(lo, "After").x
+    assert lt_approx(a_x, 30.0, 0.1)
+    // Its bottom sits on the baseline of the line ("After" is drawn at the baseline).
+    let a_run = lt_run_with(lo, "After")
+    assert lt_approx(imgs[0].y + imgs[0].h, a_run.y, 0.6)
+    // ::after: text then picture; the alt text after `/` is not drawn.
+    assert !lt_has_text(lo, "alt")
+    assert imgs[1].x > lt_run_with(lo, "Before").x + 10.0
+    // display: block puts the picture on a line of its own above the text.
+    let below = lt_run_with(lo, "Below")
+    assert imgs[2].y + imgs[2].h <= below.y - 5.0
+    // position: absolute at the top left of the padding box.
+    let e = lt_must_id(lo, "e")
+    assert lt_approx(imgs[3].x, e.rect.x, 0.01) && lt_approx(imgs[3].y, e.rect.y, 0.01)
+    // width / height of the pseudo-element do not scale the picture.
+    assert lt_approx(imgs[4].w, 30.0, 0.01) && lt_approx(imgs[4].h, 22.5, 0.01)
+    // An SVG data: URI at its width / height (16px = 12pt), the 6px margin after it.
+    let svgs: Vec<Rect> = []
+    lt_kind_rects(lo.root, BoxKind.Svg, mut svgs)
+    assert svgs.len() == 1 && lt_approx(svgs[0].w, 12.0, 0.01) && lt_approx(svgs[0].h, 12.0, 0.01)
+    assert lt_approx(lt_run_with(lo, "Icon").x, 16.5, 0.1)
+}

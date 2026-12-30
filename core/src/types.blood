@@ -1322,6 +1322,8 @@ pub enum ContentToken {
     CloseQuote
     NoOpenQuote
     NoCloseQuote
+    // `url(...)`: a picture (data: or bloodpdf://name), drawn as a replaced inline box
+    Image { url: str }
 }
 
 pub struct PageMarginBox {
@@ -1986,6 +1988,10 @@ priv fn content_tok_eq(a: ContentToken, b: ContentToken) -> bool {
         ContentToken.CloseQuote => match b { ContentToken.CloseQuote => true, _ => false }
         ContentToken.NoOpenQuote => match b { ContentToken.NoOpenQuote => true, _ => false }
         ContentToken.NoCloseQuote => match b { ContentToken.NoCloseQuote => true, _ => false }
+        ContentToken.Image { url } => match b {
+            ContentToken.Image { url: bu } => url == bu
+            _ => false
+        }
         ContentToken.Attr { name } => match b {
             ContentToken.Attr { name: bn } => name == bn
             _ => false

@@ -1237,20 +1237,27 @@ priv fn image_src_cache_key(state: LayoutState, url: str) -> str {
 }
 
 priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
+    let (id, _) = decode_image_url(mut state, url, false)
+    id
+}
+
+// A picture from a url(): a decoded raster image (shared per URI), or with `want_svg` the markup
+// of an SVG data: URI (empty otherwise).
+priv fn decode_image_url(mut state: LayoutState, url: str, want_svg: bool) -> (Option<u32>, str) {
     if url.is_empty() {
-        return .None
+        return (.None, "")
     }
     let data_idx = dom_data_url_index(url)
     if data_idx is .Some(n) {
         if n >= state.dom.data_urls.len() {
-            return .None
+            return (.None, "")
         }
     }
     // Keyed by the URI itself, so an <img> and a background with the same data: URI (or the same
     // registered image) share one image
     let key = if data_idx is .Some(n) { image_cache_key(state.dom.data_urls[n]) } else { image_src_cache_key(state, url) }
     if state.image_cache.get_view(key) is .Some(cached_id) {
-        return .Some(cached_id.to_owned())
+        return (.Some(cached_id.to_owned()), "")
     }
     let next_id = (state.images.len() + 1u64).to_u32()
     let decoded_res: Option<DataUriPayload> = try {
@@ -1271,14 +1278,160 @@ priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
                 let assigned_id = image.id
                 state.image_cache.insert(move key, assigned_id)
                 state.images.push(move image)
-                return .Some(assigned_id)
+                return (.Some(assigned_id), "")
+            }
+            DataUriPayload.Svg { source } => {
+                if want_svg { return (.None, source) }
             }
             _ => ()
         }
     } else if data_idx.is_none() {
         warn_unregistered_image(mut state, url)
     }
-    .None
+    (.None, "")
+}
+
+// Whether a ::before / ::after content list holds a picture (`content: url(...)`).
+priv fn pseudo_content_has_image(ps: ComputedStyle) -> bool {
+    for t in ps.content {
+        if t is ContentToken.Image { .. } { return true }
+    }
+    false
+}
+
+// The box of a content picture: an anonymous replaced element at the picture's natural size
+// (CSS Generated Content 3 §2: width / height of the pseudo-element do not scale it), inheriting
+// from the pseudo-element. .None when the picture cannot be loaded (Chrome draws nothing).
+priv fn content_image_box(mut state: LayoutState, mut fonts: FontRegistry, url: str, ps_sid: u32) -> Option<LayoutBox> {
+    let (id_opt, svg) = decode_image_url(mut state, url, true)
+    let w = 0.0
+    let h = 0.0
+    let kind = BoxKind.Image
+    let svg_cmds: Vec<DrawCommand> = []
+    if id_opt is .Some(id) {
+        for i in 0..state.images.len() {
+            if state.images[i].id == id {
+                w = std.f64.max(0.75, state.images[i].width.to_f64() * 0.75)
+                h = std.f64.max(0.75, state.images[i].height.to_f64() * 0.75)
+                break
+            }
+        }
+    } else if !svg.is_empty() {
+        let isz = svg_markup_intrinsic_size(svg)
+        w = isz.width
+        h = isz.height
+        kind = BoxKind.Svg
+        let col = state.styled.pool.styles[ps_sid.to_u64()].color
+        svg_cmds = render_svg_str(svg, Rect { x: 0.0, y: 0.0, w, h }, mut fonts, col)
+    } else {
+        return .None
+    }
+    if w <= 0.0 || h <= 0.0 { return .None }
+    let anon = css_anonymous_box_style(state.styled.pool.styles[ps_sid.to_u64()], Display.Inline)
+    let sid = state.styled.pool.intern(move anon)
+    let eid = state.edges.intern(BoxEdges { margin: EdgeValues.zero(), padding: EdgeValues.zero(), border: EdgeValues.zero() })
+    let b = make_layout_box(kind, Rect { x: 0.0, y: 0.0, w, h }, sid, eid, 0u32, 0u16, [])
+    box_set_content_rect(mut b, Rect { x: 0.0, y: 0.0, w, h }, state.edges, mut state.extras)
+    let eidx = box_extra_ensure(mut b, mut state.extras)
+    state.extras[eidx].image_id = id_opt
+    state.extras[eidx].svg_commands = move svg_cmds
+    .Some(b)
+}
+
+// The atoms of a ::before / ::after content list with pictures, in order: text runs and the
+// pictures as replaced inline boxes on the baseline (vertical-align of the pseudo-element).
+// The pseudo-element's inline margins go at its ends.
+priv fn push_pseudo_content_atoms(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    mut atoms: Vec<InlineAtom>,
+    ps_sid: u32,
+    node_id: u32,
+    href: str,
+    has_chrome: bool,
+    block_text: bool,
+    cb_w: f64,
+) -> () {
+    let first_atom = atoms.len()
+    let toks = state.styled.pool.styles[ps_sid.to_u64()].content.clone()
+    let seg: Vec<ContentToken> = []
+    let n = toks.len()
+    for k in 0..(n + 1u64) {
+        let is_img = k < n && (toks[k] is ContentToken.Image { .. })
+        if k < n && !is_img {
+            seg.push(toks[k].clone())
+            continue
+        }
+        if !seg.is_empty() {
+            let txt = eval_pseudo_content_with_state(state, seg.view_of(), node_id)
+            if !txt.is_empty() {
+                if block_text {
+                    push_block_text_atoms(mut atoms, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, href, has_chrome)
+                } else {
+                    push_text_atoms(mut atoms, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, href, has_chrome)
+                }
+            }
+            seg = []
+        }
+        if k < n {
+            if toks[k] is ContentToken.Image { url } {
+                if content_image_box(mut state, mut fonts, url, ps_sid) is .Some(ib) {
+                    let w = ib.rect.w
+                    let h = ib.rect.h
+                    let ps = state.styled.pool.styles[ps_sid.to_u64()]
+                    let fid = fonts.resolve(ps.font_family, ps.font_weight, ps.font_style)
+                    push_plain_atom(
+                        mut atoms, InlineAtomKind.AtomicBox { box: move ib, baseline_offset: h },
+                        extract_inline_props(ps), fid, w, h, 0.0, h, href,
+                    )
+                }
+            }
+        }
+    }
+    add_inline_box_margins(mut atoms, first_atom, state.styled.pool.styles[ps_sid.to_u64()], cb_w)
+}
+
+// A display: inline-block ::before / ::after with a picture: an atomic box of its own (its
+// width, height, padding, border and background), on the baseline of its last line.
+priv fn push_inline_block_pseudo_atom(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    mut atoms: Vec<InlineAtom>,
+    ps_sid: u32,
+    node_id: u32,
+    href: str,
+    avail_w: f64,
+    avail_h: f64,
+) -> () {
+    let txt = eval_pseudo_content_with_state(state, state.styled.pool.styles[ps_sid.to_u64()].content.view_of(), node_id)
+    let b = build_text_pseudo_box(mut state, mut fonts, ps_sid, node_id, txt, avail_w, avail_h, href, false, .None)
+    b.kind = BoxKind.InlineBlock
+    let am = box_margin(b, state.edges)
+    let total_w = b.rect.w + am.left + am.right
+    let total_h = b.rect.h + am.top + am.bottom
+    let base_off = if inline_block_last_baseline(b, state.edges, state.runs, 0u32) is .Some(bl_y) {
+        std.f64.clamp(am.top + (bl_y - b.rect.y), 0.0, total_h)
+    } else {
+        total_h
+    }
+    let ps = state.styled.pool.styles[ps_sid.to_u64()]
+    let fid = fonts.resolve(ps.font_family, ps.font_weight, ps.font_style)
+    push_plain_atom(
+        mut atoms, InlineAtomKind.AtomicBox { box: move b, baseline_offset: base_off },
+        extract_inline_props(ps), fid, total_w, base_off, total_h - base_off, total_h, href,
+    )
+}
+
+// The width of a content list's pictures (shrink-to-fit width of an absolute pseudo-element).
+priv fn pseudo_content_images_width(mut state: LayoutState, mut fonts: FontRegistry, ps_sid: u32) -> f64 {
+    let toks = state.styled.pool.styles[ps_sid.to_u64()].content.clone()
+    let w = 0.0
+    for t in toks {
+        if t is ContentToken.Image { url } {
+            if content_image_box(mut state, mut fonts, url, ps_sid) is .Some(ib) { w = w + ib.rect.w }
+        }
+    }
+    w
 }
 
 priv fn attach_bg_image(mut state: LayoutState, mut b: LayoutBox) -> () {
@@ -1420,7 +1573,7 @@ priv fn eval_pseudo_content_with_state(state: LayoutState, tokens: [ContentToken
             | ContentToken.CounterPages
             | ContentToken.StringRef { .. }
             | ContentToken.OpenQuote | ContentToken.CloseQuote
-            | ContentToken.NoOpenQuote | ContentToken.NoCloseQuote => ()
+            | ContentToken.NoOpenQuote | ContentToken.NoCloseQuote | ContentToken.Image { .. } => ()
         }
     }
     out
@@ -1442,7 +1595,7 @@ priv fn eval_pseudo_content(dom: DomTree, tokens: [ContentToken], node_id: u32) 
             | ContentToken.Counter { .. }
             | ContentToken.Counters { .. }
             | ContentToken.OpenQuote | ContentToken.CloseQuote
-            | ContentToken.NoOpenQuote | ContentToken.NoCloseQuote => ()
+            | ContentToken.NoOpenQuote | ContentToken.NoCloseQuote | ContentToken.Image { .. } => ()
         }
     }
     out
@@ -3708,7 +3861,11 @@ priv fn push_inline_pseudo_atoms(
         let ps = state.styled.pool.styles[ps_sid.to_u64()]
         if ps.has_content && ps.display != Display.None {
             let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
-            if !txt.is_empty() {
+            if pseudo_content_has_image(ps) && ps.display == Display.InlineBlock {
+                push_inline_block_pseudo_atom(mut state, mut fonts, mut atoms, ps_sid, node_id, href, avail_w, avail_h)
+            } else if pseudo_content_has_image(ps) {
+                push_pseudo_content_atoms(mut state, mut fonts, mut atoms, ps_sid, node_id, href, inline_has_chrome(ps), false, avail_w)
+            } else if !txt.is_empty() {
                 push_text_atoms(mut atoms, mut fonts, txt, ps, ps_sid, href, inline_has_chrome(ps))
             } else if pseudo_box_has_visual(ps) {
                 let pb = build_empty_pseudo_box(mut state, ps_sid, avail_w, avail_h, false)
@@ -6275,6 +6432,7 @@ priv fn build_text_pseudo_box(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     ps_id: u32,
+    node_id: u32,
     txt: str,
     avail_w: f64,
     avail_h: f64,
@@ -6282,6 +6440,8 @@ priv fn build_text_pseudo_box(
     fill_w: bool,
     fill_h: Option<f64>,
 ) -> LayoutBox {
+    let has_img = pseudo_content_has_image(state.styled.pool.styles[ps_id.to_u64()])
+    let img_w = if has_img { pseudo_content_images_width(mut state, mut fonts, ps_id) } else { 0.0 }
     let ps = state.styled.pool.styles[ps_id.to_u64()]
     let pad = resolve_padding(ps, avail_w)
     let border = resolve_border(ps)
@@ -6296,15 +6456,19 @@ priv fn build_text_pseudo_box(
         // Shrink to fit the text.
         let room = std.f64.max(0.0, avail_w - h_chrome - margin.left - margin.right)
         let iw = if txt.is_empty() { 0.0 } else { measure_text_intrinsic(fonts, txt, ps).max_w }
-        clamp_content_width(ps, std.f64.min(iw, room), avail_w, pad, border)
+        clamp_content_width(ps, std.f64.min(iw + img_w, room), avail_w, pad, border)
     }
     let cx = border.left + pad.left
     let cy = border.top + pad.top
     let lines: Vec<LayoutBox> = []
     let text_h = 0.0
-    if !txt.is_empty() {
+    if !txt.is_empty() || has_img {
         let atoms: Vec<InlineAtom> = []
-        push_block_text_atoms(mut atoms, mut fonts, txt, state.styled.pool.styles[ps_id.to_u64()], ps_id, href, false)
+        if has_img {
+            push_pseudo_content_atoms(mut state, mut fonts, mut atoms, ps_id, node_id, href, false, true, cw)
+        } else {
+            push_block_text_atoms(mut atoms, mut fonts, txt, state.styled.pool.styles[ps_id.to_u64()], ps_id, href, false)
+        }
         let no_floats: Vec<FloatExclusion> = []
         let (lb, lh) = layout_inline_atoms_with_floats(mut state, mut fonts, move atoms, cx, cy, cw, ps_id, no_floats.view_of())
         lines = move lb
@@ -6333,6 +6497,7 @@ priv fn position_absolute_pseudo_box(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     ps_id: u32,
+    node_id: u32,
     txt: str,
     cb_rect: Rect,
     href: str,
@@ -6354,8 +6519,10 @@ priv fn position_absolute_pseudo_box(
     } else {
         .None
     }
-    let b = build_text_pseudo_box(mut state, mut fonts, ps_id, txt, avail_w, cb_rect.h, href, fill_w, fill_h)
-    let target_x = abs_box_target_x(cb_rect, left_len, right_len, !s.width.is_auto(), margin, b.rect.w, s.direction == Direction.Rtl)
+    let has_w = !s.width.is_auto()
+    let is_rtl = s.direction == Direction.Rtl
+    let b = build_text_pseudo_box(mut state, mut fonts, ps_id, node_id, txt, avail_w, cb_rect.h, href, fill_w, fill_h)
+    let target_x = abs_box_target_x(cb_rect, left_len, right_len, has_w, margin, b.rect.w, is_rtl)
     let target_y = if !top_len.is_auto() {
         cb_rect.y + top_len.resolve(cb_rect.h) + margin.top
     } else if !bottom_len.is_auto() {
@@ -6404,7 +6571,7 @@ priv fn drain_pending_abs(
     for ai in 0..n_abs {
         let pa = local_abs[n_abs - 1u64 - ai]
         let ab = if pa.is_pseudo {
-            position_absolute_pseudo_box(mut state, mut fonts, pa.ps_sid, pa.ps_text, pad_rect, pa.href)
+            position_absolute_pseudo_box(mut state, mut fonts, pa.ps_sid, pa.node_id, pa.ps_text, pad_rect, pa.href)
         } else {
             position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href)
         }
@@ -6611,8 +6778,13 @@ priv fn layout_block_pseudo_elem(
     let has_vis = pseudo_box_has_visual(ps)
     let has_chrome = inline_has_chrome(ps)
     let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
+    let has_img = pseudo_content_has_image(ps)
     if is_inline_level_display(ps_disp) {
-        if !txt.is_empty() {
+        if has_img && ps_disp == Display.InlineBlock {
+            push_inline_block_pseudo_atom(mut state, mut fonts, mut pending_inline, ps_sid, node_id, href, flow_w, child_avail_h)
+        } else if has_img {
+            push_pseudo_content_atoms(mut state, mut fonts, mut pending_inline, ps_sid, node_id, href, has_chrome, false, flow_w)
+        } else if !txt.is_empty() {
             push_text_atoms(mut pending_inline, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, href, has_chrome)
         } else if has_vis {
             let pb = build_empty_pseudo_box(mut state, ps_sid, flow_w, child_avail_h, false)
@@ -6626,10 +6798,14 @@ priv fn layout_block_pseudo_elem(
                 extract_inline_props(ps2), fid, tw, th, 0.0, th, href,
             )
         }
-    } else if !txt.is_empty() {
+    } else if !txt.is_empty() || has_img {
         flush_pseudo_pending_inline(mut state, mut fonts, mut pending_inline, content_x, mut cursor_y, flow_w, parent_sid, active_floats, mut children_boxes)
         let p_atoms: Vec<InlineAtom> = []
-        push_block_text_atoms(mut p_atoms, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, href, false)
+        if has_img {
+            push_pseudo_content_atoms(mut state, mut fonts, mut p_atoms, ps_sid, node_id, href, false, true, flow_w)
+        } else {
+            push_block_text_atoms(mut p_atoms, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, href, false)
+        }
         let (plines, ph) = layout_inline_atoms_with_floats(mut state, mut fonts, move p_atoms, content_x, cursor_y, flow_w, ps_sid, active_floats)
         for lb in move plines { children_boxes.push(move lb) }
         cursor_y = cursor_y + ph

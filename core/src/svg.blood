@@ -1055,6 +1055,13 @@ priv fn svg_parse_viewbox(dom: DomTree, node_id: u32) -> Option<(f64, f64, f64, 
     }
 }
 
+// The natural size of SVG markup (a picture in a data: URI).
+pub fn svg_markup_intrinsic_size(markup: str) -> SvgIntrinsicSize {
+    let (dom, root_opt) = svg_parse_mini_dom(markup)
+    let root = root_opt ?? 0xFFFF_FFFFu32
+    svg_intrinsic_size(dom, root)
+}
+
 pub fn svg_intrinsic_size(dom: DomTree, svg_node_id: u32) -> SvgIntrinsicSize {
     if svg_node_id.to_u64() >= dom.nodes.len() {
         return SvgIntrinsicSize { width: 225.0, height: 112.5, has_width: false, has_height: false, aspect_ratio: 2.0 }

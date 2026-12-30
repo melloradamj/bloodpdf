@@ -2860,3 +2860,18 @@ test "a long table in a document without a body tag streams" {
         }
     }
 }
+
+test "engine content url(bloodpdf://name) draws the registered picture, embedded once" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_tiny_bmp()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><head><style>li::before{content:url(bloodpdf://pic)} p::after{content:url('bloodpdf://pic')} .no::before{content:url(bloodpdf://nope)}</style></head><body><ul><li>one</li><li>two</li></ul><p>three</p><p class=\"no\">four</p></body></html>"
+    let res = render_html_to_pdf_with_registries(html, opts, mut fonts, mut imgs)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_count_ascii(b, "/Subtype /Image") == 1u32
+    assert engine_test_count_ascii(b, "/Im1 Do") == 4u32
+    // A picture that is not registered draws nothing and says so.
+    assert res.warnings.len() == 1 && res.warnings[0].contains("nope")
+}

@@ -909,6 +909,41 @@ priv struct SvgDefs {
     roots: Vec<u32>
     // The pictures of the <image> elements, by node (the layout decodes them)
     images: Map<u32, SvgImageRef>
+    // The elements of other <svg> roots this one points at
+    ref_targets: Vec<u32>
+}
+
+// The SVG elements svg.blood draws, and those that draw nothing in Chrome either.
+const SVG_KNOWN_ELEMENTS: str = ";svg;g;a;defs;use;symbol;path;rect;circle;ellipse;line;polyline;polygon;text;tspan;lineargradient;radialgradient;stop;clippath;pattern;image;style;title;desc;metadata;script;"
+
+// Warns once per document ("unsupported SVG element: <name>") for each element under node_id
+// that is not drawn (mask, filter, marker, foreignObject, ...), so a caller can render the page
+// another way.
+priv fn svg_note_unsupported(dom: DomTree, node_id: u32, depth: u32, mut warnings: Vec<str>) {
+    if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
+        return
+    }
+    let n = dom.nodes[node_id.to_u64()]
+    if n.kind != NodeKind.Element {
+        return
+    }
+    let tag = dom.node_tag(node_id)
+    if !packed_str_has(SVG_KNOWN_ELEMENTS, svg_lower_ascii(tag)) {
+        let msg = "unsupported SVG element: $tag"
+        let seen = for i in 0..warnings.len() {
+            if warnings[i] == msg { break true }
+        } else {
+            false
+        }
+        if !seen {
+            warnings.push(msg)
+        }
+    }
+    let cid = n.first_child
+    while cid != DOM_NONE {
+        svg_note_unsupported(dom, cid, depth + 1, mut warnings)
+        cid = dom.nodes[cid.to_u64()].next_sibling
+    }
 }
 
 // The picture of an SVG <image>: an image XObject (image_id, natural size in px) or SVG markup.
@@ -1112,6 +1147,7 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32) -> SvgDefs {
         props: Map.new<u32, str>()
         roots: [root_id]
         images: Map.new<u32, SvgImageRef>()
+        ref_targets: []
     }
     svg_collect_defs_pass(dom, root_id, 0, true, mut defs)
     defs
@@ -1263,6 +1299,7 @@ priv fn svg_add_referenced_roots(
                 top = p
                 guard += 1
             }
+            defs.ref_targets.push(target)
             let known = for k in 0..defs.roots.len() {
                 if defs.roots[k] == top { break true }
             } else {
@@ -2124,7 +2161,8 @@ pub fn render_svg_node(
     let no_styles: Vec<ComputedStyle> = []
     let no_ids: Vec<u32> = []
     let doc_ids = SvgDocIds.new()
-    render_svg_node_in_page(dom, svg_node_id, target, mut reg, inherited_color, no_ids.view_of(), no_styles.view_of(), mut doc_ids, Map.new<u32, SvgImageRef>())
+    let warnings: Vec<str> = []
+    render_svg_node_in_page(dom, svg_node_id, target, mut reg, inherited_color, no_ids.view_of(), no_styles.view_of(), mut doc_ids, Map.new<u32, SvgImageRef>(), mut warnings)
 }
 
 // An inline <svg> of a page: the page's style sheets reach its elements (node_style and styles:
@@ -2140,6 +2178,7 @@ pub fn render_svg_node_in_page(
     styles: [ComputedStyle],
     mut doc_ids: SvgDocIds,
     move images: Map<u32, SvgImageRef>,
+    mut warnings: Vec<str>,
 ) -> Vec<DrawCommand> {
     let cmds: Vec<DrawCommand> = []
     if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 {
@@ -2178,6 +2217,10 @@ pub fn render_svg_node_in_page(
     svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, defs)
     if !root_st.visible || root_st.opacity <= 0.0 {
         return cmds
+    }
+    svg_note_unsupported(dom, svg_node_id, 0, mut warnings)
+    for ti in 0..defs.ref_targets.len() {
+        svg_note_unsupported(dom, defs.ref_targets[ti], 0, mut warnings)
     }
 
     let overflow_val = svg_lower_ascii(svg_get_attr_ci(dom, svg_node_id, "overflow") ?? "hidden")
@@ -2222,9 +2265,24 @@ pub fn render_svg_str(
     mut reg: FontRegistry,
     inherited_color: Color,
 ) -> Vec<DrawCommand> {
+    let warnings: Vec<str> = []
+    render_svg_str_noting(svg_markup, target, mut reg, inherited_color, mut warnings)
+}
+
+// render_svg_str, warning about the elements it does not draw (svg_note_unsupported)
+pub fn render_svg_str_noting(
+    svg_markup: str,
+    target: Rect,
+    mut reg: FontRegistry,
+    inherited_color: Color,
+    mut warnings: Vec<str>,
+) -> Vec<DrawCommand> {
     let (dom, root_opt) = svg_parse_mini_dom(svg_markup)
     if root_opt is .Some(rid) {
-        render_svg_node(dom, rid, target, mut reg, inherited_color)
+        let no_styles: Vec<ComputedStyle> = []
+        let no_ids: Vec<u32> = []
+        let doc_ids = SvgDocIds.new()
+        render_svg_node_in_page(dom, rid, target, mut reg, inherited_color, no_ids.view_of(), no_styles.view_of(), mut doc_ids, Map.new<u32, SvgImageRef>(), mut warnings)
     } else {
         []
     }

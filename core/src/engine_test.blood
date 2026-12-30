@@ -2975,3 +2975,45 @@ test "svg pattern fill is a pdf tiling pattern" {
     assert pages2 == res.page_count
     assert missing2.is_empty()
 }
+
+priv fn engine_test_svg_warnings(html: str) -> Vec<str> {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    render_html_to_pdf(html, opts).warnings
+}
+
+priv fn engine_test_has_warning(ws: [str], w: str) -> bool {
+    for i in 0..ws.len() {
+        if ws[i] == w { return true }
+    }
+    false
+}
+
+test "an svg element the engine does not draw gives a warning; title, desc, metadata and defs do not" {
+    // Such elements were skipped silently, so a caller could not send the page elsewhere
+    let ok = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><title>t</title><desc>d</desc><metadata>m</metadata><defs><linearGradient id=\"g\"><stop offset=\"0\"/></linearGradient></defs><style>.a{fill:red}</style><g><rect class=\"a\" width=\"5\" height=\"5\"/><text x=\"1\" y=\"9\">a<tspan>b</tspan></text></g></svg>")
+    assert ok.is_empty()
+    let ws = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><mask id=\"m\"><rect width=\"5\" height=\"5\" fill=\"#fff\"/></mask><mask id=\"m2\"/><filter id=\"f\"><feGaussianBlur stdDeviation=\"2\"/></filter><rect width=\"9\" height=\"9\" mask=\"url(#m)\" filter=\"url(#f)\"/><text><textPath href=\"#p\">x</textPath></text><foreignObject width=\"5\" height=\"5\"></foreignObject></svg>")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: mask")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: filter")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: feGaussianBlur")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: textPath")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: foreignObject")
+    // Once per element name
+    let n = for i in 0..ws.len() {
+        if ws[i] == "unsupported SVG element: mask" {
+            break i
+        }
+    } else {
+        0u64
+    }
+    for i in n + 1..ws.len() {
+        assert ws[i] != "unsupported SVG element: mask"
+    }
+    // A symbol of another svg that the page uses, and an SVG picture in <img>
+    let used = engine_test_svg_warnings("<svg style=\"display:none\"><symbol id=\"s\"><marker id=\"mk\"/><path d=\"M0 0h5v5z\"/></symbol><symbol id=\"unused\"><switch/></symbol></svg><svg width=\"20\" height=\"20\"><use href=\"#s\"/></svg>")
+    assert engine_test_has_warning(used.view_of(), "unsupported SVG element: marker")
+    assert !engine_test_has_warning(used.view_of(), "unsupported SVG element: switch")
+    let img = engine_test_svg_warnings("<img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Canimate attributeName='x'/%3E%3C/svg%3E\">")
+    assert engine_test_has_warning(img.view_of(), "unsupported SVG element: animate")
+}

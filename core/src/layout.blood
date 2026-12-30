@@ -2257,6 +2257,7 @@ priv fn layout_svg_element(
     let cmds = render_svg_node_in_page(
         state.dom, node_id, target, mut fonts, s.color,
         state.styled.node_style.view_of(), state.styled.pool.styles.view_of(), mut state.svg_doc_ids, move images,
+        mut state.warnings,
     )
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
@@ -2455,7 +2456,7 @@ priv fn layout_img_element(
     let svg_cmds: Vec<DrawCommand> = []
     let kind = BoxKind.Image
     if svg_markup_opt is .Some(markup) {
-        svg_cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, mut fonts, s.color)
+        svg_cmds = render_svg_str_noting(markup, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, mut fonts, s.color, mut state.warnings)
         kind = BoxKind.Svg
     }
 

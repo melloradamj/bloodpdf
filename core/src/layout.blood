@@ -1800,7 +1800,14 @@ priv fn measure_node_intrinsic(
     // Inline <svg>
     if is_svg_tag(tag, node.is_svg) {
         let sz = svg_intrinsic_size(state.dom, node_id)
-        let w = if sz.has_width && sz.width > 0.0 { sz.width } else { 100.0 }
+        // width="0" is no width; no size and no viewBox: the 300 x 150 default
+        let w = if sz.has_width || (sz.has_height && sz.has_viewbox) {
+            sz.width
+        } else if !sz.has_viewbox && sz.width_frac <= 0.0 {
+            225.0
+        } else {
+            100.0
+        }
         let outer = w + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
     }
@@ -2220,8 +2227,27 @@ priv fn layout_svg_element(
     let css_h = s.height.resolve_opt(avail_h)
     let eff_w: Option<f64> = if css_w is .Some(v) { .Some(to_content_w(s, v, pad, border)) } else { .None }
     let eff_h: Option<f64> = if css_h is .Some(v) { .Some(to_content_h(s, v, pad, border)) } else { .None }
-    let nat_w = if sz.has_width && sz.width > 0.0 { sz.width } else { 100.0 }
-    let nat_h = if sz.has_height && sz.height > 0.0 { sz.height } else { nat_w / ar }
+    // The size from the width / height attributes (an outer <svg>'s are its CSS width / height,
+    // SVG 2 §8.2): width="0" makes no box; a missing one is auto: with a viewBox the width fills
+    // the containing block and the height follows the viewBox's ratio, without one the size is
+    // the 300 x 150 default (CSS 2 §10.3.2).
+    let inner_w = std.f64.max(0.0, avail_w - pad.left - pad.right - border.left - border.right)
+    let nat_w = if sz.has_width || (sz.has_height && sz.has_viewbox) {
+        sz.width
+    } else if sz.width_frac > 0.0 {
+        sz.width_frac * inner_w
+    } else if sz.has_viewbox {
+        inner_w
+    } else {
+        225.0
+    }
+    let nat_h = if sz.has_height {
+        sz.height
+    } else if sz.has_viewbox && ar > 0.001 {
+        nat_w / ar
+    } else {
+        112.5
+    }
     let (cw, ch) = resolve_replaced_size(s, forced_outer_w, eff_w, eff_h, css_h, nat_w, nat_h, ar, avail_w, avail_h, pad, border)
 
     // Render SVG at local (0, 0, cw, ch); paginate.blood translates via Matrix2D.translate!

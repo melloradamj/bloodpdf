@@ -13,6 +13,9 @@ pub struct SvgIntrinsicSize {
     pub has_width: bool
     pub has_height: bool
     pub aspect_ratio: f64
+    pub has_viewbox: bool = false
+    // width="<n>%": the fraction of the containing block's width (0: not a percentage)
+    pub width_frac: f64 = 0.0
 }
 
 priv const SVG_KAPPA: f64 = 0.5522847498307936
@@ -1325,7 +1328,12 @@ pub fn svg_intrinsic_size(dom: DomTree, svg_node_id: u32) -> SvgIntrinsicSize {
         112.5
     }
     let ratio = if h > 0.0 { w / h } else { 1.0 }
-    SvgIntrinsicSize { width: w, height: h, has_width: has_w, has_height: has_h, aspect_ratio: ratio }
+    let width_frac = if svg_get_attr_ci(dom, svg_node_id, "width") is .Some(ws) {
+        if ws.trim().ends_with("%") { std.f64.max(0.0, svg_parse_f64(ws.trim(), 0.0) / 100.0) } else { 0.0 }
+    } else {
+        0.0
+    }
+    SvgIntrinsicSize { width: w, height: h, has_width: has_w, has_height: has_h, aspect_ratio: ratio, has_viewbox: vb_opt.is_some(), width_frac }
 }
 
 priv fn svg_viewbox_matrix(

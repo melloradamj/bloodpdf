@@ -5911,3 +5911,56 @@ test "text-overflow ellipsis rounds its width like Chrome and applies to pre tex
     assert lt_text_of(lo, "b").ends_with(ell)
     assert lt_text_of(lo, "c").contains(ell)
 }
+
+test "layout svg width percentage in a shrink-to-fit box sizes like chrome" {
+    // The box got 100pt; Chrome gives it the 300px default (the svg then takes its percentage),
+    // or a CSS height times the viewBox's ratio, with the width still the percentage
+    let html = """
+    <html><body style="margin:0">
+      <div id="a" style="display:inline-block"><svg id="sa" width="50%" viewBox="0 0 100 50"></svg></div>
+      <div id="b" style="float:left"><svg id="sb" width="50%" viewBox="0 0 100 50" style="height:30px"></svg></div>
+      <div id="c" style="display:inline-block"><svg id="sc" width="100" height="50" style="width:200px;height:100px"><rect width="100" height="50"/></svg></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 600.0, 800.0)
+    let a = lt_must_id(lo, "a")
+    let sa = lt_must_id(lo, "sa")
+    assert lt_approx(a.rect.w, 225.0, 0.5)
+    assert lt_approx(sa.rect.w, 112.5, 0.5) && lt_approx(sa.rect.h, 56.25, 0.5)
+    let b = lt_must_id(lo, "b")
+    let sb = lt_must_id(lo, "sb")
+    assert lt_approx(b.rect.w, 45.0, 0.5)
+    assert lt_approx(sb.rect.w, 22.5, 0.5) && lt_approx(sb.rect.h, 22.5, 0.5)
+    // No viewBox: a user unit stays a CSS px when CSS resizes the svg (the rect is 75pt wide)
+    let sc = lt_must_id(lo, "sc")
+    let rect_w = for c in lo.extras[sc.extra_id.to_u64()].svg_commands.view_of() {
+        if c is DrawCommand.DrawPath { path } {
+            let mut_w = svg_ops_bbox(path.ops.view_of()).w
+            break mut_w
+        }
+    } else {
+        0.0
+    }
+    assert lt_approx(rect_w, 75.0, 0.1)
+}
+
+test "layout foreignObject html is laid out in its box inside the svg" {
+    let html = """
+    <html><body style="margin:0">
+      <svg id="s" width="300" height="200" style="display:block;margin-left:10px"><g transform="translate(20 30)"><switch>
+        <foreignObject x="10" y="5" width="120" height="80" requiredExtensions="http://www.w3.org/1999/xhtml"><div id="d" style="width:60px;height:20px;display:flex;align-items:unsafe center;justify-content:unsafe center"><span id="t">x</span></div></foreignObject>
+        <text>fallback</text>
+      </switch></g></svg>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 600.0, 800.0)
+    let s = lt_must_id(lo, "s")
+    let d = lt_must_id(lo, "d")
+    // At svg x 30, y 35 (in px): 22.5pt, 26.25pt from the svg's corner
+    assert lt_approx(d.rect.x - s.rect.x, 22.5, 0.1)
+    assert lt_approx(d.rect.y - s.rect.y, 26.25, 0.1)
+    assert lt_approx(d.rect.w, 45.0, 0.1)
+    // unsafe center is center
+    let t = lt_must_id(lo, "t")
+    assert t.rect.x > d.rect.x + 5.0
+}

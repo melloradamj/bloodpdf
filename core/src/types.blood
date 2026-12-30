@@ -2912,6 +2912,11 @@ pub enum DrawCommand {
     DrawImageFiltered { image_id: u32, rect: Rect, cms: Vec<ColorMatrix> }
     // A shape filled with a repeating tile (SVG <pattern>): a PDF tiling pattern
     FillPattern { fill: PatternFill }
+    // The commands up to the matching EndSoftMask, composited as one group through a soft mask:
+    // the luminance (or, `alpha`, the alpha) of `mask` drawn in the same coordinates (SVG
+    // <mask>, a gradient or pattern stroke). Outside what `mask` draws the content is hidden.
+    BeginSoftMask { mask: Vec<DrawCommand>, alpha: bool }
+    EndSoftMask
 }
 
 // The shape `ops` (current coordinates, y down) filled with `cell` repeated every cell_w x cell_h

@@ -3345,6 +3345,60 @@ priv fn emit_draw_commands_range(
                     push_image_do(mut s, name, rect, page_h)
                 }
             }
+            DrawCommand.BeginSoftMask { mask, alpha } => {
+                end_text_if_open(mut st, mut s)
+                let depth: u32 = 1u32
+                let j = i + 1u64
+                while j < end_idx && depth > 0u32 {
+                    match cmds[j] {
+                        DrawCommand.BeginSoftMask { .. } => { depth = depth + 1u32 }
+                        DrawCommand.EndSoftMask => { depth = depth - 1u32 }
+                        _ => {}
+                    }
+                    if depth > 0u32 {
+                        j = j + 1u64
+                    }
+                }
+                if group_depth < 8u32 && j > i + 1u64 {
+                    // The mask: a group whose luminance (in RGB) or alpha masks the content
+                    let mask_tr = tracker_new_sub(tr)
+                    let mask_id = emit_group_form_object(
+                        mut w, mut mask_tr, mask.view_of(), 0u64, mask.len(), page_w, page_h, fonts, font_res_ids,
+                        font_obj_ids, img_res_ids, img_obj_ids, compress, group_depth, tt_end_id, !alpha,
+                    )
+                    let content_tr = tracker_new_sub(tr)
+                    let content_id = emit_group_form_object(
+                        mut w, mut content_tr, cmds, i + 1u64, j, page_w, page_h, fonts, font_res_ids,
+                        font_obj_ids, img_res_ids, img_obj_ids, compress, group_depth, tt_end_id, false,
+                    )
+                    let gs_b = std.bytes.Bytes.new()
+                    gs_b.push_str(if alpha { "<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G " } else { "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G " })
+                    gs_b.push_u64(mask_id.to_u64())
+                    gs_b.push_str(" 0 R >> >>")
+                    let gs_obj_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move gs_b))
+                    let gs_idx = add_custom_gs(mut tr, gs_obj_id)
+                    // Streamed: named by object id, and the forms nested in both are listed in the
+                    // shared /XObject dict.
+                    let fm_name = if tr.shared_xobj_dict != 0u32 { content_id.to_u64() } else { tr.form_obj_ids.len() }
+                    if tr.shared_xobj_dict != 0u32 {
+                        for fi in 0..mask_tr.form_obj_ids.len() {
+                            tr.form_obj_ids.push(mask_tr.form_obj_ids[fi])
+                        }
+                        for fi in 0..content_tr.form_obj_ids.len() {
+                            tr.form_obj_ids.push(content_tr.form_obj_ids[fi])
+                        }
+                    }
+                    tr.form_obj_ids.push(content_id)
+                    s.push_str("q\n")
+                    push_gs_op(mut s, gs_idx)
+                    s.push_str("/Fm")
+                    s.push_u64(fm_name)
+                    s.push_str(" Do\nQ\n")
+                }
+                i = j
+            }
+            // Only reached unmatched (or past the nesting limit, where the content is left out)
+            DrawCommand.EndSoftMask => {}
         }
         i = i + 1u64
     }
@@ -3362,6 +3416,50 @@ priv fn push_image_do(mut s: std.bytes.Bytes, name: u32, rect: Rect, page_h: f64
     s.push_str(" cm\n/Im")
     s.push_u64(name.to_u64())
     s.push_str(" Do\nQ\n")
+}
+
+// cmds[start..end] as a transparency group form XObject (in `tr`, a sub tracker) drawn at the
+// transform in effect where it is used: its bounding box is the page and as much again around
+// it, so that content moved by the transform stays in it. `rgb_cs`: the group's colour space
+// is DeviceRGB (a luminosity soft mask's). Returns its object id.
+priv fn emit_group_form_object(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    cmds: [DrawCommand],
+    start: u64,
+    end: u64,
+    page_w: f64,
+    page_h: f64,
+    fonts: [PdfFontResource],
+    font_res_ids: [u32],
+    font_obj_ids: [u32],
+    img_res_ids: [u32],
+    img_obj_ids: [u32],
+    compress: bool,
+    group_depth: u32,
+    tt_end_id: u32,
+    rgb_cs: bool,
+) -> u32 {
+    let sub_s = std.bytes.Bytes.with_capacity((end - start) * 48 + 64)
+    let sub_st = PdfStreamState.unknown()
+    emit_draw_commands_range(
+        mut w, mut tr, mut sub_s, mut sub_st, cmds, start, end, page_w, page_h, fonts, font_res_ids,
+        font_obj_ids, img_res_ids, img_obj_ids, compress, group_depth + 1u32, tt_end_id,
+    )
+    end_text_if_open(mut sub_st, mut sub_s)
+    let form_dict = std.bytes.Bytes.with_capacity(256)
+    form_dict.push_str("/Type /XObject /Subtype /Form /BBox [")
+    push_num(mut form_dict, 0.0 - page_w)
+    form_dict.push_byte(32u8)
+    push_num(mut form_dict, 0.0 - page_h)
+    form_dict.push_byte(32u8)
+    push_num(mut form_dict, page_w * 2.0)
+    form_dict.push_byte(32u8)
+    push_num(mut form_dict, page_h * 2.0)
+    form_dict.push_str(if rgb_cs { "] /Group << /Type /Group /S /Transparency /CS /DeviceRGB >> /Resources " } else { "] /Group << /Type /Group /S /Transparency /I true >> /Resources " })
+    push_resources_dict(mut form_dict, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, tr)
+    let sub_vec = std.bytes.Bytes.into_vec(move sub_s)
+    pdf_add_stream_object(mut w, form_dict.view_of(), sub_vec.view_of(), compress)
 }
 
 priv fn build_page_content_stream_into(
@@ -3860,7 +3958,8 @@ pub fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
             | DrawCommand.FillRadialGradient { .. }
             | DrawCommand.FillConicGradient { .. }
             | DrawCommand.FillGradientTiles { .. }
-            | DrawCommand.FillPattern { .. } => return true
+            | DrawCommand.FillPattern { .. }
+            | DrawCommand.BeginSoftMask { .. } => return true
             DrawCommand.DrawPath { path } => {
                 if path.fill_gradient.is_some() || path.fill_radial_gradient.is_some() {
                     return true

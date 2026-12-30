@@ -673,6 +673,93 @@ priv fn page_content_clip(pb: PageBuilder) -> Rect {
     Rect { x: pb.content_x, y: pb.content_y, w, h: far }
 }
 
+// Whether anything in `boxes` may paint left of `x0` or above `y0` (the page area's start):
+// a box or text run placed there (negative margins, relative offsets, outside list markers), or
+// a transform, box-shadow, outline or text-shadow that can reach past its box. Conservative.
+priv fn boxes_may_paint_before(
+    boxes: [LayoutBox],
+    x0: f64,
+    y0: f64,
+    styles: StylePool,
+    runs: TextRunPool,
+    extras: [LayoutExtra],
+    depth: u32,
+) -> bool {
+    for b in boxes {
+        if b.rect.x < x0 - 0.01 || b.rect.y < y0 - 0.01 {
+            return true
+        }
+        // Drawn markers (a list item's bullet) sit outside the box
+        if b.kind != BoxKind.Svg && b.kind != BoxKind.Image && b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len()
+            && draw_cmds_reach_before(extras[b.extra_id.to_u64()].svg_commands.view_of(), x0, y0)
+        {
+            return true
+        }
+        let s = styles.styles[b.style_id.to_u64()]
+        if !s.transforms.is_empty() || !s.box_shadows.is_empty() || s.outline.width > 0.0 || !s.text_shadows.is_empty() {
+            return true
+        }
+        let rs = b.run_start.to_u64()
+        for ri in rs..(rs + b.run_len.to_u64()) {
+            if ri < runs.len() && runs.get(ri).x.to_f64() < x0 - 0.01 {
+                return true
+            }
+        }
+        if depth < 256u32 && boxes_may_paint_before(b.children.view_of(), x0, y0, styles, runs, extras, depth + 1u32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn draw_cmds_reach_before(cmds: [DrawCommand], x0: f64, y0: f64) -> bool {
+    for c in cmds {
+        match c {
+            DrawCommand.DrawPath { path } => {
+                for op in path.ops {
+                    match op {
+                        PathOp.MoveTo { x, y } | PathOp.LineTo { x, y } => {
+                            if x < x0 - 0.01 || y < y0 - 0.01 { return true }
+                        }
+                        PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+                            if std.f64.min(x, std.f64.min(x1, x2)) < x0 - 0.01 || std.f64.min(y, std.f64.min(y1, y2)) < y0 - 0.01 {
+                                return true
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            DrawCommand.FillRect { rect, .. } | DrawCommand.StrokeRect { rect, .. } | DrawCommand.DrawImage { rect, .. } => {
+                if rect.x < x0 - 0.01 || rect.y < y0 - 0.01 { return true }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+// Chrome prints page content clipped to the page area: nothing shows left of it or above it
+// (outside list markers in the margin, a box pulled or scaled past the edge). Clips an
+// unscaled page's content there when something may reach past (a shrunk page is clipped by
+// begin_page_content_scale). Returns whether a clip was opened (close with RestoreState).
+priv fn begin_page_edge_clip(
+    mut cmds: Vec<DrawCommand>,
+    pb: PageBuilder,
+    boxes: [LayoutBox],
+    styles: StylePool,
+    runs: TextRunPool,
+    extras: [LayoutExtra],
+) -> bool {
+    if pb.scale < 1.0 || !boxes_may_paint_before(boxes, pb.content_x, pb.content_y, styles, runs, extras, 0u32) {
+        return false
+    }
+    let far: f64 = 1.0e6
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.ClipRect { rect: Rect { x: pb.content_x, y: pb.content_y, w: far, h: far }, radii: CornerRadii.zero() })
+    true
+}
+
 // position: fixed boxes are laid out in page-box coordinates (they may sit in the margins), so
 // they are only culled against the sheet itself.
 priv fn page_sheet_clip(pw: f64, ph: f64) -> Rect {
@@ -1106,10 +1193,14 @@ priv fn flush_ready_pages(
         if needs_writer {
             paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
             begin_page_content_scale(mut p.stream_cmds, p.pages[pg_u])
+            let edge_clip = begin_page_edge_clip(mut p.stream_cmds, p.pages[pg_u], boxes.view_of(), p.style_pool, p.run_pool, p.extras.view_of())
             paint_children_z_ordered(
                 mut p.stream_cmds, move boxes, p.style_pool, p.edge_pool,
                 p.run_pool, mut p.extras, fonts, images, page_clip,
             )
+            if edge_clip {
+                p.stream_cmds.push(DrawCommand.RestoreState)
+            }
             end_page_content_scale(mut p.stream_cmds, pg_scale)
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
@@ -1139,6 +1230,7 @@ priv fn flush_ready_pages(
             }
             paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
             begin_page_content_scale(mut p.stream_cmds, p.pages[pg_u])
+            let edge_clip = begin_page_edge_clip(mut p.stream_cmds, p.pages[pg_u], boxes.view_of(), p.style_pool, p.run_pool, p.extras.view_of())
             let n_top = boxes.len()
             let any_z = for bi in 0..n_top {
                 if box_z_index(boxes[bi], p.extras.view_of()) != 0 {
@@ -1200,6 +1292,9 @@ priv fn flush_ready_pages(
                         flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images, page_clip)
                     }
                 }
+            }
+            if edge_clip {
+                p.stream_cmds.push(DrawCommand.RestoreState)
             }
             end_page_content_scale(mut p.stream_cmds, pg_scale)
             paint_fixed_boxes_into(
@@ -6657,6 +6752,14 @@ priv fn run_paint_stack(
                     }
                     box_clip = if is_pure_translate && paint_clip_active(box_clip) {
                         Rect { x: box_clip.x - mat.e, y: box_clip.y - mat.f, w: box_clip.w, h: box_clip.h }
+                    } else if mat.b == 0.0 && mat.c == 0.0 && mat.a > 0.0 && mat.d > 0.0 && paint_clip_active(box_clip) {
+                        // A scale (and translate): the clip in the box's own coordinates.
+                        Rect {
+                            x: (box_clip.x - mat.e) / mat.a
+                            y: (box_clip.y - mat.f) / mat.d
+                            w: box_clip.w / mat.a
+                            h: box_clip.h / mat.d
+                        }
                     } else {
                         paint_clip_unbounded()
                     }
@@ -7834,9 +7937,13 @@ priv fn paint_single_page_builder(
 
     // Paint page flow boxes in z-index order (moves boxes & text runs with 0 clones!)
     let page_clip = page_content_clip(pb)
+    let edge_clip = begin_page_edge_clip(mut cmds, pb, pb.boxes.view_of(), style_pool, run_pool, extras.view_of())
     let page_boxes = move pb.boxes
     order_floats_for_paint(mut page_boxes, style_pool)
     paint_children_z_ordered(mut cmds, move page_boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
+    if edge_clip {
+        cmds.push(DrawCommand.RestoreState)
+    }
     end_page_content_scale(mut cmds, pg_scale)
 
     // Paint position: fixed elements on EVERY page, against its page area

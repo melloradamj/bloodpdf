@@ -2052,6 +2052,23 @@ test "paginate widows pull lines as far as orphans allow" {
     assert pt_page_contains_text(out.pages[1], "W-L4")
 }
 
+// A fixed-height flex row keeps its height across a break: a stretched item whose centred
+// picture was pushed to the next page takes the rest of the row, not more (Chrome).
+test "paginate fixed-height flex row: a stretched item does not grow past the row after a break" {
+    let pic = lt_make_rgb_png_data_uri(4u32, 4u32)
+    let stub = "<div style=\"width: 100pt; display: flex; flex-direction: column; justify-content: center; background: #00ff00\"><img src=\"$pic\" style=\"width: 50pt; height: 80pt\"></div>"
+    let html = pt_frag_html("<div style=\"height: 636.96pt\"></div><div style=\"display: flex; height: 300pt; background: #ff0000\"><div style=\"flex: 1\"><p>ROW-TEXT</p></div>$stub</div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let red1 = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    let green1 = pt_page_fills(out.pages[1], 0u8, 255u8, 0u8)
+    assert !red1.is_empty() && !green1.is_empty()
+    // 120pt of the row on page 1 (the picture, centred at 110pt, crosses the break and moves
+    // on), the other 180pt on page 2; the stub ends with the row
+    assert pt_approx(pt_fills_bottom(red1.view_of()) - pt_fills_top(red1.view_of()), 180.0, 1.0)
+    assert pt_approx(pt_fills_bottom(green1.view_of()), pt_fills_bottom(red1.view_of()), 0.5)
+}
+
 test "paginate bottom-anchored absolute child of a fragmented block lands on its last page" {
     let html = pt_frag_html("<div style=\"position: relative; height: 900pt; border-bottom: 10pt solid #0000ff\"><p>ABS-TOP</p><div style=\"position: absolute; bottom: 20pt; left: 0\"><p>ABS-BOTTOM</p></div></div>")
     let out = pt_run_paginate(html, RenderOptions.default())

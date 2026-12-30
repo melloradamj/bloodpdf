@@ -3943,11 +3943,17 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
                     }
                 }
             }
+            // A row as tall as its track or container says (not its content) keeps that height
+            // across the break: its stretched items take the rest of it, whatever content their
+            // breaks pushed down (it overflows them, as in Chrome).
+            let fixed_rest = cur_h - avail
             for k in 0..next_items.len() {
                 if next_stretch[k] {
                     if std.mem.take(mut next_items[k]) is .Some(it) {
                         let shrinkable = content_row && it.run_len == 0u16
-                        if row_h > it.rect.h || (shrinkable && row_h > 0.0 && row_h < it.rect.h) {
+                        if !content_row && row_h <= 0.0 && fixed_rest > 0.0 && it.run_len == 0u16 {
+                            set_box_slice_edges(mut p, mut it, true, true, fixed_rest)
+                        } else if row_h > it.rect.h || (shrinkable && row_h > 0.0 && row_h < it.rect.h) {
                             set_box_slice_edges(mut p, mut it, true, true, row_h)
                         }
                         next_items[k] = .Some(move it)

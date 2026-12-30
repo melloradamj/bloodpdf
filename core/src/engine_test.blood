@@ -3082,7 +3082,7 @@ test "engine warns once per render for each CSS property it does not read" {
     <html><head><style>
       .a { filter: blur(2px); color: oklch(0.5 0.1 200); cursor: pointer; transition: all 1s; -webkit-font-smoothing: antialiased; }
       .b { filter: none; mask-image: linear-gradient(red, blue); --brand: red; -moz-user-select: none; -webkit-transform: none; }
-      .c { -webkit-line-clamp: 2; user-select: none; print-color-adjust: exact; -webkit-print-color-adjust: exact; will-change: transform; pointer-events: none; text-size-adjust: 100%; -webkit-text-decoration: underline; }
+      .c { -webkit-box-reflect: below; user-select: none; print-color-adjust: exact; -webkit-print-color-adjust: exact; will-change: transform; pointer-events: none; text-size-adjust: 100%; -webkit-text-decoration: underline; }
       .d { margin-inline-start: 4px; border-block-end-color: red; inset-inline-end: 0; inline-size: 10px; scroll-margin-top: 4px; }
       svg rect { fill: red }
       @media screen { .e { backdrop-filter: blur(2px) } }
@@ -3099,7 +3099,7 @@ test "engine warns once per render for each CSS property it does not read" {
     assert u.len() == 6
     assert u[0] == "filter"
     assert u[1] == "mask-image"
-    assert u[2] == "-webkit-line-clamp"
+    assert u[2] == "-webkit-box-reflect"
     assert u[3] == "writing-mode"
     assert u[4] == "paint-order"
     assert u[5] == "text-emphasis-style"

@@ -6805,7 +6805,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;text-underline-offset;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;text-underline-offset;-webkit-line-clamp;-webkit-box-orient;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -6844,6 +6844,16 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         0 => {
             // `-webkit-flex` / `-webkit-inline-flex`: Chrome's aliases of flex / inline-flex.
             let d_val = if v_lower == "-webkit-flex" { "flex" } else if v_lower == "-webkit-inline-flex" { "inline-flex" } else { v_lower.clone() }
+            // `-webkit-box` / `-webkit-inline-box` (the legacy flexbox): resolved once the
+            // cascade knows -webkit-box-orient (css_apply_matched_list)
+            let wk_box = d_val == "-webkit-box" || d_val == "-webkit-inline-box"
+            if wk_box || packed_str_idx(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;table-row-group;table-header-group;table-footer-group;table-row;table-cell;table-column;table-column-group;table-caption;list-item;flow-root;none;inline-table;contents;", d_val) >= 0 {
+                style.webkit_box = wk_box
+            }
+            if wk_box {
+                style.display = if d_val == "-webkit-box" { Display.Block } else { Display.InlineBlock }
+                style.display_contents = false
+            }
             let d_idx = packed_str_idx(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;table-row-group;table-header-group;table-footer-group;table-row;table-cell;table-column;table-column-group;table-caption;list-item;flow-root;none;inline-table;contents;", d_val)
             if d_idx >= 0 {
                 style.display_contents = d_idx == 20
@@ -7343,6 +7353,20 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         167 => {
             let rest = style.transform_3d & (TF3D_UNSUPPORTED | TF3D_Z_MOVE)
             style.transform_3d = if v_lower == "none" || v_lower == "initial" || v_lower == "unset" { rest } else { rest | TF3D_PERSPECTIVE }
+        }
+        // -webkit-line-clamp (172): a positive integer or none
+        172 => {
+            if v_lower == "none" {
+                style.line_clamp = 0u32
+            } else if css_parse_f64(v_lower) is .Some(n) {
+                if n >= 1.0 && n == std.f64.floor(n) { style.line_clamp = if n > 100000.0 { 100000u32 } else { n.to_u32() } }
+            }
+        }
+        // -webkit-box-orient (173)
+        173 => match packed_str_idx(";vertical;block-axis;horizontal;inline-axis;", v_lower) {
+            0 | 1 => style.box_orient_vertical = true
+            2 | 3 => style.box_orient_vertical = false
+            _ => {}
         }
         // text-underline-offset (171)
         171 => {
@@ -8022,7 +8046,28 @@ priv fn css_apply_matched_list(
     if style.word_spacing_pct != 0.0 {
         style.word_spacing = style.word_spacing_pct / 100.0 * style.font_size
     }
+    css_resolve_webkit_box(mut style)
     defined_custom_props
+}
+
+// `display: -webkit-box`: Chrome lays a vertical one (Tailwind's line-clamp-N:
+// `display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: N`) out as a block
+// flow of its own (the line clamp counts its lines), a horizontal one as a row flexbox.
+// -webkit-line-clamp does nothing on any other box.
+priv fn css_resolve_webkit_box(mut style: ComputedStyle) {
+    if style.webkit_box && style.display != Display.None {
+        let inline = style.display == Display.InlineBlock || style.display == Display.InlineFlex
+        style.display = if style.box_orient_vertical {
+            if inline { Display.InlineBlock } else { Display.FlowRoot }
+        } else if inline {
+            Display.InlineFlex
+        } else {
+            Display.Flex
+        }
+    }
+    if !(style.webkit_box && style.box_orient_vertical) {
+        style.line_clamp = 0u32
+    }
 }
 
 // A pseudo-element's declarations. Its custom properties are worked out on top of the element's
@@ -9808,8 +9853,9 @@ pub fn resolve_page_style(
 // Skipping them draws what Chrome draws, so they get no warning. font-variation-settings and
 // font-optical-sizing only pick values on a variable font's axes; the fonts bloodpdf embeds are
 // static (no variation axes), so Chrome draws them unchanged too (Tailwind's preflight sets
-// `font-variation-settings: normal` on every page).
-const CSS_NO_PAPER_PROPS: str = ";font-variation-settings;font-optical-sizing;cursor;pointer-events;user-select;print-color-adjust;color-adjust;will-change;transition;transition-property;transition-duration;transition-timing-function;transition-delay;transition-behavior;font-smoothing;font-smooth;text-size-adjust;text-rendering;caret-color;accent-color;appearance;resize;touch-action;tap-highlight-color;touch-callout;overflow-scrolling;scrollbar-width;scrollbar-color;scrollbar-gutter;speak;empty-cells;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-skip;"
+// `font-variation-settings: normal` on every page). Chrome (152) does not apply the unprefixed
+// line-clamp (only -webkit-line-clamp on a vertical -webkit-box).
+const CSS_NO_PAPER_PROPS: str = ";font-variation-settings;font-optical-sizing;cursor;pointer-events;user-select;print-color-adjust;color-adjust;will-change;transition;transition-property;transition-duration;transition-timing-function;transition-delay;transition-behavior;font-smoothing;font-smooth;text-size-adjust;text-rendering;caret-color;accent-color;appearance;resize;touch-action;tap-highlight-color;touch-callout;overflow-scrolling;scrollbar-width;scrollbar-color;scrollbar-gutter;speak;empty-cells;line-clamp;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-skip;"
 
 // Whether the engine reads a property (CSS_DECL_PROPS, CSS_BDR_PROPS, their logical forms, the
 // -webkit- aliases; on SVG elements also SVG_PROP_NAMES), or skipping it changes nothing on
@@ -9824,6 +9870,7 @@ pub fn css_prop_is_read(prop: str, svg: bool) -> bool {
         // and -webkit-text-decoration*, which Chrome does not draw either.
         let base = css_slice(p, 8, p.len())
         return packed_str_has(CSS_NO_PAPER_PROPS, base) || base.starts_with("transition") || base.starts_with("user-select")
+            || packed_str_has(CSS_DECL_PROPS, p)
     }
     if packed_str_has(CSS_NO_PAPER_PROPS, p) && !p.starts_with("text-decoration") {
         return true

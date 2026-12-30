@@ -3040,6 +3040,10 @@ test "tailwind v4: border-inline/block longhand pairs, opacity percentages, text
     assert css_prop_is_read("border-inline-style", false)
     assert css_prop_is_read("border-block-color", false)
     assert css_prop_is_read("text-underline-offset", false)
+    // Tailwind line-clamp-N; Chrome does not apply the unprefixed line-clamp
+    assert css_prop_is_read("-webkit-line-clamp", false)
+    assert css_prop_is_read("-webkit-box-orient", false)
+    assert css_prop_is_read("line-clamp", false)
     assert css_prop_is_read("font-variation-settings", false)
     assert css_prop_is_read("font-optical-sizing", false)
 }

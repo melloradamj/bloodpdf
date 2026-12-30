@@ -5783,3 +5783,30 @@ test "a picture with only a ratio in a shrink-to-fit box has no size" {
     assert lt_must_id(lo, "ci").rect.w < 0.001
     assert lt_approx(lt_must_id(lo, "c").rect.w, 1.5, 0.001)
 }
+
+// Tailwind's line-clamp-N: `overflow: hidden; display: -webkit-box; -webkit-box-orient:
+// vertical; -webkit-line-clamp: N`. As in Chrome the box is N lines high and its Nth line ends
+// with an ellipsis (characters cut off its end so that it fits); lines in its block children
+// count too. It used to show every line.
+test "-webkit-line-clamp clamps a vertical -webkit-box to N lines with an ellipsis" {
+    let html = """
+    <html><body style="margin:0;font-family:Helvetica;font-size:12px;line-height:15px">
+    <div id="a" style="width:150px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2">The quick brown fox jumps over the lazy dog while the five boxing wizards jump quickly and a wizard's job is to vex chumps.</div>
+    <div id="b" style="width:150px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2"><p style="margin:0">Short first.</p><p id="b2" style="margin:0">The quick brown fox jumps over the lazy dog while the five boxing wizards.</p></div>
+    <div id="c" style="width:150px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3">Short text.</div>
+    <div id="d" style="width:150px;-webkit-line-clamp:2">The quick brown fox jumps over the lazy dog while the five boxing wizards jump quickly.</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 22.5, 0.01)
+    let at = lt_text_of(lo, "a")
+    assert at.contains("\u{2026}") || at.contains("...")
+    assert lt_approx(lt_must_id(lo, "b").rect.h, 22.5, 0.01)
+    let bt = lt_text_of(lo, "b2")
+    assert bt.contains("\u{2026}") || bt.contains("...")
+    // fewer lines than the clamp: as it is, no ellipsis
+    assert lt_approx(lt_must_id(lo, "c").rect.h, 11.25, 0.01)
+    assert !lt_text_of(lo, "c").contains("...")
+    // -webkit-line-clamp on a box that is no vertical -webkit-box does nothing
+    assert lt_must_id(lo, "d").rect.h > 30.0
+}

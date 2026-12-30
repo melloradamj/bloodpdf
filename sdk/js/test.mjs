@@ -2451,6 +2451,36 @@ async function main() {
     }
   });
 
+  await test('Large documents are given to the engine in parts: same PDF as one staged copy, less linear memory', async () => {
+    // Over 1 MiB of rows with 2-, 3- and 4-byte UTF-8 characters, so the 64 KiB parts end inside
+    // and between characters, plus a lone surrogate (TextEncoder writes U+FFFD).
+    let html = '<!DOCTYPE html><html><body><table>';
+    for (let i = 0; i < 14000; i++) {
+      html += `<tr><td>Row ${i} é</td><td>漢字 ${i}</td><td>😀 ${'x'.repeat(i % 13)}</td><td>naïve café</td></tr>`;
+    }
+    html += '</table><p>lone \uD800 tail</p></body></html>';
+    assert.ok(html.length > 1 << 20);
+    const parted = await createEngine(distWasmPath);
+    const staged = await createEngine(distWasmPath);
+    try {
+      assert.equal(typeof parted._e.bloodpdf_input_begin, 'function');
+      // The staged path, as with a build without bloodpdf_input_begin.
+      staged._e = { ...staged._e, bloodpdf_input_begin: undefined };
+      const a = parted.renderDetailed(html);
+      const b = staged.renderDetailed(html);
+      assertValidPdf(a.pdf, 'parted input');
+      assert.equal(a.pageCount, b.pageCount);
+      assert.equal(sha256(a.pdf), sha256(b.pdf));
+      assert.ok(
+        parted.memoryBytes < staged.memoryBytes,
+        `parted ${parted.memoryBytes} should be below staged ${staged.memoryBytes}`
+      );
+    } finally {
+      parted.dispose();
+      staged.dispose();
+    }
+  });
+
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);
 }
 

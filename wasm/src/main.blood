@@ -12,6 +12,9 @@ priv struct WasmEngine {
     // Document set by `bloodpdf_set_input`, rendered (and released) by `bloodpdf_render_input`.
     input_html: str = ""
     input_css: str = ""
+    // Document given in parts (`bloodpdf_input_begin` / `bloodpdf_input_append`), used by
+    // `bloodpdf_render_input` instead of `input_html` while set.
+    input_parts: Option<std.bytes.Bytes> = .None
 }
 
 priv fn WasmEngine.new() -> WasmEngine {
@@ -289,13 +292,55 @@ pub fn bloodpdf_set_input(handle: u64, html: [u8], css: [u8]) -> i32 {
     }
     eng.input_html = ""
     eng.input_css = ""
+    eng.input_parts = .None
     eng.input_html = utf8_exact_copy(html)
     eng.input_css = utf8_exact_copy(css)
     std.hot.box_put(handle, move eng)
     0
 }
 
-/// `bloodpdf_render` for the document given to `bloodpdf_set_input` (released by this call).
+/// Starts a document given in parts with `bloodpdf_input_append` (`html_len` bytes in all, room
+/// for which is reserved), and sets the extra CSS. The host then never holds a copy of the whole
+/// document in linear memory beside the engine's (`bloodpdf_set_input` needs both at once, which
+/// for a large document is its size twice at the start of a render). Returns 0 or < 0.
+@export("bloodpdf_input_begin")
+pub fn bloodpdf_input_begin(handle: u64, html_len: u32, css: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    eng.input_html = ""
+    eng.input_parts = .None
+    eng.input_css = utf8_exact_copy(css)
+    eng.input_parts = .Some(std.bytes.Bytes.with_capacity(html_len.to_u64()))
+    std.hot.box_put(handle, move eng)
+    0
+}
+
+/// Appends the next part of the document started by `bloodpdf_input_begin` (parts may split a
+/// UTF-8 sequence). Returns 0 or < 0.
+@export("bloodpdf_input_append")
+pub fn bloodpdf_input_append(handle: u64, part: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let rc: i32 = if std.mem.take(mut eng.input_parts) is .Some(b) {
+        b.push_bytes(part)
+        eng.input_parts = .Some(move b)
+        0
+    } else {
+        -3
+    }
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
+/// `bloodpdf_render` for the document given to `bloodpdf_set_input` or in parts (released by this call).
 @export("bloodpdf_render_input")
 pub fn bloodpdf_render_input(
     handle: u64,
@@ -313,7 +358,12 @@ pub fn bloodpdf_render_input(
     let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
         return -2
     }
-    let html_str = std.mem.take(mut eng.input_html)
+    let html_str = if std.mem.take(mut eng.input_parts) is .Some(b) {
+        eng.input_html = ""
+        b.into_str_lossy()
+    } else {
+        std.mem.take(mut eng.input_html)
+    }
     let css_str = std.mem.take(mut eng.input_css)
     let rc = render_on_engine(
         mut eng, move html_str, move css_str,

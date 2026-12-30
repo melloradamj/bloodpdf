@@ -5322,3 +5322,80 @@ test "layout content url() on ::before and ::after is a picture at its natural s
     assert svgs.len() == 1 && lt_approx(svgs[0].w, 12.0, 0.01) && lt_approx(svgs[0].h, 12.0, 0.01)
     assert lt_approx(lt_run_with(lo, "Icon").x, 16.5, 0.1)
 }
+
+test "layout text ::before / ::after take their box properties in every display type" {
+    let html = """
+    <html><head><style>body{margin:0;font-family:Helvetica,sans-serif;font-size:12pt}p,div{margin:0}
+    .ib::before{content:"X";display:inline-block;width:100pt;color:#f00}
+    .m::before{content:"Y";margin-right:30pt;color:#f00}
+    .bk::before{content:"Bk";display:block;margin:10pt 20pt;padding:5pt;border:3pt solid #000;color:#f00}
+    .fx{display:flex}.fx::before{content:"F";width:50pt;padding-left:4pt;color:#f00}
+    .fl::before{content:"L";float:left;width:40pt;height:40pt;color:#f00}
+    .e::before{content:"";width:50pt;height:20pt;background:#000}
+    .ctr{counter-reset:n}.ctr p{counter-increment:n}
+    .ctr p::before{content:counter(n) ".";display:inline-block;width:20pt;text-align:right;margin-right:5pt;color:#f00}
+    .at::after{content:attr(data-b);display:inline-block;padding:0 6pt;margin-left:10pt;color:#f00}
+    </style></head><body>
+    <p class="ib">IbBody</p>
+    <p class="m">MarginBody</p>
+    <div class="bk" id="bk">BlockBody</div>
+    <div class="fx"><span>FlexBody</span></div>
+    <p class="fl">FloatBody</p>
+    <div style="clear:both"></div>
+    <p class="e">EmptyBody</p>
+    <div class="ctr"><p>OneBody</p><p>TwoBody</p></div>
+    <p class="at" data-b="Tag">AttrBody</p><p><span class="at" data-b="Tag2">InSpan</span>Next</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    // inline-block: its width pushes the text after it
+    assert lt_approx(lt_run_with(lo, "IbBody").x, 100.0, 0.1)
+    // inline: the right margin after its text
+    let y = lt_run_with(lo, "Y")
+    assert lt_approx(lt_run_with(lo, "MarginBody").x, y.x + y.width + 30.0, 0.1)
+    // block: its margin, border and padding around its text; the element's text below it
+    let bk = lt_run_with(lo, "Bk")
+    assert lt_approx(bk.x, 28.0, 0.1)
+    assert lt_run_with(lo, "BlockBody").y > bk.y + 5.0 + 3.0 + 10.0
+    // flex item: its padding and width
+    assert lt_approx(lt_run_with(lo, "F").x, 4.0, 0.1)
+    assert lt_approx(lt_run_with(lo, "FlexBody").x, 54.0, 0.1)
+    // float: the text wraps beside its width
+    assert lt_approx(lt_run_with(lo, "FloatBody").x, 40.0, 0.1)
+    // an inline `content: ""` takes no width or height
+    assert lt_approx(lt_run_with(lo, "EmptyBody").x, 0.0, 0.1)
+    // counter() in a fixed-width right-aligned inline-block
+    let one = lt_run_with(lo, "1.")
+    assert lt_approx(one.x + one.width, 20.0, 0.1)
+    assert lt_approx(lt_run_with(lo, "OneBody").x, 25.0, 0.1)
+    assert lt_approx(lt_run_with(lo, "TwoBody").x, 25.0, 0.1)
+    // attr() in an inline-block: its margin and padding around the text
+    let body_run = lt_run_with(lo, "AttrBody")
+    assert lt_approx(lt_run_with(lo, "Tag").x, body_run.x + body_run.width + 16.0, 0.1)
+    let in_span = lt_run_with(lo, "InSpan")
+    let tag2 = lt_run_with(lo, "Tag2")
+    assert lt_approx(tag2.x, in_span.x + in_span.width + 16.0, 0.1)
+    assert lt_approx(lt_run_with(lo, "Next").x, tag2.x + tag2.width + 6.0, 0.1)
+}
+
+test "layout shrink-to-fit widths count a pseudo-element's box and margins" {
+    let html = """
+    <html><head><style>body{margin:0;font-family:Helvetica,sans-serif;font-size:12pt}
+    table{border-collapse:collapse}td{padding:0}
+    .dot::before{content:"";display:inline-block;width:20pt;height:8pt;margin-right:5pt;background:#f00}
+    .pad::before{content:"P";padding:0 7pt;margin-left:3pt;background:#ddd}
+    .dot2{display:inline-block;width:20pt;height:8pt;margin-right:5pt;background:#f00}
+    .pad2{padding:0 7pt;margin-left:3pt;background:#ddd}
+    </style></head><body>
+    <table><tr><td id="a" class="dot">Cell</td></tr></table>
+    <table><tr><td id="b"><span class="dot2"></span>Cell</td></tr></table>
+    <table><tr><td id="c" class="pad">Cell</td></tr></table>
+    <table><tr><td id="d"><span class="pad2">P</span>Cell</td></tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let bw = lt_must_id(lo, "b").rect.w
+    assert lt_must_id(lo, "a").rect.w > 30.0
+    assert lt_approx(lt_must_id(lo, "a").rect.w, bw, 0.2)
+    assert lt_approx(lt_must_id(lo, "c").rect.w, lt_must_id(lo, "d").rect.w, 0.2)
+}

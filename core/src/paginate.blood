@@ -8608,7 +8608,7 @@ pub fn StreamingPaginatorSession.load_batch(
             move node_style,
             move before_styles,
             move after_styles,
-            sess.p.style_pool,
+            mut sess.p.style_pool,
             tbody_id,
             move prev_row_bot,
             move next_sec_top_override,

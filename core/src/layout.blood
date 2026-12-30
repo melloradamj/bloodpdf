@@ -3457,6 +3457,19 @@ priv fn style_numeric_set(s: ComputedStyle) -> u8 {
     (s.font_numeric & (s.font_feat_off ^ 0xFFu8)) | s.font_feat_on
 }
 
+// The colour text of style `s` is drawn in: none for `visibility: hidden` (Chrome emits no glyphs
+// for it; runs live on line boxes, which the painter's per-box visibility check cannot see), the
+// invisible-text colour for a colour with no alpha (kept in the PDF text layer, as in Chrome).
+priv fn text_paint_color(s: ComputedStyle) -> Color {
+    if s.visibility == Visibility.Hidden {
+        Color.transparent()
+    } else if s.color.a == 0 {
+        Color.invisible_text()
+    } else {
+        s.color
+    }
+}
+
 priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
     InlineTextProps {
         font_size: s.font_size
@@ -3464,7 +3477,7 @@ priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
         // emits no glyphs for it. Runs live on line boxes (not on the hidden element's own
         // box), so the painter's per-box visibility check cannot see them: give hidden text
         // a fully transparent colour, which every text emitter already skips.
-        color: if s.visibility == Visibility.Hidden { Color.transparent() } else { s.color }
+        color: text_paint_color(s)
         letter_spacing: s.letter_spacing
         word_spacing: s.word_spacing
         white_space: s.white_space
@@ -5044,7 +5057,7 @@ priv fn first_line_restyle_atom(mut state: LayoutState, mut fonts: FontRegistry,
     a.descent = descent
     a.line_height = lh
     a.props.font_size = s.font_size
-    a.props.color = if s.visibility == Visibility.Hidden { Color.transparent() } else { s.color }
+    a.props.color = text_paint_color(s)
     a.props.letter_spacing = s.letter_spacing
     a.props.word_spacing = s.word_spacing
     a.props.text_underline = s.text_underline
@@ -7797,7 +7810,7 @@ priv fn layout_block_fast_leaf_text(
     let line_h = fm.line_h
     let eff_align = resolve_leaf_text_align(s)
     let font_size = s.font_size
-    let color = s.color
+    let color = text_paint_color(s)
     let letter_spacing = s.letter_spacing
     let run_mark = state.runs.mark()
     let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, font_size, color, content_x, baseline_y, letter_spacing, 0.0, true)
@@ -15280,7 +15293,7 @@ priv fn try_layout_plain_table_cell(
         return .None
     }
     let run_mark = state.runs.mark()
-    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, s.font_size, s.color, content_x, content_y + fm.asc_plus_lead, s.letter_spacing, 0.0, true)
+    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, s.font_size, text_paint_color(s), content_x, content_y + fm.asc_plus_lead, s.letter_spacing, 0.0, true)
     let text_w = state.runs.run_width(r_idx.to_u64())
     if text_w > cw + 0.01 && s.white_space != WhiteSpace.Nowrap {
         state.runs.rewind(run_mark)

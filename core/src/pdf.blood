@@ -2424,7 +2424,10 @@ priv fn emit_text_run(
     fonts: [PdfFontResource],
     tt_end_id: u32,
 ) -> () {
-    if run.color.is_transparent() {
+    // `color: transparent` text: drawn invisible (text rendering mode 3) so it stays in the text
+    // layer, as in Chrome; hidden text (Color.transparent) is left out
+    let invisible = run.color.is_invisible_text()
+    if run.color.is_transparent() && !invisible {
         return
     }
     if run.text.is_empty() && run.gids.is_empty() {
@@ -2433,11 +2436,14 @@ priv fn emit_text_run(
     if !run.shadows.is_empty() {
         emit_text_shadows(mut w, mut tr, mut s, mut st, run, page_h, fonts, tt_end_id)
     }
-    let has_alpha = run.color.a < 255
+    let has_alpha = run.color.a < 255 && !invisible
     let has_actual_text = run.actual_text && !run.text.is_empty()
-    let isolated = has_alpha || has_actual_text
+    let isolated = has_alpha || has_actual_text || invisible
     if isolated {
         end_text_if_open(mut st, mut s)
+        if invisible {
+            s.push_str("q ")
+        }
         if has_alpha {
             let gs_idx = get_or_add_gs(mut w, mut tr, run.color.alpha_f64(), run.color.alpha_f64())
             s.push_str("q ")
@@ -2454,6 +2460,9 @@ priv fn emit_text_run(
         s.push_byte(32u8)
         push_num(mut s, run.font_size)
         s.push_str(" Tf\n")
+        if invisible {
+            s.push_str("3 Tr\n")
+        }
     } else {
         set_fill_rgb_tracked(mut st, mut s, run.color)
         ensure_text_font(mut st, mut s, run.font_id, run.font_size)
@@ -2610,7 +2619,7 @@ priv fn emit_text_run(
         if has_actual_text {
             s.push_str("EMC\n")
         }
-        if has_alpha {
+        if has_alpha || invisible {
             s.push_str("Q\n")
         } else {
             st.has_fill = true
@@ -3400,7 +3409,7 @@ pub fn PageStreamEncoder.emit_pool_run_fast(
 ) -> bool {
     let r = pool.get(run_idx)
     let rs = pool.get_run_style(r.run_style_idx)
-    if rs.color.is_transparent() {
+    if rs.color.is_transparent() && !rs.color.is_invisible_text() {
         return true
     }
     let fid = rs.font_id.to_u32()

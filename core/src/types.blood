@@ -58,6 +58,18 @@ pub fn Color.is_transparent(c: Color) -> bool {
     c.a == 0
 }
 
+// The colour of text that is there but not seen (`color: transparent`, any colour with no
+// alpha): Chrome keeps such text in the PDF's text layer (it can be selected and searched), and so
+// does the PDF writer, drawing it invisible. Text of visibility: hidden gets Color.transparent()
+// instead and is left out, as in Chrome.
+pub fn Color.invisible_text() -> Color {
+    Color { r: 0, g: 0, b: 1, a: 0 }
+}
+
+pub fn Color.is_invisible_text(c: Color) -> bool {
+    c.a == 0 && c.r == 0 && c.g == 0 && c.b == 1
+}
+
 pub fn Color.alpha_f64(c: Color) -> f64 {
     c.a.to_f64() / 255.0
 }

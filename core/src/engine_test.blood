@@ -3299,3 +3299,23 @@ test "engine hyphens auto warns only for a lang it has no dictionary for" {
     let r1 = render_html_to_pdf(nl, RenderOptions.default())
     assert engine_test_count_prefix(r1, "unsupported CSS value: hyphens auto for nl") == 1u64
 }
+
+test "engine transparent text stays in the text layer drawn invisible, hidden text does not" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let page = """
+    <html><body style="font-family: Helvetica; font-size: 10pt">
+    <p>seenword</p>
+    <p style="color: transparent">clearword</p>
+    <p><span style="color: rgba(255, 0, 0, 0)">spanword</span> tail</p>
+    <p style="visibility: hidden">hiddenword</p>
+    </body></html>
+    """
+    let r = render_html_to_pdf(page, opts)
+    let b = r.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "(seenword)")
+    assert engine_test_bytes_contains_ascii(b, "(clearword)")
+    assert engine_test_bytes_contains_ascii(b, "(spanword)")
+    assert engine_test_bytes_contains_ascii(b, "3 Tr")
+    assert !engine_test_bytes_contains_ascii(b, "(hiddenword)")
+}

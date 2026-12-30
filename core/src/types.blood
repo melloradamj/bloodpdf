@@ -903,6 +903,9 @@ pub struct BgLayerImage {
     pub radial: Option<RadialGradient> = .None
     pub conic: Option<ConicGradient> = .None
     pub url: str = ""
+    // The decoded picture of `url` (0: none yet / cannot load), set by layout. The same URL is
+    // the same picture for every box, so it is kept in the shared style and not per box.
+    pub img_id: u32 = 0u32
 }
 
 pub struct BackgroundImage {
@@ -3521,8 +3524,6 @@ pub struct LayoutExtra {
     pub content_rect_override: Option<Rect>
     pub image_id: Option<u32>
     pub background_image_id: Option<u32>
-    // Pictures of the background layers after the first (0: none), as in ComputedStyle.bg_more_images.
-    pub bg_more_image_ids: Vec<u32> = []
     pub svg_commands: Vec<DrawCommand>
     pub link_href: str
     pub anchor_id: str

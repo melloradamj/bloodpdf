@@ -9322,6 +9322,42 @@ priv fn css_note_unsupported(prop: str, svg: bool, mut checked: Vec<str>, mut wa
     warnings.push(move msg)
 }
 
+// The property names of a style="" value (with no comment), checked without parsing the values.
+priv fn css_note_inline_prop_names(text: str, svg: bool, mut checked: Vec<str>, mut warnings: Vec<str>) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (css_is_space(text.byte(i)) || text.byte(i) == ';') { i += 1 }
+        let start = i
+        while i < n && text.byte(i) != ':' && text.byte(i) != ';' { i += 1 }
+        if i < n && text.byte(i) == ':' {
+            let raw = css_slice(text, start, i).trim()
+            if !raw.is_empty() {
+                let name = if raw.starts_with("--") { raw } else { css_webkit_alias(std.text.ascii_lower_str(raw)) }
+                css_note_unsupported(name, svg, mut checked, mut warnings)
+            }
+        }
+        // Skip the value: up to the next `;` outside quotes and brackets.
+        let depth: i32 = 0
+        let q: u8 = 0
+        while i < n {
+            let c = text.byte(i)
+            if q != 0 {
+                if c == '\\' { i += 1 } else if c == q { q = 0 }
+            } else if c == '"' || c == '\'' {
+                q = c
+            } else if c == '(' {
+                depth += 1
+            } else if c == ')' && depth > 0 {
+                depth -= 1
+            } else if c == ';' && depth == 0 {
+                break
+            }
+            i += 1
+        }
+    }
+}
+
 // Adds a warning "unsupported CSS property: <name>" (once per name) for each property the
 // engine does not read, in the rules and in the style="" attributes of the nodes from
 // `from_node` on, so a caller can render the page another way. SVG elements' style="" may also
@@ -9334,6 +9370,7 @@ pub fn css_warn_unsupported_props(rules: [CssRule], dom: DomTree, from_node: u64
             css_note_unsupported(d.property, false, mut checked, mut warnings)
         }
     }
+    let seen_texts: Vec<str> = []
     let style_id = for k in 0..dom.tag_pool.len() { if dom.tag_pool[k] == "style" { break k } } else { dom.tag_pool.len() }
     if style_id >= dom.tag_pool.len() { return }
     for i in from_node..dom.nodes.len() {
@@ -9343,12 +9380,28 @@ pub fn css_warn_unsupported_props(rules: [CssRule], dom: DomTree, from_node: u64
         let a1 = std.num.min(a0 + n.data_len.to_u64(), dom.attrs.len())
         for ai in a0..a1 {
             if dom.attrs[ai].name_id.to_u64() != style_id { continue }
-            for d in parse_inline_declarations(dom.attr_value(ai)) {
-                if n.is_svg {
-                    css_note_unsupported(d.property, true, mut checked_svg, mut warnings)
-                } else {
-                    css_note_unsupported(d.property, false, mut checked, mut warnings)
+            let vs = dom.attrs[ai].val_start.to_u64()
+            let ve = vs + dom.attrs[ai].val_len.to_u64()
+            if ve > dom.text_buf.len() || ve == vs { continue }
+            let text: view str = dom.text_buf[vs..ve]
+            // Rows of a table repeat the same style="": each text is checked once.
+            if !n.is_svg {
+                let seen = for t in seen_texts { if t == text { break true } } else { false }
+                if seen { continue }
+                if seen_texts.len() < 32 { seen_texts.push(text.to_owned()) }
+            }
+            if text.contains("/*") {
+                for d in parse_inline_declarations(text) {
+                    if n.is_svg {
+                        css_note_unsupported(d.property, true, mut checked_svg, mut warnings)
+                    } else {
+                        css_note_unsupported(d.property, false, mut checked, mut warnings)
+                    }
                 }
+            } else if n.is_svg {
+                css_note_inline_prop_names(text, true, mut checked_svg, mut warnings)
+            } else {
+                css_note_inline_prop_names(text, false, mut checked, mut warnings)
             }
         }
     }

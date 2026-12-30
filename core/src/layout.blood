@@ -1443,20 +1443,17 @@ priv fn attach_bg_image(mut state: LayoutState, mut b: LayoutBox) -> () {
             state.extras[eidx].background_image_id = .Some(bg_id)
         }
     }
-    // The pictures of the layers below the first (decoded once per URL: layers and boxes that
-    // use the same picture share it).
-    let n_more = state.styled.pool.styles[b.style_id.to_u64()].bg_more_images.len()
-    let any_url = for k in 0..n_more {
-        if !state.styled.pool.styles[b.style_id.to_u64()].bg_more_images[k].url.is_empty() { break true }
-    } else { false }
-    if any_url {
-        let ids: Vec<u32> = []
-        for k in 0..n_more {
-            let u = state.styled.pool.styles[b.style_id.to_u64()].bg_more_images[k].url.clone()
-            ids.push(if u.is_empty() { 0u32 } else { decode_bg_image_url(mut state, u) ?? 0u32 })
+    // The pictures of the layers below the first, decoded once per URL (layers and boxes that
+    // use the same picture share it); the id goes into the shared style.
+    let sid = b.style_id.to_u64()
+    let n_more = state.styled.pool.styles[sid].bg_more_images.len()
+    for k in 0..n_more {
+        if state.styled.pool.styles[sid].bg_more_images[k].img_id == 0u32 && !state.styled.pool.styles[sid].bg_more_images[k].url.is_empty() {
+            let u = state.styled.pool.styles[sid].bg_more_images[k].url.clone()
+            if decode_bg_image_url(mut state, u) is .Some(id) {
+                state.styled.pool.styles[sid].bg_more_images[k].img_id = id
+            }
         }
-        let eidx = box_extra_ensure(mut b, mut state.extras)
-        state.extras[eidx].bg_more_image_ids = move ids
     }
 }
 
@@ -7784,13 +7781,11 @@ priv fn mc_split_box(
     if bx.extra_id != BOX_EXTRA_NONE && bx.extra_id.to_u64() < extras.len() {
         let src = bx.extra_id.to_u64()
         let bg = extras[src].background_image_id
-        let bg_more = extras[src].bg_more_image_ids.clone()
         let z = extras[src].z_index
         let href = extras[src].link_href.clone()
-        if bg.is_some() || !bg_more.is_empty() || z != 0 || !href.is_empty() || old_cr.is_some() {
+        if bg.is_some() || z != 0 || !href.is_empty() || old_cr.is_some() {
             let dst = box_extra_ensure(mut af, mut extras)
             extras[dst].background_image_id = bg
-            extras[dst].bg_more_image_ids = move bg_more
             extras[dst].z_index = z
             extras[dst].link_href = move href
             if old_cr is .Some(cr) {
@@ -10807,7 +10802,7 @@ priv fn layout_flex_box_impl(
             continue
         }
         let csid = state.styled.node_style_id(cid)
-        let cs = state.styled.pool.styles[csid.to_u64()]
+        let cs = state.styled.pool.styles[csid.to_u64()].clone()
         if cs.display == Display.None {
             cid = state.dom.next_sibling(cid)
             continue

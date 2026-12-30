@@ -933,7 +933,6 @@ priv fn extra_has_paint_content(b: LayoutBox, extras: [LayoutExtra]) -> bool {
         || ex.image_id.is_some()
         || !ex.svg_commands.is_empty()
         || ex.background_image_id.is_some()
-        || !ex.bg_more_image_ids.is_empty()
         || !ex.column_rules.is_empty()
 }
 
@@ -1838,12 +1837,11 @@ priv fn clone_shell_box(
     if b.extra_id != BOX_EXTRA_NONE {
         let src_eidx = b.extra_id.to_u64()
         if src_eidx < extras.len() {
-            let has_bg_img = extras[src_eidx].background_image_id.is_some() || !extras[src_eidx].bg_more_image_ids.is_empty()
+            let has_bg_img = extras[src_eidx].background_image_id.is_some()
             let z = extras[src_eidx].z_index
             if has_bg_img || z != 0 {
                 let dst_eidx = box_extra_ensure(mut out, mut extras)
                 extras[dst_eidx].background_image_id = extras[src_eidx].background_image_id
-                extras[dst_eidx].bg_more_image_ids = extras[src_eidx].bg_more_image_ids.clone()
                 extras[dst_eidx].z_index = z
             }
         }
@@ -1857,7 +1855,7 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     let extra_chrome = if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < extras.len() {
-            extras[eidx].background_image_id.is_some() || !extras[eidx].bg_more_image_ids.is_empty() || !extras[eidx].column_rules.is_empty()
+            extras[eidx].background_image_id.is_some() || !extras[eidx].column_rules.is_empty()
         } else {
             false
         }
@@ -6585,13 +6583,8 @@ priv fn run_paint_stack(
                     let n_more = style_pool.styles[sid].bg_more_images.len()
                     let li = n_more
                     while li > 0u64 {
-                        let more_id: Option<u32> = if has_extra && li - 1u64 < extras[b.extra_id.to_u64()].bg_more_image_ids.len() {
-                            let mid = extras[b.extra_id.to_u64()].bg_more_image_ids[li - 1u64]
-                            if mid != 0u32 { .Some(mid) } else { .None }
-                        } else {
-                            .None
-                        }
                         let layer = style_pool.styles[sid].bg_more_images[li - 1u64]
+                        let more_id: Option<u32> = if layer.img_id != 0u32 { .Some(layer.img_id) } else { .None }
                         paint_bg_layer(
                             mut cmds, layer.linear, layer.radial, layer.conic, more_id,
                             bg_layer_props(style_pool.styles[sid], li), paint_r, radii, bg_r, bg_rad, bg_bdr, images,

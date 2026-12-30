@@ -374,8 +374,19 @@ priv fn css_parse_func_color_args(inner: str) -> Vec<str> {
 }
 
 pub fn parse_color(raw: str) -> Option<Color> {
+    css_parse_color_cur(raw, .None)
+}
+
+// A colour; `current` is currentcolor inside color-mix() and relative colours (black when unknown).
+priv fn css_parse_color_cur(raw: str, current: Option<Color>) -> Option<Color> {
     let t = std.text.ascii_lower_str(raw.trim())
     if t.is_empty() {
+        return .None
+    }
+    if t.ends_with(")") && !t.starts_with("rgb") && !t.starts_with("hsl") || t.contains("from ") || t.contains("none") {
+        if css_color_fn(t, current) is .Some(f) {
+            return .Some(css_rgbf_to_color(f))
+        }
         return .None
     }
     if t.starts_with("#") {
@@ -467,12 +478,690 @@ pub fn parse_color(raw: str) -> Option<Color> {
     css_named_color(t)
 }
 
+// ---------------------------------------------------------------------------
+// CSS Color 4/5: lab(), lch(), oklab(), oklch(), hwb(), color(), color-mix()
+// and relative colours (`oklch(from <color> l c h)`). Each colour is worked
+// out in floats as gamma-encoded sRGB with no clamping (CssRgbF); the final
+// Color clips each channel to 0..1 like Chrome does when it prints.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct CssRgbF {
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+// Colour spaces, as numbered in CSS_COLOR_SPACES (color() names first).
+const CSS_COLOR_SPACES: str = ";srgb;srgb-linear;display-p3;a98-rgb;prophoto-rgb;rec2020;xyz-d65;xyz-d50;xyz;lab;lch;oklab;oklch;hsl;hwb;rgb;"
+priv const CSP_SRGB: i32 = 0
+priv const CSP_SRGB_LIN: i32 = 1
+priv const CSP_P3: i32 = 2
+priv const CSP_A98: i32 = 3
+priv const CSP_PROPHOTO: i32 = 4
+priv const CSP_REC2020: i32 = 5
+priv const CSP_XYZ65: i32 = 6
+priv const CSP_XYZ50: i32 = 7
+priv const CSP_XYZ: i32 = 8
+priv const CSP_LAB: i32 = 9
+priv const CSP_LCH: i32 = 10
+priv const CSP_OKLAB: i32 = 11
+priv const CSP_OKLCH: i32 = 12
+priv const CSP_HSL: i32 = 13
+priv const CSP_HWB: i32 = 14
+priv const CSP_RGB255: i32 = 15
+
+priv fn css_rgbf_to_color(c: CssRgbF) -> Color {
+    let r = std.f64.clamp(c.r, 0.0, 1.0)
+    let g = std.f64.clamp(c.g, 0.0, 1.0)
+    let b = std.f64.clamp(c.b, 0.0, 1.0)
+    let a = std.f64.clamp(c.a, 0.0, 1.0)
+    Color.rgba(css_clamp_u8(r * 255.0), css_clamp_u8(g * 255.0), css_clamp_u8(b * 255.0), css_clamp_u8(a * 255.0))
+}
+
+priv fn css_color_to_rgbf(c: Color) -> CssRgbF {
+    CssRgbF { r: c.r.to_f64() / 255.0, g: c.g.to_f64() / 255.0, b: c.b.to_f64() / 255.0, a: c.a.to_f64() / 255.0 }
+}
+
+priv fn css_srgb_to_lin(v: f64) -> f64 {
+    let x = std.f64.abs(v)
+    let l = if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+    if v < 0.0 { -l } else { l }
+}
+
+priv fn css_lin_to_srgb(v: f64) -> f64 {
+    let x = std.f64.abs(v)
+    let g = if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+    if v < 0.0 { -g } else { g }
+}
+
+priv fn css_signed_pow(v: f64, e: f64) -> f64 {
+    let p = std.f64.pow(std.f64.abs(v), e)
+    if v < 0.0 { -p } else { p }
+}
+
+priv fn css_mat3(m: [f64], x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    (m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z)
+}
+
+priv const CSS_M_LIN_SRGB_TO_XYZ65: [f64; 9] = [
+    0.41239079926595934, 0.357584339383878, 0.1804807884018343,
+    0.21263900587151027, 0.715168678767756, 0.07219231536073371,
+    0.01933081871559182, 0.11919477979462598, 0.9505321522496607,
+]
+priv const CSS_M_XYZ65_TO_LIN_SRGB: [f64; 9] = [
+    3.2409699419045226, -1.537383177570094, -0.4986107602930034,
+    -0.9692436362808796, 1.8759675015077202, 0.04155505740717559,
+    0.05563007969699366, -0.20397695888897652, 1.0569715142428786,
+]
+priv const CSS_M_XYZ50_TO_XYZ65: [f64; 9] = [
+    0.955473421488075, -0.02309845494876471, 0.06325924320057072,
+    -0.0283697093338637, 1.0099953980813041, 0.021041441191917323,
+    0.012314014864481998, -0.020507649298898964, 1.330365926242124,
+]
+priv const CSS_M_XYZ65_TO_XYZ50: [f64; 9] = [
+    1.0479297925449969, 0.022946870601609652, -0.05019226628920524,
+    0.02962780877005599, 0.9904344267538799, -0.017073799063418826,
+    -0.009243040646204504, 0.015055191490298152, 0.7518742814281371,
+]
+priv const CSS_M_P3_TO_XYZ65: [f64; 9] = [
+    0.4865709486482162, 0.26566769316909306, 0.1982172852343625,
+    0.2289745640697488, 0.6917385218365064, 0.079286914093745,
+    0.0, 0.04511338185890264, 1.043944368900976,
+]
+priv const CSS_M_XYZ65_TO_P3: [f64; 9] = [
+    2.493496911941425, -0.9313836179191239, -0.40271078445071684,
+    -0.8294889695615747, 1.7626640603183463, 0.023624685841943577,
+    0.03584583024378447, -0.07617238926804182, 0.9568845240076872,
+]
+priv const CSS_M_A98_TO_XYZ65: [f64; 9] = [
+    0.5766690429101305, 0.1855582379065463, 0.1882286462349947,
+    0.29734497525053605, 0.6273635662554661, 0.07529145849399788,
+    0.02703136138641234, 0.07068885253582723, 0.9913375368376388,
+]
+priv const CSS_M_XYZ65_TO_A98: [f64; 9] = [
+    2.0415879038107465, -0.5650069742788596, -0.34473135077832956,
+    -0.9692436362808795, 1.8759675015077202, 0.04155505740717557,
+    0.013444280632031142, -0.11836239223101838, 1.0151749943912054,
+]
+priv const CSS_M_PROPHOTO_TO_XYZ50: [f64; 9] = [
+    0.7977666449006423, 0.13518129740053308, 0.0313477341283922,
+    0.2880748288194013, 0.711835234241873, 0.00008993693872564,
+    0.0, 0.0, 0.8251046025104602,
+]
+priv const CSS_M_XYZ50_TO_PROPHOTO: [f64; 9] = [
+    1.3457868816471583, -0.25557208737979464, -0.05110186497554526,
+    -0.5446307051249019, 1.5082477428451468, 0.02052744743642139,
+    0.0, 0.0, 1.2119675456389452,
+]
+priv const CSS_M_REC2020_TO_XYZ65: [f64; 9] = [
+    0.6369580483012914, 0.14461690358620832, 0.1688809751641721,
+    0.2627002120112671, 0.6779980715188708, 0.05930171646986196,
+    0.0, 0.028072693049087428, 1.060985057710791,
+]
+priv const CSS_M_XYZ65_TO_REC2020: [f64; 9] = [
+    1.7166511879712674, -0.35567078377639233, -0.25336628137365974,
+    -0.6666843518324892, 1.6164812366349395, 0.01576854581391113,
+    0.017639857445310783, -0.042770613257808524, 0.9421031212354738,
+]
+// OKLab <-> linear sRGB (Ottosson), through LMS.
+priv const CSS_M_LIN_SRGB_TO_LMS: [f64; 9] = [
+    0.4122214708, 0.5363325363, 0.0514459929,
+    0.2119034982, 0.6806995451, 0.1073969566,
+    0.0883024619, 0.2817188376, 0.6299787005,
+]
+priv const CSS_M_LMS_TO_OKLAB: [f64; 9] = [
+    0.2104542553, 0.7936177850, -0.0040720468,
+    1.9779984951, -2.4285922050, 0.4505937099,
+    0.0259040371, 0.7827717662, -0.8086757660,
+]
+priv const CSS_M_OKLAB_TO_LMS: [f64; 9] = [
+    1.0, 0.3963377774, 0.2158037573,
+    1.0, -0.1055613458, -0.0638541728,
+    1.0, -0.0894841775, -1.2914855480,
+]
+priv const CSS_M_LMS_TO_LIN_SRGB: [f64; 9] = [
+    4.0767416621, -3.3077115913, 0.2309699292,
+    -1.2684380046, 2.6097574011, -0.3413193965,
+    -0.0041960863, -0.7034186147, 1.7076147010,
+]
+
+// D50 white point for Lab.
+priv const CSS_D50_X: f64 = 0.9642956764295677
+priv const CSS_D50_Z: f64 = 0.8251046025104602
+
+priv fn css_lab_to_xyz50(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let kappa: f64 = 24389.0 / 27.0
+    let eps: f64 = 216.0 / 24389.0
+    let fy = (l + 16.0) / 116.0
+    let fx = a / 500.0 + fy
+    let fz = fy - b / 200.0
+    let fx3 = fx * fx * fx
+    let fz3 = fz * fz * fz
+    let x = if fx3 > eps { fx3 } else { (116.0 * fx - 16.0) / kappa }
+    let y = if l > kappa * eps { fy * fy * fy } else { l / kappa }
+    let z = if fz3 > eps { fz3 } else { (116.0 * fz - 16.0) / kappa }
+    (x * CSS_D50_X, y, z * CSS_D50_Z)
+}
+
+priv fn css_xyz50_to_lab(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let kappa: f64 = 24389.0 / 27.0
+    let eps: f64 = 216.0 / 24389.0
+    let xs = [x / CSS_D50_X, y, z / CSS_D50_Z]
+    let f: Vec<f64> = []
+    for v in xs {
+        f.push(if v > eps { css_signed_pow(v, 1.0 / 3.0) } else { (kappa * v + 16.0) / 116.0 })
+    }
+    (116.0 * f[1] - 16.0, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2]))
+}
+
+priv fn css_polar_to_rect(c: f64, h_deg: f64) -> (f64, f64) {
+    let hr = h_deg * 0.017453292519943295
+    (c * std.f64.cos(hr), c * std.f64.sin(hr))
+}
+
+priv fn css_rect_to_polar(a: f64, b: f64) -> (f64, f64) {
+    let c = std.f64.sqrt(a * a + b * b)
+    let h = std.f64.atan2(b, a) * 57.29577951308232
+    (c, std.f64.rem_euclid(h, 360.0))
+}
+
+// Linear sRGB -> XYZ D65 and back go through these; every other space is
+// reached from them.
+priv fn css_space_to_xyz65(space: i32, c0: f64, c1: f64, c2: f64) -> (f64, f64, f64) {
+    if space == CSP_SRGB || space == CSP_HSL || space == CSP_HWB || space == CSP_RGB255 {
+        let s = css_space_to_srgb(space, c0, c1, c2)
+        let (r, g, b) = s
+        return css_mat3(CSS_M_LIN_SRGB_TO_XYZ65, css_srgb_to_lin(r), css_srgb_to_lin(g), css_srgb_to_lin(b))
+    }
+    if space == CSP_SRGB_LIN { return css_mat3(CSS_M_LIN_SRGB_TO_XYZ65, c0, c1, c2) }
+    if space == CSP_P3 { return css_mat3(CSS_M_P3_TO_XYZ65, css_srgb_to_lin(c0), css_srgb_to_lin(c1), css_srgb_to_lin(c2)) }
+    if space == CSP_A98 {
+        let e: f64 = 563.0 / 256.0
+        return css_mat3(CSS_M_A98_TO_XYZ65, css_signed_pow(c0, e), css_signed_pow(c1, e), css_signed_pow(c2, e))
+    }
+    if space == CSP_PROPHOTO {
+        let (x, y, z) = css_mat3(CSS_M_PROPHOTO_TO_XYZ50, css_prophoto_to_lin(c0), css_prophoto_to_lin(c1), css_prophoto_to_lin(c2))
+        return css_mat3(CSS_M_XYZ50_TO_XYZ65, x, y, z)
+    }
+    if space == CSP_REC2020 { return css_mat3(CSS_M_REC2020_TO_XYZ65, css_rec2020_to_lin(c0), css_rec2020_to_lin(c1), css_rec2020_to_lin(c2)) }
+    if space == CSP_XYZ65 || space == CSP_XYZ { return (c0, c1, c2) }
+    if space == CSP_XYZ50 { return css_mat3(CSS_M_XYZ50_TO_XYZ65, c0, c1, c2) }
+    if space == CSP_LAB || space == CSP_LCH {
+        let (a, b) = if space == CSP_LCH { css_polar_to_rect(c1, c2) } else { (c1, c2) }
+        let (x, y, z) = css_lab_to_xyz50(c0, a, b)
+        return css_mat3(CSS_M_XYZ50_TO_XYZ65, x, y, z)
+    }
+    // OKLab / OKLCH
+    let (a, b) = if space == CSP_OKLCH { css_polar_to_rect(c1, c2) } else { (c1, c2) }
+    let (l_, m_, s_) = css_mat3(CSS_M_OKLAB_TO_LMS, c0, a, b)
+    let (r, g, bl) = css_mat3(CSS_M_LMS_TO_LIN_SRGB, l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_)
+    css_mat3(CSS_M_LIN_SRGB_TO_XYZ65, r, g, bl)
+}
+
+priv fn css_space_from_xyz65(space: i32, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    if space == CSP_SRGB || space == CSP_HSL || space == CSP_HWB || space == CSP_RGB255 {
+        let (r, g, b) = css_mat3(CSS_M_XYZ65_TO_LIN_SRGB, x, y, z)
+        return css_space_from_srgb(space, css_lin_to_srgb(r), css_lin_to_srgb(g), css_lin_to_srgb(b))
+    }
+    if space == CSP_SRGB_LIN { return css_mat3(CSS_M_XYZ65_TO_LIN_SRGB, x, y, z) }
+    if space == CSP_P3 {
+        let (r, g, b) = css_mat3(CSS_M_XYZ65_TO_P3, x, y, z)
+        return (css_lin_to_srgb(r), css_lin_to_srgb(g), css_lin_to_srgb(b))
+    }
+    if space == CSP_A98 {
+        let (r, g, b) = css_mat3(CSS_M_XYZ65_TO_A98, x, y, z)
+        let e: f64 = 256.0 / 563.0
+        return (css_signed_pow(r, e), css_signed_pow(g, e), css_signed_pow(b, e))
+    }
+    if space == CSP_PROPHOTO {
+        let (x5, y5, z5) = css_mat3(CSS_M_XYZ65_TO_XYZ50, x, y, z)
+        let (r, g, b) = css_mat3(CSS_M_XYZ50_TO_PROPHOTO, x5, y5, z5)
+        return (css_lin_to_prophoto(r), css_lin_to_prophoto(g), css_lin_to_prophoto(b))
+    }
+    if space == CSP_REC2020 {
+        let (r, g, b) = css_mat3(CSS_M_XYZ65_TO_REC2020, x, y, z)
+        return (css_lin_to_rec2020(r), css_lin_to_rec2020(g), css_lin_to_rec2020(b))
+    }
+    if space == CSP_XYZ65 || space == CSP_XYZ { return (x, y, z) }
+    if space == CSP_XYZ50 { return css_mat3(CSS_M_XYZ65_TO_XYZ50, x, y, z) }
+    if space == CSP_LAB || space == CSP_LCH {
+        let (x5, y5, z5) = css_mat3(CSS_M_XYZ65_TO_XYZ50, x, y, z)
+        let (l, a, b) = css_xyz50_to_lab(x5, y5, z5)
+        if space == CSP_LAB { return (l, a, b) }
+        let (c, h) = css_rect_to_polar(a, b)
+        return (l, c, h)
+    }
+    let (r, g, bl) = css_mat3(CSS_M_XYZ65_TO_LIN_SRGB, x, y, z)
+    let (lm, mm, sm) = css_mat3(CSS_M_LIN_SRGB_TO_LMS, r, g, bl)
+    let (l, a, b) = css_mat3(CSS_M_LMS_TO_OKLAB, css_signed_pow(lm, 1.0 / 3.0), css_signed_pow(mm, 1.0 / 3.0), css_signed_pow(sm, 1.0 / 3.0))
+    if space == CSP_OKLAB { return (l, a, b) }
+    let (c, h) = css_rect_to_polar(a, b)
+    (l, c, h)
+}
+
+priv fn css_prophoto_to_lin(v: f64) -> f64 {
+    if std.f64.abs(v) <= 16.0 / 512.0 { v / 16.0 } else { css_signed_pow(v, 1.8) }
+}
+
+priv fn css_lin_to_prophoto(v: f64) -> f64 {
+    if std.f64.abs(v) >= 1.0 / 512.0 { css_signed_pow(v, 1.0 / 1.8) } else { 16.0 * v }
+}
+
+priv fn css_rec2020_to_lin(v: f64) -> f64 {
+    let alpha: f64 = 1.09929682680944
+    let beta: f64 = 0.018053968510807
+    if std.f64.abs(v) < beta * 4.5 { v / 4.5 } else { css_signed_pow((std.f64.abs(v) + alpha - 1.0) / alpha, 1.0 / 0.45) * (if v < 0.0 { -1.0 } else { 1.0 }) }
+}
+
+priv fn css_lin_to_rec2020(v: f64) -> f64 {
+    let alpha: f64 = 1.09929682680944
+    let beta: f64 = 0.018053968510807
+    let x = std.f64.abs(v)
+    let g = if x > beta { alpha * std.f64.pow(x, 0.45) - (alpha - 1.0) } else { 4.5 * x }
+    if v < 0.0 { -g } else { g }
+}
+
+// hsl / hwb / rgb() (0..255) <-> sRGB 0..1; the other spaces pass through.
+priv fn css_space_to_srgb(space: i32, c0: f64, c1: f64, c2: f64) -> (f64, f64, f64) {
+    if space == CSP_RGB255 { return (c0 / 255.0, c1 / 255.0, c2 / 255.0) }
+    if space == CSP_HSL { return css_hsl_to_srgb(c0, c1 / 100.0, c2 / 100.0) }
+    if space == CSP_HWB {
+        let w = c1 / 100.0
+        let bk = c2 / 100.0
+        if w + bk >= 1.0 {
+            let gray = w / (w + bk)
+            return (gray, gray, gray)
+        }
+        let (r, g, b) = css_hsl_to_srgb(c0, 1.0, 0.5)
+        let k = 1.0 - w - bk
+        return (r * k + w, g * k + w, b * k + w)
+    }
+    (c0, c1, c2)
+}
+
+priv fn css_hsl_to_srgb(h_deg: f64, s: f64, l: f64) -> (f64, f64, f64) {
+    let h = std.f64.rem_euclid(h_deg, 360.0) / 360.0
+    if s == 0.0 { return (l, l, l) }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    (css_hue_to_rgb(p, q, h + 1.0 / 3.0), css_hue_to_rgb(p, q, h), css_hue_to_rgb(p, q, h - 1.0 / 3.0))
+}
+
+priv fn css_space_from_srgb(space: i32, r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    if space == CSP_RGB255 { return (r * 255.0, g * 255.0, b * 255.0) }
+    if space != CSP_HSL && space != CSP_HWB { return (r, g, b) }
+    let mx = std.f64.max(r, std.f64.max(g, b))
+    let mn = std.f64.min(r, std.f64.min(g, b))
+    let d = mx - mn
+    let h: f64 = if d == 0.0 {
+        0.0
+    } else if mx == r {
+        60.0 * std.f64.rem_euclid((g - b) / d, 6.0)
+    } else if mx == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    }
+    if space == CSP_HWB { return (h, mn * 100.0, (1.0 - mx) * 100.0) }
+    let l = (mx + mn) / 2.0
+    let s = if d == 0.0 || l <= 0.0 || l >= 1.0 { 0.0 } else { d / (1.0 - std.f64.abs(2.0 * l - 1.0)) }
+    (h, s * 100.0, l * 100.0)
+}
+
+priv fn css_space_to_rgbf(space: i32, c0: f64, c1: f64, c2: f64, a: f64) -> CssRgbF {
+    if space == CSP_SRGB || space == CSP_HSL || space == CSP_HWB || space == CSP_RGB255 {
+        let (r, g, b) = css_space_to_srgb(space, c0, c1, c2)
+        return CssRgbF { r, g, b, a }
+    }
+    let (x, y, z) = css_space_to_xyz65(space, c0, c1, c2)
+    let (r, g, b) = css_mat3(CSS_M_XYZ65_TO_LIN_SRGB, x, y, z)
+    CssRgbF { r: css_lin_to_srgb(r), g: css_lin_to_srgb(g), b: css_lin_to_srgb(b), a }
+}
+
+priv fn css_space_from_rgbf(space: i32, c: CssRgbF) -> (f64, f64, f64) {
+    if space == CSP_SRGB || space == CSP_HSL || space == CSP_HWB || space == CSP_RGB255 {
+        return css_space_from_srgb(space, c.r, c.g, c.b)
+    }
+    let (x, y, z) = css_mat3(CSS_M_LIN_SRGB_TO_XYZ65, css_srgb_to_lin(c.r), css_srgb_to_lin(c.g), css_srgb_to_lin(c.b))
+    css_space_from_xyz65(space, x, y, z)
+}
+
+// Which component is a hue (-1: none), and what 100% means for each one.
+priv fn css_space_hue_idx(space: i32) -> i32 {
+    if space == CSP_LCH || space == CSP_OKLCH { 2 } else if space == CSP_HSL || space == CSP_HWB { 0 } else { -1 }
+}
+
+priv fn css_space_pct_ref(space: i32, idx: u64) -> f64 {
+    if space == CSP_LAB { return if idx == 0u64 { 100.0 } else { 125.0 } }
+    if space == CSP_LCH { return if idx == 0u64 { 100.0 } else { 150.0 } }
+    if space == CSP_OKLAB || space == CSP_OKLCH { return if idx == 0u64 { 1.0 } else { 0.4 } }
+    if space == CSP_HSL || space == CSP_HWB { return 100.0 }
+    if space == CSP_RGB255 { return 255.0 }
+    1.0
+}
+
+// A hue that says nothing (grey): color-mix() takes the other colour's hue.
+priv fn css_space_hue_powerless(space: i32, c0: f64, c1: f64, c2: f64) -> bool {
+    if space == CSP_LCH { return c1 < 0.0015 }
+    if space == CSP_OKLCH { return c1 < 0.000004 }
+    if space == CSP_HSL { return c1 < 0.0001 || c2 <= 0.0 || c2 >= 100.0 }
+    if space == CSP_HWB { return c1 + c2 >= 99.9999 }
+    let _ = c0
+    false
+}
+
+// The channel keywords of a relative colour, per function.
+priv fn css_space_channel_names(space: i32) -> str {
+    if space == CSP_LAB || space == CSP_OKLAB { return ";l;a;b;" }
+    if space == CSP_LCH || space == CSP_OKLCH { return ";l;c;h;" }
+    if space == CSP_HSL { return ";h;s;l;" }
+    if space == CSP_HWB { return ";h;w;b;" }
+    if space == CSP_XYZ65 || space == CSP_XYZ50 || space == CSP_XYZ { return ";x;y;z;" }
+    ";r;g;b;"
+}
+
+// Any colour, as floats. `current` is currentcolor (black when unknown).
+priv fn css_color_any_f(raw: str, current: Option<Color>) -> Option<CssRgbF> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t == "currentcolor" {
+        return .Some(css_color_to_rgbf(current ?? Color.black()))
+    }
+    if css_color_fn(t, current) is .Some(f) {
+        return .Some(f)
+    }
+    if css_parse_color_cur(t, current) is .Some(c) {
+        return .Some(css_color_to_rgbf(c))
+    }
+    .None
+}
+
+// One component in the units of its space: a number, a percentage, an angle (hue), `none`, a
+// channel keyword or calc() of a relative colour (`rel` holds the origin's values).
+priv fn css_color_comp(tok: str, space: i32, idx: u64, names: str, rel: [f64]) -> Option<f64> {
+    let t = tok.trim()
+    if t == "none" { return .Some(0.0) }
+    if !rel.is_empty() {
+        let k = packed_str_idx(names, t)
+        if k >= 0 { return .Some(rel[k.to_u64()]) }
+        if t.starts_with("calc(") && t.ends_with(")") {
+            return css_color_calc(css_slice(t, 5, t.len() - 1), names, rel)
+        }
+    }
+    if t.ends_with("%") {
+        let .Some(p) = css_parse_f64(css_slice(t, 0, t.len() - 1)) else { return .None }
+        return .Some(p * css_space_pct_ref(space, idx) / 100.0)
+    }
+    if css_space_hue_idx(space) == idx.to_i32() {
+        return css_parse_angle_deg(t)
+    }
+    css_parse_f64(t)
+}
+
+// Alpha: a number, a percentage or none (0); clamped to 0..1.
+priv fn css_color_alpha_comp(tok: str, names: str, rel: [f64]) -> Option<f64> {
+    let t = tok.trim()
+    if t == "none" { return .Some(0.0) }
+    if !rel.is_empty() {
+        if t == "alpha" { return .Some(rel[3]) }
+        if t.starts_with("calc(") && t.ends_with(")") {
+            let .Some(v) = css_color_calc(css_slice(t, 5, t.len() - 1), names, rel) else { return .None }
+            return .Some(std.f64.clamp(v, 0.0, 1.0))
+        }
+    }
+    let v = if t.ends_with("%") {
+        let .Some(p) = css_parse_f64(css_slice(t, 0, t.len() - 1)) else { return .None }
+        p / 100.0
+    } else {
+        let .Some(f) = css_parse_f64(t) else { return .None }
+        f
+    }
+    .Some(std.f64.clamp(v, 0.0, 1.0))
+}
+
+// lab() lch() oklab() oklch() hwb() color() color-mix(), and rgb()/hsl() with `from` or `none`.
+priv fn css_color_fn(t: str, current: Option<Color>) -> Option<CssRgbF> {
+    if !t.ends_with(")") { return .None }
+    let open = std.text.find(t, "(") catch { NotFound => return .None }
+    let name = css_slice(t, 0, open).trim()
+    let inner = css_slice(t, open + 1, t.len() - 1).trim()
+    let fid = packed_str_idx(";lab;lch;oklab;oklch;hwb;color;color-mix;rgb;rgba;hsl;hsla;", name)
+    if fid < 0 { return .None }
+    if fid == 6 { return css_color_mix(inner, current) }
+    let parts = css_split_top_level(inner, '/')
+    if parts.is_empty() || parts.len() > 2 { return .None }
+    let toks = css_split_ws_tokens(parts[0])
+    let ti: u64 = 0
+    // Relative colour: `from <color>` first.
+    let rel: Vec<f64> = []
+    let origin_tok: str = if toks.len() >= 2 && toks[0] == "from" {
+        ti = 2
+        toks[1].clone()
+    } else {
+        ""
+    }
+    let space: i32 = match fid {
+        0 => CSP_LAB
+        1 => CSP_LCH
+        2 => CSP_OKLAB
+        3 => CSP_OKLCH
+        4 => CSP_HWB
+        5 => {
+            if ti >= toks.len() { return .None }
+            let sp = packed_str_idx(CSS_COLOR_SPACES, toks[ti])
+            if sp < 0 || sp > CSP_XYZ { return .None }
+            ti += 1
+            sp
+        }
+        7 | 8 => CSP_RGB255
+        _ => CSP_HSL
+    }
+    if !origin_tok.is_empty() {
+        let .Some(o) = css_color_any_f(origin_tok, current) else { return .None }
+        let (o0, o1, o2) = css_space_from_rgbf(space, o)
+        rel.push(o0)
+        rel.push(o1)
+        rel.push(o2)
+        rel.push(o.a)
+    }
+    if toks.len() != ti + 3u64 { return .None }
+    let names = css_space_channel_names(space)
+    let .Some(c0) = css_color_comp(toks[ti], space, 0u64, names, rel.view_of()) else { return .None }
+    let .Some(c1) = css_color_comp(toks[ti + 1u64], space, 1u64, names, rel.view_of()) else { return .None }
+    let .Some(c2) = css_color_comp(toks[ti + 2u64], space, 2u64, names, rel.view_of()) else { return .None }
+    let a: f64 = if parts.len() == 2 {
+        let .Some(av) = css_color_alpha_comp(parts[1], names, rel.view_of()) else { return .None }
+        av
+    } else if !rel.is_empty() {
+        rel[3]
+    } else {
+        1.0
+    }
+    // Lightness and chroma never go below zero; lightness stops at white.
+    let (d0, d1) = if space == CSP_LAB || space == CSP_LCH {
+        (std.f64.clamp(c0, 0.0, 100.0), if space == CSP_LCH { std.f64.max(c1, 0.0) } else { c1 })
+    } else if space == CSP_OKLAB || space == CSP_OKLCH {
+        (std.f64.clamp(c0, 0.0, 1.0), if space == CSP_OKLCH { std.f64.max(c1, 0.0) } else { c1 })
+    } else {
+        (c0, c1)
+    }
+    .Some(css_space_to_rgbf(space, d0, d1, c2, a))
+}
+
+// `calc()` in a relative colour: + - * / and brackets over numbers and channel keywords.
+priv fn css_color_calc(expr: str, names: str, rel: [f64]) -> Option<f64> {
+    let pos: u64 = 0
+    let v = css_color_calc_sum(expr, mut pos, names, rel)
+    css_color_calc_ws(expr, mut pos)
+    if pos != expr.len() { return .None }
+    v
+}
+
+priv fn css_color_calc_ws(s: str, mut pos: u64) {
+    while pos < s.len() && css_is_space(s.byte(pos)) { pos += 1 }
+}
+
+priv fn css_color_calc_sum(s: str, mut pos: u64, names: str, rel: [f64]) -> Option<f64> {
+    let .Some(acc0) = css_color_calc_prod(s, mut pos, names, rel) else { return .None }
+    let acc = acc0
+    loop {
+        css_color_calc_ws(s, mut pos)
+        if pos >= s.len() { break }
+        let op = s.byte(pos)
+        if op != '+' && op != '-' { break }
+        pos += 1
+        let .Some(rhs) = css_color_calc_prod(s, mut pos, names, rel) else { return .None }
+        acc = if op == '+' { acc + rhs } else { acc - rhs }
+    }
+    .Some(acc)
+}
+
+priv fn css_color_calc_prod(s: str, mut pos: u64, names: str, rel: [f64]) -> Option<f64> {
+    let .Some(acc0) = css_color_calc_atom(s, mut pos, names, rel) else { return .None }
+    let acc = acc0
+    loop {
+        css_color_calc_ws(s, mut pos)
+        if pos >= s.len() { break }
+        let op = s.byte(pos)
+        if op != '*' && op != '/' { break }
+        pos += 1
+        let .Some(rhs) = css_color_calc_atom(s, mut pos, names, rel) else { return .None }
+        if op == '/' && rhs == 0.0 { return .None }
+        acc = if op == '*' { acc * rhs } else { acc / rhs }
+    }
+    .Some(acc)
+}
+
+priv fn css_color_calc_atom(s: str, mut pos: u64, names: str, rel: [f64]) -> Option<f64> {
+    css_color_calc_ws(s, mut pos)
+    if pos >= s.len() { return .None }
+    let b = s.byte(pos)
+    if b == '(' {
+        pos += 1
+        let v = css_color_calc_sum(s, mut pos, names, rel)
+        css_color_calc_ws(s, mut pos)
+        if pos >= s.len() || s.byte(pos) != ')' { return .None }
+        pos += 1
+        return v
+    }
+    let start = pos
+    if b == '-' || b == '+' { pos += 1 }
+    while pos < s.len() {
+        let c = s.byte(pos)
+        let num_part = (c >= '0' && c <= '9') || c == '.' || (c >= 'a' && c <= 'z') || c == '%'
+        if !num_part { break }
+        pos += 1
+    }
+    let word = css_slice(s, start, pos)
+    if word.is_empty() { return .None }
+    if word == "alpha" { return .Some(rel[3]) }
+    let k = packed_str_idx(names, word)
+    if k >= 0 { return .Some(rel[k.to_u64()]) }
+    if word.ends_with("%") {
+        let .Some(p) = css_parse_f64(css_slice(word, 0, word.len() - 1)) else { return .None }
+        return .Some(p / 100.0)
+    }
+    if word.ends_with("deg") || word.ends_with("turn") || word.ends_with("rad") {
+        return css_parse_angle_deg(word)
+    }
+    css_parse_f64(word)
+}
+
+// color-mix(in <space> [<hue> hue], <color> [<p>], <color> [<p>]) (CSS Color 5 §2).
+priv fn css_color_mix(inner: str, current: Option<Color>) -> Option<CssRgbF> {
+    let args = css_split_top_level(inner, ',')
+    if args.len() != 3 { return .None }
+    let head = css_split_ws_tokens(args[0])
+    if head.len() < 2 || head[0] != "in" { return .None }
+    let space = packed_str_idx(CSS_COLOR_SPACES, head[1])
+    if space < 0 || space == CSP_RGB255 { return .None }
+    // Hue method: 0 shorter, 1 longer, 2 increasing, 3 decreasing.
+    let hue_m: i32 = 0
+    if head.len() == 4 && head[3] == "hue" {
+        hue_m = packed_str_idx(";shorter;longer;increasing;decreasing;", head[2])
+        if hue_m < 0 || css_space_hue_idx(space) < 0 { return .None }
+    } else if head.len() != 2 {
+        return .None
+    }
+    let .Some((ca, pa)) = css_color_mix_arg(args[1], current) else { return .None }
+    let .Some((cb, pb)) = css_color_mix_arg(args[2], current) else { return .None }
+    let none: f64 = -1.0
+    let (p1, p2): (f64, f64) = if pa == none && pb == none {
+        (0.5, 0.5)
+    } else if pa == none {
+        (1.0 - pb, pb)
+    } else if pb == none {
+        (pa, 1.0 - pa)
+    } else {
+        (pa, pb)
+    }
+    let sum = p1 + p2
+    if sum <= 0.0 { return .None }
+    let alpha_mult = if sum < 1.0 { sum } else { 1.0 }
+    let w2 = p2 / sum
+    let w1 = 1.0 - w2
+    let (a0, a1, a2) = css_space_from_rgbf(space, ca)
+    let (b0, b1, b2) = css_space_from_rgbf(space, cb)
+    let x = [a0, a1, a2]
+    let y = [b0, b1, b2]
+    let hi = css_space_hue_idx(space)
+    if hi >= 0 {
+        let h = hi.to_u64()
+        let pa_less = css_space_hue_powerless(space, a0, a1, a2)
+        let pb_less = css_space_hue_powerless(space, b0, b1, b2)
+        if pa_less && !pb_less { x[h] = y[h] }
+        if pb_less && !pa_less { y[h] = x[h] }
+        let h1 = std.f64.rem_euclid(x[h], 360.0)
+        let h2 = std.f64.rem_euclid(y[h], 360.0)
+        let d = h2 - h1
+        let h2a = match hue_m {
+            1 => if d > 0.0 && d < 180.0 { h2 - 360.0 } else if d > -180.0 && d <= 0.0 { h2 + 360.0 } else { h2 }
+            2 => if h2 < h1 { h2 + 360.0 } else { h2 }
+            3 => if h2 > h1 { h2 - 360.0 } else { h2 }
+            _ => if d > 180.0 { h2 - 360.0 } else if d < -180.0 { h2 + 360.0 } else { h2 }
+        }
+        x[h] = h1
+        y[h] = h2a
+    }
+    // Premultiplied interpolation (the hue is not premultiplied).
+    let alpha = ca.a * w1 + cb.a * w2
+    let out: Vec<f64> = []
+    for k in 0..3u64 {
+        if k.to_i32() == hi {
+            out.push(x[k] * w1 + y[k] * w2)
+        } else if alpha == 0.0 {
+            out.push(x[k] * w1 + y[k] * w2)
+        } else {
+            out.push((x[k] * ca.a * w1 + y[k] * cb.a * w2) / alpha)
+        }
+    }
+    .Some(css_space_to_rgbf(space, out[0], out[1], out[2], alpha * alpha_mult))
+}
+
+// One color-mix() colour and its percentage (-1: not given) as a fraction.
+priv fn css_color_mix_arg(arg: str, current: Option<Color>) -> Option<(CssRgbF, f64)> {
+    let toks = css_split_ws_tokens(arg)
+    if toks.is_empty() || toks.len() > 2 { return .None }
+    let none: f64 = -1.0
+    if toks.len() == 1 {
+        let .Some(c) = css_color_any_f(toks[0], current) else { return .None }
+        return .Some((c, none))
+    }
+    let (ci, pi): (u64, u64) = if toks[1].ends_with("%") { (0u64, 1u64) } else { (1u64, 0u64) }
+    if !toks[pi].ends_with("%") { return .None }
+    let .Some(p) = css_parse_f64(css_slice(toks[pi], 0, toks[pi].len() - 1)) else { return .None }
+    if p < 0.0 || p > 100.0 { return .None }
+    let .Some(c) = css_color_any_f(toks[ci], current) else { return .None }
+    .Some((c, p / 100.0))
+}
+
 priv fn css_parse_color_with_current(raw: str, current: Color) -> Option<Color> {
     let t = std.text.ascii_lower_str(raw.trim())
     if t == "currentcolor" {
         return .Some(current)
     }
-    parse_color(raw)
+    css_parse_color_cur(raw, .Some(current))
 }
 
 priv fn css_extract_func_inner(raw: str, prefix: str) -> Option<str> {
@@ -614,6 +1303,34 @@ priv fn css_parse_gradient_stops(args: [str], stop_start: u64, current: Color, c
     resolve_gradient_stops(out.view_of(), 1.0, true)
 }
 
+// CSS Images 4 `in <colorspace> [<hue> hue]` in a gradient's first argument. Chrome prints
+// every gradient interpolated in sRGB (also stops written in oklch()), so the words are dropped;
+// an argument left empty is removed.
+priv fn css_gradient_drop_interp(move args: Vec<str>) -> Vec<str> {
+    if args.is_empty() { return args }
+    let toks = css_split_ws_tokens(args[0])
+    let ii = for k in 0..toks.len() { if std.text.eq_ignore_ascii_case(toks[k], "in") { break k } } else { toks.len() }
+    if ii + 1u64 >= toks.len() || packed_str_idx(CSS_COLOR_SPACES, std.text.ascii_lower_str(toks[ii + 1u64])) < 0 {
+        return args
+    }
+    let end = ii + 2u64
+    if end + 1u64 < toks.len() && std.text.eq_ignore_ascii_case(toks[end + 1u64], "hue")
+        && packed_str_idx(";shorter;longer;increasing;decreasing;", std.text.ascii_lower_str(toks[end])) >= 0
+    {
+        end += 2u64
+    }
+    let rest = std.bytes.Bytes.new()
+    for k in 0..toks.len() {
+        if k >= ii && k < end { continue }
+        if rest.len() > 0 { rest.push_byte(' ') }
+        rest.push_str(toks[k])
+    }
+    let out: Vec<str> = []
+    if rest.len() > 0 { out.push(std.text.from_utf8_lossy(rest.view_of())) }
+    for k in 1..args.len() { out.push(args[k].clone()) }
+    out
+}
+
 priv fn css_parse_linear_gradient_with_current(raw: str, current: Color, ctx: CssEvalCtx) -> Option<LinearGradient> {
     let t = raw.trim()
     let lower = std.text.ascii_lower_str(t)
@@ -624,7 +1341,7 @@ priv fn css_parse_linear_gradient_with_current(raw: str, current: Color, ctx: Cs
         css_extract_func_inner(t, "linear-gradient(")
     }
     let .Some(inner) = inner_opt else { return .None }
-    let args = css_split_top_level(inner, ',')
+    let args = css_gradient_drop_interp(css_split_top_level(inner, ','))
     if args.len() < 2 {
         return .None
     }
@@ -718,7 +1435,7 @@ priv fn css_parse_radial_gradient_with_current(raw: str, current: Color, ctx: Cs
         css_extract_func_inner(t, "radial-gradient(")
     }
     let .Some(inner) = inner_opt else { return .None }
-    let args = css_split_top_level(inner, ',')
+    let args = css_gradient_drop_interp(css_split_top_level(inner, ','))
     if args.len() < 2 {
         return .None
     }
@@ -823,7 +1540,7 @@ priv fn css_parse_conic_gradient_with_current(raw: str, current: Color, ctx: Css
         css_extract_func_inner(t, "conic-gradient(")
     }
     let .Some(inner) = inner_opt else { return .None }
-    let args = css_split_top_level(inner, ',')
+    let args = css_gradient_drop_interp(css_split_top_level(inner, ','))
     if args.len() < 2 {
         return .None
     }

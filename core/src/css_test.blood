@@ -2539,3 +2539,102 @@ test "css ::first-letter and ::first-line styles, also in the one-colon form, wi
     let c = css_test_sty(st, tree, "c")
     assert c.first_letter_sid == 0u32 && c.first_line_sid == 0u32
 }
+
+// Within 1 of each channel (float rounding differs from Chrome by one at most).
+priv fn css_test_col_near(c: Option<Color>, r: i32, g: i32, b: i32, a: i32) -> bool {
+    let .Some(v) = c else { return false }
+    let ds = [v.r.to_i32() - r, v.g.to_i32() - g, v.b.to_i32() - b, v.a.to_i32() - a]
+    for d in ds {
+        if d > 1 || d < -1 { return false }
+    }
+    true
+}
+
+test "css color 4 functions convert to srgb like chrome prints them" {
+    // Expected values are Chrome's printed pixels (probe 30 Dec 2026).
+    assert css_test_col_near(parse_color("oklch(62.3% 0.214 259.815)"), 43, 127, 255, 255)
+    assert css_test_col_near(parse_color("OKLCH(0.7 0.15 30)"), 237, 118, 101, 255)
+    assert css_test_col_near(parse_color("oklch(97% 0.014 254.604)"), 239, 246, 255, 255)
+    // Out of gamut: each channel clipped.
+    assert css_test_col_near(parse_color("oklch(0.7 0.35 150)"), 0, 209, 0, 255)
+    assert css_test_col_near(parse_color("oklch(0.6 0.3 330)"), 215, 0, 210, 255)
+    assert css_test_col_near(parse_color("oklch(0.8 none 0)"), 190, 190, 190, 255)
+    assert css_test_col_near(parse_color("oklch(0.55 0.2 1rad)"), 194, 67, 0, 255)
+    assert css_test_col_near(parse_color("oklab(0.6 0.1 -0.1)"), 159, 99, 186, 255)
+    assert css_test_col_near(parse_color("oklab(0.5 40% -20%)"), 155, 46, 141, 255)
+    assert css_test_col_near(parse_color("lab(50 40 -20)"), 171, 90, 154, 255)
+    assert css_test_col_near(parse_color("lab(80% 0 60)"), 223, 197, 80, 255)
+    assert css_test_col_near(parse_color("lab(none 30 30)"), 49, 0, 0, 255)
+    assert css_test_col_near(parse_color("lch(50 60 30)"), 202, 73, 72, 255)
+    assert css_test_col_near(parse_color("lch(70% 50% 200)"), 0, 203, 216, 255)
+    assert css_test_col_near(parse_color("hwb(200 20% 30%)"), 51, 136, 178, 255)
+    assert css_test_col_near(parse_color("hwb(120 50% 60%)"), 116, 116, 116, 255)
+    assert css_test_col_near(parse_color("color(srgb 0.2 0.6 0.9)"), 51, 153, 229, 255)
+    assert css_test_col_near(parse_color("color(srgb-linear 0.2 0.5 0.1)"), 124, 188, 89, 255)
+    assert css_test_col_near(parse_color("color(display-p3 0.9 0.2 0.2)"), 250, 5, 37, 255)
+    assert css_test_col_near(parse_color("color(display-p3 0 1 0)"), 0, 255, 0, 255)
+    assert css_test_col_near(parse_color("color(rec2020 0.5 0.3 0.8)"), 154, 81, 218, 255)
+    assert css_test_col_near(parse_color("color(xyz 0.3 0.4 0.2)"), 139, 182, 107, 255)
+    assert css_test_col_near(parse_color("color(xyz-d50 0.3 0.4 0.2)"), 122, 184, 127, 255)
+    assert css_test_col_near(parse_color("color(a98-rgb 0.4 0.7 0.2)"), 14, 180, 26, 255)
+    assert css_test_col_near(parse_color("color(prophoto-rgb 0.5 0.4 0.3)"), 171, 115, 90, 255)
+    // Alpha after the slash.
+    assert css_test_col_near(parse_color("color(srgb 0.2 0.6 0.9 / 30%)"), 51, 153, 230, 77)
+    assert css_test_col_near(parse_color("oklch(62.3% 0.214 259.815 / 0.5)"), 43, 127, 255, 128)
+    assert css_test_col_near(parse_color("hwb(300 10% 10% / none)"), 230, 26, 230, 0)
+    // Relative colours.
+    assert css_test_col_near(parse_color("oklch(from red l c h)"), 255, 0, 0, 255)
+    assert css_test_col_near(parse_color("oklch(from #2b7fff l c h / 50%)"), 43, 127, 255, 128)
+    assert css_test_col_near(parse_color("rgb(from #102030 calc(r * 2) g b)"), 32, 32, 48, 255)
+    assert css_test_col_near(parse_color("hsl(from red calc(h + 120) s l)"), 0, 255, 0, 255)
+    // Not colours.
+    assert parse_color("oklch(0.5 0.1)") == .None
+    assert parse_color("lab(50 40 -20 0.5)") == .None
+    assert parse_color("color(foo 1 0 0)") == .None
+    assert parse_color("none") == .None
+}
+
+test "css color-mix mixes in each interpolation space like chrome" {
+    assert css_test_col_near(parse_color("color-mix(in srgb, red, blue)"), 128, 0, 128, 255)
+    assert css_test_col_near(parse_color("color-mix(in srgb, red 30%, blue)"), 77, 0, 179, 255)
+    assert css_test_col_near(parse_color("color-mix(in srgb-linear, red, blue)"), 188, 0, 188, 255)
+    assert css_test_col_near(parse_color("color-mix(in oklch, red, blue)"), 186, 0, 194, 255)
+    assert css_test_col_near(parse_color("color-mix(in oklch longer hue, red, blue)"), 0, 147, 0, 255)
+    assert css_test_col_near(parse_color("color-mix(in oklab, white 20%, #0a7)"), 89, 187, 145, 255)
+    assert css_test_col_near(parse_color("color-mix(in lab, #f00, #00f 25%)"), 227, 0, 79, 255)
+    assert css_test_col_near(parse_color("color-mix(in hsl, red, lime)"), 255, 255, 0, 255)
+    assert css_test_col_near(parse_color("color-mix(in xyz, red, lime)"), 188, 188, 0, 255)
+    // Tailwind v4 opacity modifier: premultiplied, so the colour stays and only alpha halves.
+    assert css_test_col_near(parse_color("color-mix(in oklab, oklch(62.3% 0.214 259.815) 50%, transparent)"), 43, 127, 255, 128)
+    // Percentages under 100% in all scale alpha.
+    let m = parse_color("color-mix(in srgb, red 20%, blue 20%)")
+    assert css_test_col_near(m, 128, 0, 128, 102)
+    assert parse_color("color-mix(in srgb, red 0%, blue 0%)") == .None
+    assert parse_color("color-mix(in foo, red, blue)") == .None
+    assert parse_color("color-mix(in srgb longer hue, red, blue)") == .None
+
+    // currentcolor in a mix, and the new colours across properties.
+    let html = """
+        <html><body>
+        <div id="a" style="color:#204060;background:color-mix(in srgb, currentcolor 40%, white);border:2px solid lab(50 40 -20);box-shadow:2px 2px 0 oklch(0.7 0.15 30);text-shadow:1px 1px 0 hwb(0 0% 0%);outline:1px solid color(display-p3 0 1 0)">x</div>
+        <div id="g" style="background:linear-gradient(to right in oklab, oklch(62.3% 0.214 259.815), lch(50 60 30))">y</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert css_test_col_near(.Some(a.background_color), 166, 179, 191, 255)
+    assert css_test_col_near(.Some(a.border_top.color), 171, 90, 154, 255)
+    assert a.box_shadows.len() == 1 && css_test_col_near(.Some(a.box_shadows[0].color), 237, 118, 101, 255)
+    assert a.text_shadows.len() == 1 && a.text_shadows[0].color == Color.rgb(255, 0, 0)
+    assert a.outline.color == Color.rgb(0, 255, 0)
+    // `in oklab` is read (and dropped: Chrome prints gradients interpolated in sRGB).
+    let g = css_test_sty(st, tree, "g")
+    assert g.background_gradient is .Some(_)
+    if g.background_gradient is .Some(lg) {
+        assert css_test_approx(lg.angle_deg, 90.0)
+        assert lg.stops.len() == 2
+        assert css_test_col_near(.Some(lg.stops[0].color), 43, 127, 255, 255)
+        assert css_test_col_near(.Some(lg.stops[1].color), 202, 73, 72, 255)
+    }
+}

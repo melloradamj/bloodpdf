@@ -2974,8 +2974,8 @@ test "layout gh6 soft hyphen unbroken narrow broken multi-shy mixed-span and int
     let fonts = FontRegistry.new()
     let s = ComputedStyle.default()
     s.font_size = 10.0
-    let iw = measure_text_intrinsic(fonts, "soft\u{00AD}hyphen", s)
-    let iw_plain = measure_text_intrinsic(fonts, "softhyphen", s)
+    let iw = measure_text_intrinsic(fonts, "soft\u{00AD}hyphen", s, HyphDicts.new())
+    let iw_plain = measure_text_intrinsic(fonts, "softhyphen", s, HyphDicts.new())
     assert lt_approx(iw.max_w, iw_plain.max_w, 0.01)
     assert iw.min_w > 0.0
     assert iw.min_w < iw.max_w - 5.0
@@ -5910,4 +5910,96 @@ test "text-overflow ellipsis rounds its width like Chrome and applies to pre tex
     assert lt_text_of(lo, "a") == want
     assert lt_text_of(lo, "b").ends_with(ell)
     assert lt_text_of(lo, "c").contains(ell)
+}
+
+// Joined text of each line box of `b`.
+priv fn lt_line_texts(b: LayoutBox, lo: LayoutOutput) -> Vec<str> {
+    let out: Vec<str> = []
+    for li in 0..b.children.len() {
+        let t: str = ""
+        for r in lt_runs(b.children[li], lo) {
+            t.push(r.text)
+        }
+        out.push(move t)
+    }
+    out
+}
+
+test "layout hyphens auto breaks words where Chrome does" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica; font-size: 10pt; }
+      p { width: 40pt; hyphens: auto; margin: 0; }
+    </style></head><body>
+      <p id="en" lang="en">documentation</p>
+      <p id="nolang">documentation</p>
+      <p id="cap" lang="en">Documentation</p>
+      <p id="manual" lang="en" style="hyphens: manual">documentation</p>
+      <p id="last" lang="en" style="width: 80pt">and documentation</p>
+      <p id="mid" lang="en" style="width: 80pt">and documentation now</p>
+      <p id="char" lang="en" style="hyphenate-character: '='">documentation</p>
+      <p id="de" lang="de-AT" style="width: 60pt">Geschwindigkeit</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // doc-u-men-ta-tion: "docu" fits with its hyphen; the rest is hyphenated again as a word of
+    // its own (men-ta-tion), as Blink's line breaker does
+    let en = lt_line_texts(lt_must_id(lo, "en"), lo)
+    assert en.len() == 3u64
+    assert en[0] == "docu\u{2010}" || en[0] == "docu-"
+    assert en[1] == "menta\u{2010}" || en[1] == "menta-"
+    assert en[2] == "tion"
+    // no lang, a capitalized English word, hyphens: manual: no hyphenation
+    assert lt_line_texts(lt_must_id(lo, "nolang"), lo).len() == 1u64
+    assert lt_line_texts(lt_must_id(lo, "cap"), lo).len() == 1u64
+    assert lt_line_texts(lt_must_id(lo, "manual"), lo).len() == 1u64
+    // the last word of a paragraph is not hyphenated unless it starts the line
+    let last = lt_line_texts(lt_must_id(lo, "last"), lo)
+    assert last.len() == 2u64 && last[0] == "and"
+    let mid = lt_line_texts(lt_must_id(lo, "mid"), lo)
+    assert mid[0].starts_with("and docu")
+    assert lt_line_texts(lt_must_id(lo, "char"), lo)[0] == "docu="
+    // German capitalized nouns are hyphenated (Ge-schwin-dig-keit)
+    let de = lt_line_texts(lt_must_id(lo, "de"), lo)
+    assert de.len() == 2u64 && de[0].starts_with("Geschwin")
+}
+
+test "layout text-wrap balance evens the lines and pretty avoids a one-word last line" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica; font-size: 10pt; }
+      p { width: 230pt; margin: 0; }
+    </style></head><body>
+      <p id="greedy">alpha beta gamma delta epsilon zeta eta theta iota kappa lambda</p>
+      <p id="bal" style="text-wrap: balance">alpha beta gamma delta epsilon zeta eta theta iota kappa lambda</p>
+      <p id="balr" style="text-wrap: balance; text-align: right">alpha beta gamma delta epsilon zeta eta theta iota kappa lambda</p>
+      <p id="greedy2" style="width: 130pt">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty more</p>
+      <p id="pretty" style="text-wrap: pretty; width: 130pt">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty more</p>
+      <p id="long" style="text-wrap: balance; width: 40pt">aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss tt uu vv</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let g = lt_line_texts(lt_must_id(lo, "greedy"), lo)
+    let b = lt_line_texts(lt_must_id(lo, "bal"), lo)
+    assert g.len() == 2u64 && b.len() == 2u64
+    // greedy fills the first line; balance moves words down until the two lines are even
+    assert g[1] == "kappa lambda"
+    assert b[0].len() < g[0].len()
+    assert b[1].len() > 20u64 && b[0].len() < b[1].len() + 12u64 && b[1].len() < b[0].len() + 12u64
+    // the balanced lines are aligned in the full width (right edge at 230pt)
+    let br = lt_must_id(lo, "balr")
+    let r0 = lt_runs(br.children[0], lo)
+    let last = r0[r0.len() - 1u64]
+    assert lt_approx(last.x + last.width, br.rect.x + 230.0, 0.5)
+    // pretty: the greedy last line is one short word; the last lines are broken again so it has company
+    let g2 = lt_line_texts(lt_must_id(lo, "greedy2"), lo)
+    let p2 = lt_line_texts(lt_must_id(lo, "pretty"), lo)
+    assert g2.len() == p2.len()
+    assert g2[g2.len() - 1u64] == "more"
+    assert p2[p2.len() - 1u64] != "more" && p2[p2.len() - 1u64].ends_with("more")
+    // the lines before the last four are not touched
+    assert p2[0] == g2[0]
+    // more than 6 lines: not balanced (the last line stays short)
+    let l = lt_line_texts(lt_must_id(lo, "long"), lo)
+    assert l.len() > 6u64
 }

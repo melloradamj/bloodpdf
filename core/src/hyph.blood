@@ -1,0 +1,355 @@
+namespace bloodpdf
+
+// ============================================================================
+// hyphens: auto, as Chrome does it: Blink's HyphenationMinikin (which word of the text it
+// hyphenates, the minimum lengths, no capitalized English words) over the AOSP minikin
+// Hyphenator, reading the same dictionaries a desktop Chrome downloads (component
+// "hyphen-data", hyph_data.blood): the hyphenation points are Chrome's.
+// ============================================================================
+
+// Dictionary ids (hyph_dict_id); 0: none.
+pub const HYPH_EN_US_ID: u8 = 1u8
+pub const HYPH_EN_GB_ID: u8 = 2u8
+pub const HYPH_DE_ID: u8 = 3u8
+pub const HYPH_FR_ID: u8 = 4u8
+pub const HYPH_ES_ID: u8 = 5u8
+pub const HYPH_IT_ID: u8 = 6u8
+pub const HYPH_PT_ID: u8 = 7u8
+priv const HYPH_DICTS: u64 = 7
+
+// minikin's own limits (Hyphenator.cpp MIN_PREFIX / MIN_SUFFIX) and its longest word (64 with the
+// start and end marks)
+priv const HYPH_MIN_PREFIX: u64 = 2
+priv const HYPH_MIN_SUFFIX: u64 = 3
+priv const HYPH_MAX_PADDED: u64 = 64
+
+// The dictionary Chrome hyphenates a `lang` with, or 0 when bloodpdf has none for it (also for no
+// lang: Chrome hyphenates nothing then). Blink (LayoutLocale::GetHyphenation) tries the tag's own
+// dictionary, then its fallback table (English locales of the US to en-us, every other English to
+// en-gb, de to de-1996), then the language before the first "-": "en" is en-us, "en-AU" en-gb,
+// "de-AT" de-1996, "fr-CA" fr. The 1901 German spellings have their own dictionaries: none here.
+pub fn hyph_dict_id(lang: str) -> u8 {
+    let t = std.text.ascii_lower_str(lang.trim())
+    if t.is_empty() {
+        return 0u8
+    }
+    if t == "en" || packed_str_has(";en-us;en-as;en-gu;en-mh;en-mp;en-pr;en-um;en-vi;en-us-posix;", t) {
+        return HYPH_EN_US_ID
+    }
+    if t.starts_with("en-") {
+        return HYPH_EN_GB_ID
+    }
+    let dash = for k in 0..t.len() { if t.byte(k) == '-' { break k } } else { t.len() }
+    let primary = t[0..dash].clone()
+    if primary == "de" {
+        return if t.contains("1901") { 0u8 } else { HYPH_DE_ID }
+    }
+    if primary == "fr" { return HYPH_FR_ID }
+    if primary == "es" { return HYPH_ES_ID }
+    if primary == "it" { return HYPH_IT_ID }
+    if primary == "pt" { return HYPH_PT_ID }
+    0u8
+}
+
+// The inflated dictionaries of one render, by id - 1 (empty: not loaded).
+pub struct HyphDicts {
+    priv data: Vec<Vec<u8>>
+}
+
+pub fn HyphDicts.new() -> HyphDicts {
+    HyphDicts { data: [] }
+}
+
+pub fn HyphDicts.has(d: HyphDicts, id: u8) -> bool {
+    let i = id.to_u64()
+    i >= 1u64 && i <= d.data.len() && !d.data[i - 1u64].is_empty()
+}
+
+// Inflates dictionary `id` (once).
+pub fn HyphDicts.load(mut d: HyphDicts, id: u8) {
+    let i = id.to_u64()
+    if i < 1u64 || i > HYPH_DICTS {
+        return
+    }
+    if d.data.len() < HYPH_DICTS {
+        d.data.reserve(HYPH_DICTS - d.data.len())
+        while d.data.len() < HYPH_DICTS {
+            d.data.push([])
+        }
+    }
+    if !d.data[i - 1u64].is_empty() {
+        return
+    }
+    let n = match id {
+        1u8 => HYPH_EN_US_LEN
+        2u8 => HYPH_EN_GB_LEN
+        3u8 => HYPH_DE_LEN
+        4u8 => HYPH_FR_LEN
+        5u8 => HYPH_ES_LEN
+        6u8 => HYPH_IT_LEN
+        _ => HYPH_PT_LEN
+    }
+    let planes = try { hyph_inflate(id)? } catch { PdfError { .. } => return }
+    if planes.len() != n {
+        return
+    }
+    // Undo the byte planes (scripts/gen-hyph.mjs): byte k of u32 word w is at k * (n / 4) + w.
+    let q = n / 4u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for w in 0..q {
+        out.push(planes[w])
+        out.push(planes[q + w])
+        out.push(planes[2u64 * q + w])
+        out.push(planes[3u64 * q + w])
+    }
+    for k in (4u64 * q)..n {
+        out.push(planes[k])
+    }
+    d.data[i - 1u64] = move out
+}
+
+priv fn hyph_inflate(id: u8) -> Vec<u8> fails { PdfError } {
+    match id {
+        1u8 => inflate_raw(HYPH_EN_US)?
+        2u8 => inflate_raw(HYPH_EN_GB)?
+        3u8 => inflate_raw(HYPH_DE)?
+        4u8 => inflate_raw(HYPH_FR)?
+        5u8 => inflate_raw(HYPH_ES)?
+        6u8 => inflate_raw(HYPH_IT)?
+        _ => inflate_raw(HYPH_PT)?
+    }
+}
+
+priv fn hyph_u32(b: [u8], at: u64) -> u32 {
+    if at + 4u64 > b.len() {
+        return 0u32
+    }
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+// Blink HyphenationMinikin::WordToHyphenate: leading spaces and characters of the line breaking
+// classes OP (opening punctuation) and QU (quotation marks) are not part of the word.
+priv fn hyph_skip_leading(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 0xA0u32
+        || cp == 0x22u32 || cp == 0x27u32 || cp == 0x28u32 || cp == 0x5Bu32 || cp == 0x7Bu32
+        || cp == 0xA1u32 || cp == 0xABu32 || cp == 0xBBu32 || cp == 0xBFu32
+        || (cp >= 0x2018u32 && cp <= 0x201Fu32) || cp == 0x2039u32 || cp == 0x203Au32
+        || cp == 0x2045u32 || cp == 0x207Du32 || cp == 0x208Du32 || cp == 0x2329u32
+        || (cp >= 0x275Bu32 && cp <= 0x2760u32) || (cp >= 0x2E00u32 && cp <= 0x2E0Du32)
+        || cp == 0x2E1Cu32 || cp == 0x2E1Du32 || cp == 0x2E20u32 || cp == 0x2E22u32 || cp == 0x2E24u32
+        || cp == 0x2E26u32 || cp == 0x2E28u32 || cp == 0x2E42u32
+        || cp == 0x3008u32 || cp == 0x300Au32 || cp == 0x300Cu32 || cp == 0x300Eu32 || cp == 0x3010u32
+        || cp == 0x3014u32 || cp == 0x3016u32 || cp == 0x3018u32 || cp == 0x301Au32 || cp == 0x301Du32
+        || cp == 0xFF08u32 || cp == 0xFF3Bu32 || cp == 0xFF5Bu32 || cp == 0xFF5Fu32 || cp == 0xFF62u32
+}
+
+// ... and trailing spaces (Zs), punctuation (P*) and control characters (Cc).
+priv fn hyph_skip_trailing(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return cp <= 0x20u32 || cp == 0x7Fu32
+            || (cp >= 0x21u32 && cp <= 0x2Fu32 && cp != 0x24u32 && cp != 0x2Bu32)
+            || cp == 0x3Au32 || cp == 0x3Bu32 || cp == 0x3Fu32 || cp == 0x40u32
+            || (cp >= 0x5Bu32 && cp <= 0x5Du32) || cp == 0x5Fu32 || cp == 0x7Bu32 || cp == 0x7Du32
+    }
+    (cp >= 0x80u32 && cp <= 0xA1u32) || cp == 0xA7u32 || cp == 0xABu32 || cp == 0xB6u32 || cp == 0xB7u32
+        || cp == 0xBBu32 || cp == 0xBFu32 || cp == 0x37Eu32 || cp == 0x387u32
+        || (cp >= 0x55Au32 && cp <= 0x55Fu32) || cp == 0x589u32 || cp == 0x58Au32 || cp == 0x5BEu32
+        || cp == 0x5C0u32 || cp == 0x5C3u32 || cp == 0x5C6u32 || cp == 0x5F3u32 || cp == 0x5F4u32
+        || cp == 0x60Cu32 || cp == 0x60Du32 || cp == 0x61Bu32 || cp == 0x61Fu32
+        || (cp >= 0x66Au32 && cp <= 0x66Du32) || cp == 0x6D4u32 || cp == 0x964u32 || cp == 0x965u32
+        || cp == 0x970u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32) || (cp >= 0x2010u32 && cp <= 0x2027u32)
+        || (cp >= 0x202Fu32 && cp <= 0x2043u32) || (cp >= 0x2045u32 && cp <= 0x2051u32)
+        || (cp >= 0x2053u32 && cp <= 0x205Fu32) || cp == 0x207Du32 || cp == 0x207Eu32
+        || cp == 0x208Du32 || cp == 0x208Eu32 || (cp >= 0x2E00u32 && cp <= 0x2E4Fu32)
+        || (cp >= 0x3000u32 && cp <= 0x3003u32) || (cp >= 0x3008u32 && cp <= 0x3011u32)
+        || (cp >= 0x3014u32 && cp <= 0x301Fu32) || cp == 0x3030u32 || cp == 0x303Du32
+        || (cp >= 0xFE10u32 && cp <= 0xFE19u32) || (cp >= 0xFE30u32 && cp <= 0xFE52u32)
+        || (cp >= 0xFE54u32 && cp <= 0xFE61u32) || cp == 0xFE63u32 || cp == 0xFE68u32
+        || cp == 0xFE6Au32 || cp == 0xFE6Bu32
+        || (cp >= 0xFF01u32 && cp <= 0xFF03u32) || (cp >= 0xFF05u32 && cp <= 0xFF0Au32)
+        || (cp >= 0xFF0Cu32 && cp <= 0xFF0Fu32) || cp == 0xFF1Au32 || cp == 0xFF1Bu32
+        || cp == 0xFF1Fu32 || cp == 0xFF20u32 || (cp >= 0xFF3Bu32 && cp <= 0xFF3Du32)
+        || cp == 0xFF3Fu32 || cp == 0xFF5Bu32 || cp == 0xFF5Du32 || (cp >= 0xFF5Fu32 && cp <= 0xFF65u32)
+}
+
+// An uppercase letter (u_isupper) for the scripts English text uses.
+priv fn hyph_is_upper(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return cp >= 0x41u32 && cp <= 0x5Au32
+    }
+    if cp >= 0xC0u32 && cp <= 0xDEu32 {
+        return cp != 0xD7u32
+    }
+    if cp >= 0x100u32 && cp <= 0x17Fu32 {
+        // Latin Extended-A: pairs, uppercase first (odd first from U+0139 to U+0148 and U+0179 on)
+        if cp == 0x138u32 || cp == 0x149u32 || cp == 0x17Fu32 { return false }
+        if cp == 0x178u32 { return true }
+        if (cp >= 0x139u32 && cp <= 0x148u32) || cp >= 0x179u32 { return (cp & 1u32) == 1u32 }
+        return (cp & 1u32) == 0u32
+    }
+    (cp >= 0x386u32 && cp <= 0x3ABu32 && cp != 0x387u32) || (cp >= 0x400u32 && cp <= 0x42Fu32)
+}
+
+// minikin Hyphenator::hyphenate on the code points cps[s..e] (Chrome's copy, hyphenator_aosp.cc):
+// res[i] = 1 where a hyphen may go before cps[s + i]. A character the dictionary's alphabet lacks
+// leaves the word unhyphenated.
+priv fn hyph_minikin(dict: [u8], cps: [u32], s: u64, e: u64, mut res: Vec<u8>) {
+    let len = e - s
+    res.clear()
+    for _ in 0..len {
+        res.push(0u8)
+    }
+    let padded = len + 2u64
+    if len < HYPH_MIN_PREFIX + HYPH_MIN_SUFFIX || padded > HYPH_MAX_PADDED || dict.len() < 24u64 {
+        return
+    }
+    let alpha_off = hyph_u32(dict, 8u64).to_u64()
+    let trie_off = hyph_u32(dict, 12u64).to_u64()
+    let pat_off = hyph_u32(dict, 16u64).to_u64()
+    let alpha_ver = hyph_u32(dict, alpha_off)
+    let codes: Vec<u32> = Vec.with_capacity<u32>(padded)
+    codes.push(0u32)
+    for k in s..e {
+        let c = cps[k]
+        if c > 0xFFFFu32 {
+            return
+        }
+        if alpha_ver == 0u32 {
+            let mn = hyph_u32(dict, alpha_off + 4u64)
+            let mx = hyph_u32(dict, alpha_off + 8u64)
+            if c < mn || c >= mx {
+                return
+            }
+            let at = alpha_off + 12u64 + (c - mn).to_u64()
+            if at >= dict.len() || dict[at] == 0u8 {
+                return
+            }
+            codes.push(dict[at].to_u32())
+        } else if alpha_ver == 1u32 {
+            let n = hyph_u32(dict, alpha_off + 4u64).to_u64()
+            let key = c << 11u32
+            let lo: u64 = 0
+            let hi: u64 = n
+            while lo < hi {
+                let m = (lo + hi) / 2u64
+                if hyph_u32(dict, alpha_off + 8u64 + 4u64 * m) < key { lo = m + 1u64 } else { hi = m }
+            }
+            if lo == n {
+                return
+            }
+            let entry = hyph_u32(dict, alpha_off + 8u64 + 4u64 * lo)
+            if (entry >> 11u32) != c {
+                return
+            }
+            codes.push(entry & 0x7FFu32)
+        } else {
+            return
+        }
+    }
+    codes.push(0u32)
+    let char_mask = hyph_u32(dict, trie_off + 4u64)
+    let link_shift = hyph_u32(dict, trie_off + 8u64)
+    let link_mask = hyph_u32(dict, trie_off + 12u64)
+    let pattern_shift = hyph_u32(dict, trie_off + 16u64)
+    let trie_data = trie_off + 24u64
+    let pat_pool = pat_off + hyph_u32(dict, pat_off + 8u64).to_u64()
+    let pat_data = pat_off + 16u64
+    let max_offset = padded - HYPH_MIN_SUFFIX - 1u64
+    // values before the final & 1 (a pattern digit is at most 9)
+    let vals: Vec<u8> = Vec.with_capacity<u8>(padded)
+    for _ in 0..padded {
+        vals.push(0u8)
+    }
+    for i in 0..(padded - 1u64) {
+        let node: u64 = 0
+        for j in i..padded {
+            let c = codes[j]
+            let entry = hyph_u32(dict, trie_data + 4u64 * (node + c.to_u64()))
+            if (entry & char_mask) != c {
+                break
+            }
+            node = ((entry & link_mask) >> link_shift).to_u64()
+            let pat_ix = (hyph_u32(dict, trie_data + 4u64 * node) >> pattern_shift).to_u64()
+            if pat_ix != 0u64 {
+                let pe = hyph_u32(dict, pat_data + 4u64 * pat_ix)
+                let pat_len = (pe >> 26u32).to_u64()
+                let pat_sh = ((pe >> 20u32) & 0x3Fu32).to_u64()
+                let buf = pat_pool + (pe & 0xFFFFFu32).to_u64()
+                // offset = j + 1 - (pat_len + pat_sh), may be negative: kept shifted by pat_len + pat_sh
+                let base = j + 1u64
+                let back = pat_len + pat_sh
+                for k in 0..pat_len {
+                    // index offset + k in res, valid in [MIN_PREFIX, max_offset)
+                    if base + k < back {
+                        continue
+                    }
+                    let idx = base + k - back
+                    if idx < HYPH_MIN_PREFIX || idx >= max_offset || buf + k >= dict.len() {
+                        continue
+                    }
+                    let v = dict[buf + k]
+                    if v > vals[idx] {
+                        vals[idx] = v
+                    }
+                }
+            }
+        }
+    }
+    for i in HYPH_MIN_PREFIX..std.num.min(max_offset, len) {
+        res[i] = vals[i] & 1u8
+    }
+}
+
+// The byte offsets in `text` (one word, as the line breaker cuts the text: between two break
+// opportunities) before which Chrome may hyphenate it with dictionary `id`, in order.
+// `limits` is hyphenate-limit-chars (HYPH_LIMIT_* bits; 0: auto).
+pub fn HyphDicts.points(d: HyphDicts, id: u8, text: str, limits: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !d.has(id) {
+        return out
+    }
+    let cps: Vec<u32> = []
+    let offs: Vec<u64> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let (cp, step) = layout_utf8_next(text, i)
+        cps.push(cp)
+        offs.push(i)
+        i = i + std.num.max(step, 1u64)
+    }
+    let s: u64 = 0
+    let e = cps.len()
+    while s < e && hyph_skip_leading(cps[s]) {
+        s += 1u64
+    }
+    while e > s && hyph_skip_trailing(cps[e - 1u64]) {
+        e -= 1u64
+    }
+    let wl = e - s
+    // Blink Hyphenation: minimum word / prefix / suffix lengths 5 / 2 / 2 unless
+    // hyphenate-limit-chars gives others (a missing suffix minimum is the prefix one)
+    let lw = (limits & 0xFFu32).to_u64()
+    let lb = ((limits >> 8u32) & 0xFFu32).to_u64()
+    let la = ((limits >> 16u32) & 0xFFu32).to_u64()
+    let min_prefix = if lb == 0u64 { 2u64 } else { lb }
+    let min_suffix = if la == 0u64 { 2u64 } else { la }
+    let min_word = std.num.max(if lw == 0u64 { 5u64 } else { lw }, min_prefix + min_suffix)
+    if wl < min_word {
+        return out
+    }
+    // Blink does not hyphenate capitalized English words.
+    if (id == HYPH_EN_US_ID || id == HYPH_EN_GB_ID) && hyph_is_upper(cps[s]) {
+        return out
+    }
+    let res: Vec<u8> = []
+    let di = id.to_u64() - 1u64
+    hyph_minikin(d.data[di].view_of(), cps.view_of(), s, e, mut res)
+    for k in min_prefix..(wl + 1u64 - std.num.min(min_suffix, wl)) {
+        if k < res.len() && res[k] != 0u8 {
+            out.push(offs[s + k])
+        }
+    }
+    out
+}

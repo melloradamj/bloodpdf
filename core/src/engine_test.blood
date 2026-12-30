@@ -3285,3 +3285,17 @@ test "engine streamed table rows match tr:last-child only at the table's end" {
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "1 0 0 rg") == 1u32
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0 1 0 rg") == 1u32
 }
+
+test "engine hyphens auto warns only for a lang it has no dictionary for" {
+    let page = """
+    <html lang="en"><body><p style="hyphens: auto; width: 50pt">documentation</p>
+    <p lang="de" style="hyphens: auto">Rechtsschutzversicherungsgesellschaften</p>
+    <p lang="fr-CA" style="hyphens: auto">responsabilit&eacute;s</p><p style="-webkit-hyphens: auto">x</p></body></html>
+    """
+    let r0 = render_html_to_pdf(page, RenderOptions.default())
+    assert engine_test_count_prefix(r0, "unsupported CSS value: ") == 0u64
+    assert engine_test_unsupported(r0).is_empty()
+    let nl = "<html lang=\"nl\"><body><p style=\"hyphens: auto\">verantwoordelijkheidsgevoel</p></body></html>"
+    let r1 = render_html_to_pdf(nl, RenderOptions.default())
+    assert engine_test_count_prefix(r1, "unsupported CSS value: hyphens auto for nl") == 1u64
+}

@@ -2929,3 +2929,22 @@ test "a gradient in a display none svg paints nothing, like Chrome" {
     let b = engine_test_svg_pdf("$hidden<svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg>")
     assert !engine_test_bytes_contains_ascii(b.view_of(), "/ShadingType")
 }
+
+test "svg image draws a data uri or registered picture, decoded and embedded once" {
+    // <image> drew nothing
+    let png = engine_test_make_png_uri()
+    let b = engine_test_svg_pdf("<svg width=\"100\" height=\"50\"><image href=\"$png\" x=\"10\" y=\"10\" width=\"20\" height=\"20\"/><image xlink:href=\"$png\" x=\"40\" y=\"10\" width=\"40\" height=\"20\" preserveAspectRatio=\"none\"/></svg><img src=\"$png\" width=\"8\" height=\"8\">")
+    assert engine_test_count_ascii(b.view_of(), "/Subtype /Image") == 2u32 // the picture and its /SMask
+    assert engine_test_count_ascii(b.view_of(), "/Im1 Do") == 3u32
+    // A 2x2px picture in a 20x20 box: scaled to 15pt
+    assert engine_test_bytes_contains_ascii(b.view_of(), "10 0 0 10 ")
+
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_tiny_bmp()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let reg = render_html_to_pdf_with_registries("<svg width=\"100\" height=\"50\"><image href=\"bloodpdf://pic\" width=\"40\" height=\"20\"/></svg>", opts, mut fonts, mut imgs)
+    assert reg.warnings.is_empty()
+    assert engine_test_count_ascii(reg.pdf_bytes.view_of(), "/Im1 Do") == 1u32
+}

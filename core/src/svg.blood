@@ -906,6 +906,16 @@ priv struct SvgDefs {
     props: Map<u32, str>
     // The <svg> roots whose ids are collected: the drawn one first, then the ones it points into
     roots: Vec<u32>
+    // The pictures of the <image> elements, by node (the layout decodes them)
+    images: Map<u32, SvgImageRef>
+}
+
+// The picture of an SVG <image>: an image XObject (image_id, natural size in px) or SVG markup.
+pub struct SvgImageRef {
+    pub image_id: u32
+    pub width: f64
+    pub height: f64
+    pub svg: str
 }
 
 // The ids of the SVG elements of the whole document, so that an <svg> can use a symbol, gradient
@@ -1095,6 +1105,7 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32) -> SvgDefs {
         ids: Map.new<str, u32>()
         props: Map.new<u32, str>()
         roots: [root_id]
+        images: Map.new<u32, SvgImageRef>()
     }
     svg_collect_defs_pass(dom, root_id, 0, true, mut defs)
     defs
@@ -1667,6 +1678,67 @@ priv fn svg_emit_shape(
     })
 }
 
+// An <image> (SVG 2 §5.7): its picture in the x, y, width, height box, placed by
+// preserveAspectRatio; width / height auto are the picture's own size.
+priv fn svg_emit_image(
+    dom: DomTree,
+    node_id: u32,
+    st: SvgState,
+    vb_w: f64,
+    vb_h: f64,
+    defs: SvgDefs,
+    mut reg: FontRegistry,
+    mut cmds: Vec<DrawCommand>,
+) {
+    let .Some(img) = defs.images.lookup(node_id) else { return }
+    let nested: Option<(DomTree, u32)> = if img.svg.is_empty() {
+        .None
+    } else {
+        let (ndom, nroot) = svg_parse_mini_dom(img.svg)
+        if nroot is .Some(r) { .Some((ndom, r)) } else { .None }
+    }
+    let (iw, ih): (f64, f64) = if nested is .Some((ndom, r)) {
+        let sz = svg_intrinsic_size(ndom, r)
+        (sz.width / 0.75, sz.height / 0.75)
+    } else {
+        (img.width, img.height)
+    }
+    if iw <= 0.0 || ih <= 0.0 {
+        return
+    }
+    let x = svg_attr_len(dom, node_id, "x", vb_w, st.font_size)
+    let y = svg_attr_len(dom, node_id, "y", vb_h, st.font_size)
+    let w_opt = svg_attr_len_opt(dom, node_id, "width", vb_w, st.font_size)
+    let h_opt = svg_attr_len_opt(dom, node_id, "height", vb_h, st.font_size)
+    let w = w_opt ?? (if h_opt is .Some(hv) { hv * iw / ih } else { iw })
+    let h = h_opt ?? (if w_opt is .Some(wv) { wv * ih / iw } else { ih })
+    if w <= 0.0 || h <= 0.0 {
+        return
+    }
+    let par = svg_get_attr_ci(dom, node_id, "preserveaspectratio") ?? "xMidYMid meet"
+    let place = svg_viewbox_matrix(0.0, 0.0, iw, ih, Rect { x, y, w, h }, par)
+    let slice = svg_lower_ascii(par).contains("slice")
+    let alpha = std.f64.clamp(st.opacity, 0.0, 1.0)
+    cmds.push(DrawCommand.SaveState)
+    if alpha < 1.0 {
+        cmds.push(DrawCommand.SetOpacity { fill_alpha: alpha, stroke_alpha: alpha })
+    }
+    cmds.push(DrawCommand.Transform { matrix: st.ctm })
+    if slice {
+        cmds.push(DrawCommand.ClipRect { rect: Rect { x, y, w, h }, radii: CornerRadii.zero() })
+    }
+    cmds.push(DrawCommand.Transform { matrix: place })
+    if nested is .Some((ndom, r)) {
+        let sub = render_svg_node(ndom, r, Rect { x: 0.0, y: 0.0, w: iw, h: ih }, mut reg, st.color)
+        for c in move sub {
+            cmds.push(move c)
+        }
+    } else {
+        cmds.push(DrawCommand.DrawImage { image_id: img.image_id, rect: Rect { x: 0.0, y: 0.0, w: iw, h: ih } })
+    }
+    cmds.push(DrawCommand.RestoreState)
+}
+
 priv fn svg_render_element(
     dom: DomTree,
     node_id: u32,
@@ -1770,6 +1842,8 @@ priv fn svg_render_element(
                 }
             }
         }
+    } else if tag == "image" {
+        svg_emit_image(dom, node_id, st, vb_w, vb_h, defs, mut reg, mut cmds)
     } else if packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;", tag) {
         let ops = svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size)
         svg_emit_shape(ops, st, defs, tag != "line", mut cmds)
@@ -1896,7 +1970,7 @@ pub fn render_svg_node(
     let no_styles: Vec<ComputedStyle> = []
     let no_ids: Vec<u32> = []
     let doc_ids = SvgDocIds.new()
-    render_svg_node_in_page(dom, svg_node_id, target, mut reg, inherited_color, no_ids.view_of(), no_styles.view_of(), mut doc_ids)
+    render_svg_node_in_page(dom, svg_node_id, target, mut reg, inherited_color, no_ids.view_of(), no_styles.view_of(), mut doc_ids, Map.new<u32, SvgImageRef>())
 }
 
 // An inline <svg> of a page: the page's style sheets reach its elements (node_style and styles:
@@ -1911,6 +1985,7 @@ pub fn render_svg_node_in_page(
     node_style: [u32],
     styles: [ComputedStyle],
     mut doc_ids: SvgDocIds,
+    move images: Map<u32, SvgImageRef>,
 ) -> Vec<DrawCommand> {
     let cmds: Vec<DrawCommand> = []
     if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 {
@@ -1927,6 +2002,7 @@ pub fn render_svg_node_in_page(
     let base_ctm = svg_viewbox_matrix(vb_x, vb_y, vb_w, vb_h, target, par)
 
     let defs = svg_collect_defs(dom, svg_node_id)
+    defs.images = move images
     let root_st = svg_default_state(base_ctm, inherited_color)
     if !node_style.is_empty() {
         svg_collect_props_pass(dom, svg_node_id, 0, node_style, styles, mut defs)

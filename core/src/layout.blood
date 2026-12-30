@@ -2252,9 +2252,11 @@ priv fn layout_svg_element(
 
     // Render SVG at local (0, 0, cw, ch); paginate.blood translates via Matrix2D.translate!
     let target = Rect { x: 0.0, y: 0.0, w: cw, h: ch }
+    let images = Map.new<u32, SvgImageRef>()
+    layout_svg_images(mut state, node_id, 0u32, mut images)
     let cmds = render_svg_node_in_page(
         state.dom, node_id, target, mut fonts, s.color,
-        state.styled.node_style.view_of(), state.styled.pool.styles.view_of(), mut state.svg_doc_ids,
+        state.styled.node_style.view_of(), state.styled.pool.styles.view_of(), mut state.svg_doc_ids, move images,
     )
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
@@ -2269,6 +2271,93 @@ priv fn layout_svg_element(
     }
     attach_node_metadata(mut state, mut b, node_id, inherited_href)
     b
+}
+
+// The picture of a src / href (DOM text src_s..src_e): a data: URI or a registered
+// `bloodpdf://name` image, decoded once per document (state.image_cache), or SVG markup.
+// Returns (image id, svg markup, natural width, natural height); sizes in pt, 100 if unknown.
+priv fn layout_resolve_image_src(mut state: LayoutState, src_s: u64, src_e: u64) -> (Option<u32>, Option<str>, f64, f64) {
+    let img_id_opt: Option<u32> = .None
+    let svg_markup_opt: Option<str> = .None
+    let nat_w: f64 = 100.0
+    let nat_h: f64 = 100.0
+    if src_e <= src_s {
+        return (img_id_opt, svg_markup_opt, nat_w, nat_h)
+    }
+    let src_key = if src_e - src_s <= 4096u64 {
+        let src_v: view str = state.dom.text_buf[src_s..src_e]
+        state.ext_images.named_key(src_v) ?? image_cache_key_of_dom_text(state.dom, src_s, src_e)
+    } else {
+        image_cache_key_of_dom_text(state.dom, src_s, src_e)
+    }
+    if state.image_cache.get_view(src_key) is .Some(cached_id) {
+        let cid = cached_id.to_owned()
+        img_id_opt = .Some(cid)
+        for i in 0..state.images.len() {
+            if state.images[i].id == cid {
+                nat_w = state.images[i].width.to_f64() * 0.75
+                nat_h = state.images[i].height.to_f64() * 0.75
+                break
+            }
+        }
+    } else {
+        let next_id = (state.images.len() + 1u64).to_u32()
+        let decoded_res: Option<DataUriPayload> = try {
+            resolve_dom_text_src(mut state, next_id, src_s, src_e)?
+        } catch {
+            PdfError { message } => {
+                state.warnings.push("img decode failed: $message")
+                .None
+            }
+        }
+        if decoded_res is .Some(payload) {
+            match payload {
+                DataUriPayload.Image { image } => {
+                    nat_w = std.f64.max(1.0, image.width.to_f64() * 0.75)
+                    nat_h = std.f64.max(1.0, image.height.to_f64() * 0.75)
+                    let assigned_id = image.id
+                    state.image_cache.insert(move src_key, assigned_id)
+                    state.images.push(move image)
+                    img_id_opt = .Some(assigned_id)
+                }
+                DataUriPayload.Svg { source } => {
+                    svg_markup_opt = .Some(source)
+                }
+                DataUriPayload.Font { .. } | DataUriPayload.Raw { .. } => ()
+            }
+        } else if src_e - src_s <= 4096u64 {
+            let src_t = state.dom.text_buf[src_s..src_e].clone()
+            warn_unregistered_image(mut state, src_t)
+        }
+    }
+    (img_id_opt, svg_markup_opt, nat_w, nat_h)
+}
+
+// The pictures of the <image> elements of an inline <svg> (SVG 2 §5.7), by node.
+priv fn layout_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut out: Map<u32, SvgImageRef>) {
+    if node_id.to_u64() >= state.dom.nodes.len() || depth > 128u32 {
+        return
+    }
+    let n = state.dom.nodes[node_id.to_u64()]
+    if n.kind != NodeKind.Element {
+        return
+    }
+    if std.text.eq_ignore_ascii_case(state.dom.node_tag(node_id), "image") {
+        let (hs, he) = state.dom.node_attr_range(node_id, "href")
+        let (src_s, src_e) = if he > hs { (hs, he) } else { state.dom.node_attr_range(node_id, "xlink:href") }
+        let (id_opt, svg_opt, nat_w, nat_h) = layout_resolve_image_src(mut state, src_s, src_e)
+        if id_opt is .Some(iid) {
+            out.insert(node_id, SvgImageRef { image_id: iid, width: nat_w / 0.75, height: nat_h / 0.75, svg: "" })
+        } else if svg_opt is .Some(markup) {
+            out.insert(node_id, SvgImageRef { image_id: 0u32, width: 0.0, height: 0.0, svg: markup })
+        }
+        return
+    }
+    let cid = n.first_child
+    while cid != DOM_NONE {
+        layout_svg_images(mut state, cid, depth + 1u32, mut out)
+        cid = state.dom.nodes[cid.to_u64()].next_sibling
+    }
 }
 
 priv fn layout_img_element(
@@ -2287,59 +2376,7 @@ priv fn layout_img_element(
     let margin = resolve_margin(s, avail_w)
 
     let (src_s, src_e) = state.dom.node_attr_range(node_id, "src")
-    let img_id_opt: Option<u32> = .None
-    let svg_markup_opt: Option<str> = .None
-    let nat_w = 100.0
-    let nat_h = 100.0
-
-    if src_e > src_s {
-        let src_key = if src_e - src_s <= 4096u64 {
-            let src_v: view str = state.dom.text_buf[src_s..src_e]
-            state.ext_images.named_key(src_v) ?? image_cache_key_of_dom_text(state.dom, src_s, src_e)
-        } else {
-            image_cache_key_of_dom_text(state.dom, src_s, src_e)
-        }
-        if state.image_cache.get_view(src_key) is .Some(cached_id) {
-            let cid = cached_id.to_owned()
-            img_id_opt = .Some(cid)
-            for i in 0..state.images.len() {
-                if state.images[i].id == cid {
-                    nat_w = state.images[i].width.to_f64() * 0.75
-                    nat_h = state.images[i].height.to_f64() * 0.75
-                    break
-                }
-            }
-        } else {
-            let next_id = (state.images.len() + 1u64).to_u32()
-            let decoded_res: Option<DataUriPayload> = try {
-                resolve_dom_text_src(mut state, next_id, src_s, src_e)?
-            } catch {
-                PdfError { message } => {
-                    state.warnings.push("img decode failed: $message")
-                    .None
-                }
-            }
-            if decoded_res is .Some(payload) {
-                match payload {
-                    DataUriPayload.Image { image } => {
-                        nat_w = std.f64.max(1.0, image.width.to_f64() * 0.75)
-                        nat_h = std.f64.max(1.0, image.height.to_f64() * 0.75)
-                        let assigned_id = image.id
-                        state.image_cache.insert(move src_key, assigned_id)
-                        state.images.push(move image)
-                        img_id_opt = .Some(assigned_id)
-                    }
-                    DataUriPayload.Svg { source } => {
-                        svg_markup_opt = .Some(source)
-                    }
-                    DataUriPayload.Font { .. } | DataUriPayload.Raw { .. } => ()
-                }
-            } else if src_e - src_s <= 4096u64 {
-                let src_t = state.dom.text_buf[src_s..src_e].clone()
-                warn_unregistered_image(mut state, src_t)
-            }
-        }
-    }
+    let (img_id_opt, svg_markup_opt, nat_w, nat_h) = layout_resolve_image_src(mut state, src_s, src_e)
 
     let ar = if s.aspect_ratio > 0.001 {
         s.aspect_ratio

@@ -225,7 +225,6 @@ priv fn render_dom_impl(
 ) -> RenderResult {
     let warnings: Vec<str> = []
     let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules) = parse_and_resolve_sheets(mut dom, mut options)
-    css_warn_unsupported_props(sheet.rules.view_of(), dom, 0u64, mut warnings)
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
     let setup = WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules }
     render_dom_with_sheet(move dom, move options, move setup, mut fonts, mut ext_images, register_option_fonts, move warnings)
@@ -261,6 +260,8 @@ priv fn render_dom_with_sheet(
     let sess = CssStyleSession.new(sheet, viewport_w, viewport_h)
     sess.ch_faces = fonts.ch_faces()
     sess.style_initial(dom)
+    sess.warn_unsupported_props(mut warnings)
+    css_warn_unsupported_inline_props(dom, 0u64, mut warnings)
     let styled = sess.into_styled_tree()
     sheet_inherit_margin_boxes_from_root(mut sheet, dom, styled.pool, styled.node_style.view_of())
     sheet.rules = []
@@ -427,13 +428,14 @@ priv fn sr_process_batch(
     if !r.active {
         let dom = r.parser.take_dom_for_batch()
         let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules) = parse_and_resolve_sheets(mut dom, mut r.options)
-        css_warn_unsupported_props(sheet.rules.view_of(), dom, 0u64, mut r.warnings)
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
         r.meta = build_doc_meta(dom, r.options)
 
         let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
         css.ch_faces = fonts.ch_faces()
         css.style_initial(dom)
+        css.warn_unsupported_props(mut r.warnings)
+        css_warn_unsupported_inline_props(dom, 0u64, mut r.warnings)
         sheet_inherit_margin_boxes_from_root(mut sheet, dom, css.pool, css.node_style.view_of())
         // Kept until the streamed table starts: without it the whole document is styled again.
         let kept_rules = std.mem.take(mut sheet.rules)
@@ -539,11 +541,12 @@ priv fn sr_process_batch(
     // Batch 1..K: style only newly parsed 128 rows, lay out & paginate straight to StreamingPdfWriter, rewind!
     let dom = r.parser.take_dom_for_batch()
     sr_keep_late_styles(mut r, mut dom)
-    let no_rules: Vec<CssRule> = []
-    css_warn_unsupported_props(no_rules.view_of(), dom, batch_node_start.to_u64(), mut r.warnings)
     if std.mem.take(mut r.css) is .Some(css) {
         if std.mem.take(mut r.sess) is .Some(sess) {
             sess.style_batch(mut css, dom, container_id, batch_node_start, base_elem_index)
+            // A rule first matched by these rows warns now.
+            css.warn_unsupported_props(mut r.warnings)
+            css_warn_unsupported_inline_props(dom, batch_node_start.to_u64(), mut r.warnings)
             let ns = std.mem.take(mut css.node_style)
             let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
@@ -704,8 +707,6 @@ pub fn StreamingRenderer.finish_step_with_registries(
                 if !r.late_given && !r.late_styles.is_empty() {
                     sheet_add_late_styles(mut setup, dom, r.late_styles.view_of(), mut fonts, mut no_warnings)
                 }
-                // The rules were checked at the first rows; check the late sheets and all the nodes.
-                css_warn_unsupported_props(setup.sheet.rules.view_of(), dom, 0u64, mut r.warnings)
                 r.late_styles = []
                 render_dom_with_sheet(move dom, move opts, move setup, mut fonts, mut ext_images, r.register_option_fonts, move no_warnings)
             } else {
@@ -714,7 +715,11 @@ pub fn StreamingRenderer.finish_step_with_registries(
             r.fallback_bytes = move res.pdf_bytes
             r.fallback_page_count = res.page_count
             for w in move res.warnings {
-                r.warnings.push(move w)
+                // The first rows warned already about the rules they matched.
+                let dup = w.starts_with("unsupported CSS property: ") && (for x in r.warnings { if x == w { break true } } else { false })
+                if !dup {
+                    r.warnings.push(move w)
+                }
             }
             r.finish_stage = 3u8
             return false
@@ -728,13 +733,13 @@ pub fn StreamingRenderer.finish_step_with_registries(
         }
         let min_nid = r.last_mark.nodes_len.to_u32()
         let row_off = r.parser.streamed_row_offset()
-        let no_rules: Vec<CssRule> = []
-        css_warn_unsupported_props(no_rules.view_of(), dom, min_nid.to_u64(), mut r.warnings)
         if r.measure_only {
             // Measure the last rows of the streamed <tbody>; the measuring pass stops here.
             if std.mem.take(mut r.css) is .Some(css) {
                 if std.mem.take(mut r.sess) is .Some(sess) {
                     sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
+                    css.warn_unsupported_props(mut r.warnings)
+                    css_warn_unsupported_inline_props(dom, min_nid.to_u64(), mut r.warnings)
                     let ns = std.mem.take(mut css.node_style)
                     let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
                     let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
@@ -762,6 +767,8 @@ pub fn StreamingRenderer.finish_step_with_registries(
         if std.mem.take(mut r.css) is .Some(css) {
             if std.mem.take(mut r.sess) is .Some(sess) {
                 sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
+                css.warn_unsupported_props(mut r.warnings)
+                css_warn_unsupported_inline_props(dom, min_nid.to_u64(), mut r.warnings)
                 let ns = std.mem.take(mut css.node_style)
                 let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
                 let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())

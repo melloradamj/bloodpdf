@@ -976,19 +976,32 @@ export class BloodPdfEngine {
       throw new BloodPdfError(`Image "${name}" has empty data`);
     }
     const nameBytes = textEncoder.encode(name.trim());
+    // Given in parts, the engine reserves the image's size and keeps those bytes: linear memory
+    // holds the picture once, not this copy and the engine's at the same time.
+    const parted =
+      typeof this._e.bloodpdf_image_begin === 'function' &&
+      typeof this._e.bloodpdf_image_append === 'function' &&
+      typeof this._e.bloodpdf_image_register === 'function';
     const nameSlice = this._writeBytes(nameBytes);
-    const dataSlice = this._writeBytes(dataBytes);
+    let dataSlice = { ptr: 0, len: 0 };
     let trapped = false;
     try {
-      const rc = Number(
-        this._e.bloodpdf_register_image(
-          handle,
-          nameSlice.ptr,
-          nameSlice.len,
-          dataSlice.ptr,
-          dataSlice.len
-        )
-      );
+      let rc;
+      if (parted) {
+        this._writeImageParts(handle, dataBytes);
+        rc = Number(this._e.bloodpdf_image_register(handle, nameSlice.ptr, nameSlice.len));
+      } else {
+        dataSlice = this._writeBytes(dataBytes);
+        rc = Number(
+          this._e.bloodpdf_register_image(
+            handle,
+            nameSlice.ptr,
+            nameSlice.len,
+            dataSlice.ptr,
+            dataSlice.len
+          )
+        );
+      }
       if (rc < 0) {
         const msg = this._readError(handle);
         throw new BloodPdfError(msg || `bloodpdf_register_image failed (${rc})`, { code: rc });
@@ -1004,6 +1017,37 @@ export class BloodPdfEngine {
         this._freeSlice(dataSlice);
         this._freeSlice(nameSlice);
       }
+    }
+  }
+
+  /**
+   * Give the engine an image's bytes in parts (`bloodpdf_image_begin` / `bloodpdf_image_append`)
+   * through one small scratch block of linear memory.
+   * @param {bigint} handle
+   * @param {Uint8Array} bytes
+   */
+  _writeImageParts(handle, bytes) {
+    const total = bytes.byteLength >>> 0;
+    const beginRc = Number(this._e.bloodpdf_image_begin(handle, total));
+    if (beginRc < 0) {
+      throw new BloodPdfError(`bloodpdf_image_begin failed (${beginRc})`, { code: beginRc });
+    }
+    const scratchLen = Math.min(INPUT_PART_BYTES, Math.max(16, total));
+    const ptr = this._e.blood_alloc(scratchLen, 16) >>> 0;
+    if (ptr === 0) {
+      throw new BloodPdfError(`Wasm blood_alloc(${scratchLen}) failed`);
+    }
+    try {
+      for (let off = 0; off < total; off += scratchLen) {
+        const n = Math.min(scratchLen, total - off);
+        new Uint8Array(this._e.memory.buffer, ptr, n).set(bytes.subarray(off, off + n));
+        const rc = Number(this._e.bloodpdf_image_append(handle, ptr, n));
+        if (rc < 0) {
+          throw new BloodPdfError(`bloodpdf_image_append failed (${rc})`, { code: rc });
+        }
+      }
+    } finally {
+      this._e.blood_free(ptr, scratchLen);
     }
   }
 

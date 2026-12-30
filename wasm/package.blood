@@ -26,6 +26,9 @@ Package {
             "bloodpdf_copy_output_range"
             "bloodpdf_input_begin"
             "bloodpdf_input_append"
+            "bloodpdf_image_begin"
+            "bloodpdf_image_append"
+            "bloodpdf_image_register"
         ]
     }
     deps: [

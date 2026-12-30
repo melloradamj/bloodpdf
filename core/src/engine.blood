@@ -306,13 +306,14 @@ priv fn render_dom_with_sheet(
     }
 
     let pdf_bytes = try {
-        write_pdf_compressed(
+        write_pdf_compressed_with_named(
             meta,
             move paged.pages,
             move font_resources,
             move layout_out.images,
             move paged.outlines,
             compress,
+            ext_images.named.view_of(),
         )?
     } catch {
         PdfError { message } => {
@@ -811,7 +812,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
         fonts = FontRegistry.new()
     }
     if std.mem.take(mut r.sess) is .Some(sess) {
-        sess.finish_trailer(r.meta, font_resources.view_of(), mut r.images)
+        sess.finish_trailer(r.meta, font_resources.view_of(), mut r.images, ext_images.named.view_of())
         r.sess = .Some(move sess)
     }
     r.images = []

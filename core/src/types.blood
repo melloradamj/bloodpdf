@@ -2502,6 +2502,10 @@ pub struct DecodedImage {
     pub alpha_parts: Vec<Vec<u8>> = []
     // 15 when the Flate `alpha` (SMask) stream holds PNG-predicted rows, like `png_predictor`.
     pub alpha_predictor: u8 = 0u8
+    // A registered image as a render holds it: 1 + its index in the ImageCache's `named` list.
+    // Its own streams and palette are then empty: the PDF writer writes the registered entry's,
+    // so a render never copies a registered picture. 0 for any other image.
+    pub named_ref: u32 = 0u32
 }
 
 pub struct NamedImageEntry {

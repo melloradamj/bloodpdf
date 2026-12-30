@@ -1009,6 +1009,70 @@ test "engine registered image in css background and list-style-image draws like 
     assert engine_test_bytes_equal(reg.pdf_bytes.view_of(), via_data.pdf_bytes.view_of())
 }
 
+// A 2x2 RGBA PNG (colour and /SMask streams) and the same picture as a data: URI
+priv fn engine_test_rgba_png() -> Vec<u8> {
+    let empty: Vec<u8> = []
+    let raw: Vec<u8> = [0, 200, 16, 46, 255, 15, 23, 42, 128, 0, 15, 23, 42, 64, 200, 16, 46, 255]
+    img_test_make_png(2, 2, 8, 6, empty.view_of(), empty.view_of(), raw.view_of())
+}
+
+test "engine registered png is written from the registry each render, same pdf as a data uri" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_rgba_png()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let r1 = render_html_to_pdf_with_registries(engine_test_registered_css_html("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    let r2 = render_html_to_pdf_with_registries(engine_test_registered_css_html("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    assert r1.warnings.is_empty()
+    assert engine_test_bytes_equal(r1.pdf_bytes.view_of(), r2.pdf_bytes.view_of())
+    // The picture and its /SMask once, drawn by every use
+    assert engine_test_count_ascii(r1.pdf_bytes.view_of(), "/Subtype /Image") == 2u32
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/SMask ")
+    // The writer leaves the registered streams in place for the next render, and wrote them whole
+    let dn = imgs.named[0].image.data.len()
+    let an = imgs.named[0].image.alpha.len()
+    assert dn > 0u64 && an > 0u64
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/FlateDecode /Length $dn >>")
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/FlateDecode /Length $an >>")
+    let png = engine_test_rgba_png()
+    let b64 = img_test_encode_base64(png.view_of())
+    let fonts2 = FontRegistry.new()
+    let imgs2 = ImageCache.new()
+    let via_data = render_html_to_pdf_with_registries(engine_test_registered_css_html("data:image/png;base64,$b64"), opts, mut fonts2, mut imgs2)
+    assert engine_test_bytes_equal(r1.pdf_bytes.view_of(), via_data.pdf_bytes.view_of())
+}
+
+// A registered image before a table long enough to stream (written with the trailer).
+priv fn engine_test_streamed_table_html(pic: str) -> str {
+    let parts: Vec<str> = ["<html><body><img src=\"$pic\" width=\"20\" height=\"20\"><table>"]
+    for i in 0u64..300u64 {
+        parts.push("<tr><td>row $i</td></tr>")
+    }
+    parts.push("</table><div style=\"width:30px;height:30px;background:url($pic)\"></div></body></html>")
+    std.text.join(parts, "")
+}
+
+test "engine registered image beside a streamed table is written from the registry" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_rgba_png()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let reg = render_html_to_pdf_with_registries(engine_test_streamed_table_html("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    assert reg.warnings.is_empty()
+    assert reg.page_count > 1u32
+    assert engine_test_count_ascii(reg.pdf_bytes.view_of(), "/Subtype /Image") == 2u32
+    // The colour and /SMask streams are the registered ones, whole
+    let dn = imgs.named[0].image.data.len()
+    let an = imgs.named[0].image.alpha.len()
+    assert dn > 0u64 && an > 0u64
+    assert engine_test_bytes_contains_ascii(reg.pdf_bytes.view_of(), "/FlateDecode /Length $dn >>")
+    assert engine_test_bytes_contains_ascii(reg.pdf_bytes.view_of(), "/FlateDecode /Length $an >>")
+    let again = render_html_to_pdf_with_registries(engine_test_streamed_table_html("bloodpdf://pic"), opts, mut fonts, mut imgs)
+    assert engine_test_bytes_equal(reg.pdf_bytes.view_of(), again.pdf_bytes.view_of())
+}
+
 test "engine bloodpdf scheme reference to an unregistered image warns once per name" {
     let fonts = FontRegistry.new()
     let imgs = ImageCache.new()

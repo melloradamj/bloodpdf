@@ -8693,6 +8693,7 @@ pub fn StreamingPaginatorSession.finish_trailer(
     meta: DocumentMeta,
     fonts: [PdfFontResource],
     mut images: Vec<DecodedImage>,
+    named: [NamedImageEntry],
 ) -> () {
     if std.mem.take(mut sess.p.sw) is .Some(sw) {
         // Resolve & emit any deferred /Annots arrays (if streamed pages contained links)
@@ -8711,7 +8712,7 @@ pub fn StreamingPaginatorSession.finish_trailer(
         }
         sess.p.deferred_annots = []
         sess.p.raw_links = []
-        sw.write_trailer_and_eof(meta, fonts, mut images, sess.p.outlines.view_of())
+        sw.write_trailer_and_eof_with_named(meta, fonts, mut images, sess.p.outlines.view_of(), named)
         sess.p.sw = .Some(move sw)
     }
 }

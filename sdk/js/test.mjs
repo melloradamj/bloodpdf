@@ -254,6 +254,33 @@ function makePngChunk(type, data) {
 }
 
 /**
+ * Build an opaque RGB PNG (color type 2, 8-bit) of pseudo-random pixels: its IDAT barely
+ * compresses, so the file is about `width * height * 3` bytes (the engine keeps it as it is).
+ */
+function buildNoisyRgbPng(width, height) {
+  const ihdrData = new Uint8Array(13);
+  const ihdrView = new DataView(ihdrData.buffer);
+  ihdrView.setUint32(0, width, false);
+  ihdrView.setUint32(4, height, false);
+  ihdrData[8] = 8;
+  ihdrData[9] = 2;
+  const rowStride = 1 + width * 3;
+  const raw = new Uint8Array(rowStride * height);
+  let seed = 12345;
+  for (let i = 0; i < raw.length; i++) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    raw[i] = i % rowStride === 0 ? 0 : seed >>> 24;
+  }
+  const chunks = [
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    makePngChunk('IHDR', ihdrData),
+    makePngChunk('IDAT', deflateSync(raw, { level: 1 })),
+    makePngChunk('IEND', new Uint8Array(0)),
+  ];
+  return Uint8Array.from(Buffer.concat(chunks));
+}
+
+/**
  * Build a valid RGBA PNG (color type 6, 8-bit) with semi-transparent pixels
  * to exercise PNG decoding and PDF `/SMask` alpha XObject emission.
  */
@@ -2516,6 +2543,66 @@ async function main() {
         parted.memoryBytes < staged.memoryBytes,
         `parted ${parted.memoryBytes} should be below staged ${staged.memoryBytes}`
       );
+    } finally {
+      parted.dispose();
+      staged.dispose();
+    }
+  });
+
+  await test('registerImage: the picture is held once in linear memory (given in parts, not copied per render); clearImages and trap recovery', async () => {
+    const big = buildNoisyRgbPng(1200, 1000);
+    assert.ok(big.length > 3 << 20);
+    const html = '<p>Logo</p><img src="bloodpdf://big" style="width:100%">';
+    const parted = await createEngine(distWasmPath);
+    const staged = await createEngine(distWasmPath);
+    try {
+      assert.equal(typeof parted._e.bloodpdf_image_begin, 'function');
+      // The one-slice path, as with a build without bloodpdf_image_begin.
+      staged._e = { ...staged._e, bloodpdf_image_begin: undefined };
+      assert.equal(parted.registerImage('big', big), 1);
+      assert.equal(staged.registerImage('big', big), 1);
+      const afterRegister = parted.memoryBytes;
+      assert.ok(
+        afterRegister < staged.memoryBytes,
+        `parted ${afterRegister} should be below one-slice ${staged.memoryBytes} after registering`
+      );
+      assert.ok(afterRegister < big.length * 1.5, `registering took ${afterRegister} for ${big.length} bytes`);
+
+      const a = parted.renderDetailed(html);
+      const a2 = parted.renderDetailed(html);
+      const b = staged.renderDetailed(html);
+      const { text } = assertValidPdf(a.pdf, 'registered noisy PNG');
+      assert.deepEqual(a.warnings, []);
+      assert.equal((text.match(/\/Subtype \/Image/g) || []).length, 1);
+      assert.equal(sha256(a.pdf), sha256(a2.pdf), 'same registered image, same PDF each render');
+      assert.equal(sha256(a.pdf), sha256(b.pdf), 'both registration paths give the same PDF');
+      // A render adds its output (which holds the picture once), not a copy of the registered image.
+      const grew = parted.memoryBytes - afterRegister;
+      assert.ok(grew < big.length * 1.5, `render grew linear memory by ${grew} for a ${big.length}-byte picture`);
+
+      // clearImages(): the name no longer resolves, and the freed room serves the next job.
+      const peak = parted.memoryBytes;
+      parted.clearImages();
+      const gone = parted.renderDetailed(html);
+      assert.deepEqual(gone.warnings, ['image "big" is not registered']);
+      assert.ok(!latin1.decode(gone.pdf).includes('/Subtype /Image'));
+      parted.registerImage('big', big);
+      const again = parted.renderDetailed(html);
+      assert.equal(sha256(again.pdf), sha256(a.pdf));
+      assert.ok(parted.memoryBytes <= peak, `re-registering and rendering grew memory: ${parted.memoryBytes} > ${peak}`);
+
+      // A trap re-instantiates the engine and registers the picture again.
+      const trap = () => {
+        throw new WebAssembly.RuntimeError('memory access out of bounds');
+      };
+      parted._e = { ...parted._e, bloodpdf_render: trap, bloodpdf_render_input: trap };
+      assert.throws(
+        () => parted.render(html),
+        (err) => err instanceof BloodPdfError && /recovered cleanly/i.test(err.message)
+      );
+      const recovered = parted.renderDetailed(html);
+      assert.deepEqual(recovered.warnings, []);
+      assert.equal(sha256(recovered.pdf), sha256(a.pdf), 'recovered engine must still have the registered image');
     } finally {
       parted.dispose();
       staged.dispose();

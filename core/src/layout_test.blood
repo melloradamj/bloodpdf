@@ -5399,3 +5399,209 @@ test "layout shrink-to-fit widths count a pseudo-element's box and margins" {
     assert lt_approx(lt_must_id(lo, "a").rect.w, bw, 0.2)
     assert lt_approx(lt_must_id(lo, "c").rect.w, lt_must_id(lo, "d").rect.w, 0.2)
 }
+
+// ============================================================================
+// SVG pictures: natural size and the CSS default sizing algorithm
+// ============================================================================
+
+// An SVG picture data: URI whose root has `attrs` (SVG attribute quotes are ').
+priv fn lt_svg_uri(attrs: str) -> str {
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' $attrs%3E%3Crect x='-500' y='-500' width='1000' height='1000' fill='red'/%3E%3C/svg%3E"
+}
+
+priv fn lt_svg_img_page(body: str) -> str {
+    "<html><head><style>body{margin:0;font-family:Helvetica,sans-serif;font-size:12px}div,p{margin:0}</style></head><body>$body</body></html>"
+}
+
+priv fn lt_rect_is(r: Rect, w: f64, h: f64) -> bool {
+    lt_approx(r.w, w, 0.02) && lt_approx(r.h, h, 0.02)
+}
+
+// The first ClipRect of a box's own draw commands (an SVG picture's viewport), if any.
+priv fn lt_first_clip(lo: LayoutOutput, b: LayoutBox, skip: u64) -> Option<Rect> {
+    if b.extra_id == BOX_EXTRA_NONE { return .None }
+    let n: u64 = 0
+    for c in lo.extras[b.extra_id.to_u64()].svg_commands {
+        if c is DrawCommand.ClipRect { rect, .. } {
+            if n == skip { return .Some(rect) }
+            n += 1
+        }
+    }
+    .None
+}
+
+test "layout img svg picture takes its natural size from the root width and height in any unit" {
+    let b64 = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMCI+PHJlY3Qgd2lkdGg9IjEwMCUiIGhlaWdodD0iMTAwJSIgZmlsbD0icmVkIi8+PC9zdmc+"
+    let a = lt_svg_uri("width='10' height='10'")
+    let b = lt_svg_uri("width='1in' height='0.25in'")
+    let c = lt_svg_uri("width='30' viewBox='0 0 20 10'")
+    let d = lt_svg_uri("width='50%25' height='20' viewBox='0 0 20 10'")
+    let f = lt_svg_uri("width='2em' height='10pt'")
+    let html = lt_svg_img_page("<div><img id=\"a\" src=\"$a\"></div><div><img id=\"b\" src=\"$b\"></div><div><img id=\"c\" src=\"$c\"></div><div><img id=\"d\" src=\"$d\"></div><div><img id=\"e\" src=\"$b64\"></div><div><img id=\"f\" src=\"$f\"></div>")
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    // 10px = 7.5pt (it was drawn 100pt square)
+    assert lt_rect_is(lt_must_id(lo, "a").rect, 7.5, 7.5)
+    assert lt_rect_is(lt_must_id(lo, "b").rect, 72.0, 18.0)
+    // A width and the viewBox's ratio
+    assert lt_rect_is(lt_must_id(lo, "c").rect, 22.5, 11.25)
+    // A percentage is no natural size: the height and the viewBox's ratio
+    assert lt_rect_is(lt_must_id(lo, "d").rect, 30.0, 15.0)
+    assert lt_rect_is(lt_must_id(lo, "e").rect, 7.5, 7.5)
+    // em against the picture's own 16px font
+    assert lt_rect_is(lt_must_id(lo, "f").rect, 24.0, 10.0)
+}
+
+test "layout img svg picture without a natural size fills the line with a ratio, else is 300 x 150" {
+    let g = lt_svg_uri("viewBox='0 0 20 1'")
+    let h = lt_svg_uri("")
+    let i = lt_svg_uri("width='40'")
+    let j = lt_svg_uri("height='20'")
+    let l = lt_svg_uri("width='100%25' height='100%25'")
+    let html = lt_svg_img_page("<div><img id=\"g\" src=\"$g\"></div><div><img id=\"h\" src=\"$h\"></div><div><img id=\"i\" src=\"$i\"></div><div><img id=\"j\" src=\"$j\"></div><div><img id=\"k\" width=\"50\" src=\"$h\"></div><div><img id=\"l\" src=\"$l\"></div>")
+    let lo = lt_run_layout(html, 400.0, 1400.0)
+    assert lt_rect_is(lt_must_id(lo, "g").rect, 400.0, 20.0)
+    assert lt_rect_is(lt_must_id(lo, "h").rect, 225.0, 112.5)
+    assert lt_rect_is(lt_must_id(lo, "i").rect, 30.0, 112.5)
+    assert lt_rect_is(lt_must_id(lo, "j").rect, 225.0, 15.0)
+    assert lt_rect_is(lt_must_id(lo, "k").rect, 37.5, 112.5)
+    assert lt_rect_is(lt_must_id(lo, "l").rect, 225.0, 112.5)
+}
+
+test "layout img svg picture keeps its ratio with width / height attributes, height auto and min / max-width" {
+    let tall = lt_svg_uri("width='10' height='20'")
+    let wide = lt_svg_uri("width='400' height='40'")
+    let sq = lt_svg_uri("width='100' height='100'")
+    let small = lt_svg_uri("width='10' height='5'")
+    let html = lt_svg_img_page("<div><img id=\"m\" width=\"40\" src=\"$tall\"></div><div><img id=\"n\" height=\"40\" src=\"$tall\"></div><div style=\"width:200px\"><img id=\"o\" style=\"max-width:100%;height:auto\" width=\"400\" height=\"40\" src=\"$wide\"></div><div style=\"width:200px\"><img id=\"o2\" style=\"max-width:100%\" src=\"$wide\"></div><div><img id=\"p\" style=\"max-width:50px\" src=\"$sq\"></div><div><img id=\"q\" style=\"min-width:80px\" src=\"$small\"></div><div style=\"width:200px\"><img id=\"r\" style=\"width:100%\" src=\"$small\"></div>")
+    let lo = lt_run_layout(html, 400.0, 1400.0)
+    assert lt_rect_is(lt_must_id(lo, "m").rect, 30.0, 60.0)
+    assert lt_rect_is(lt_must_id(lo, "n").rect, 15.0, 30.0)
+    // height: auto overrides the height attribute (a presentational hint)
+    assert lt_rect_is(lt_must_id(lo, "o").rect, 150.0, 15.0)
+    assert lt_rect_is(lt_must_id(lo, "o2").rect, 150.0, 15.0)
+    assert lt_rect_is(lt_must_id(lo, "p").rect, 37.5, 37.5)
+    assert lt_rect_is(lt_must_id(lo, "q").rect, 60.0, 30.0)
+    assert lt_rect_is(lt_must_id(lo, "r").rect, 150.0, 75.0)
+}
+
+test "layout img svg picture with only a ratio fills a float or an absolute box and adds nothing to shrink-to-fit" {
+    let vb = lt_svg_uri("viewBox='0 0 10 1'")
+    let html = lt_svg_img_page("<div style=\"width:500px\"><img id=\"fl\" style=\"float:left\" src=\"$vb\">x</div><div style=\"clear:both;position:relative;width:500px;height:40px\"><img id=\"ab\" style=\"position:absolute;left:0;top:0\" src=\"$vb\"></div><div style=\"display:inline-block\"><img id=\"ib\" src=\"$vb\"></div>")
+    let lo = lt_run_layout(html, 600.0, 800.0)
+    assert lt_rect_is(lt_must_id(lo, "fl").rect, 375.0, 37.5)
+    assert lt_rect_is(lt_must_id(lo, "ab").rect, 375.0, 37.5)
+    assert lt_must_id(lo, "ib").rect.w < 1.0
+}
+
+test "layout img svg picture object-fit uses its natural ratio and a stretched flex item redraws it" {
+    let wide = lt_svg_uri("width='20' height='10'")
+    let pic = lt_svg_uri("width='40' height='20'")
+    let html = lt_svg_img_page("<div><img id=\"c\" style=\"width:100px;height:100px;object-fit:contain\" src=\"$wide\"></div><div><img id=\"n\" style=\"width:100px;height:100px;object-fit:none\" src=\"$wide\"></div><div style=\"display:flex\"><img id=\"s\" src=\"$pic\"><div style=\"height:30px;width:10px\"></div></div>")
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let c = lt_must_id(lo, "c")
+    let ccr = box_content_rect(c, lo.edge_pool, lo.extras.view_of())
+    assert lt_rect_is(ccr, 75.0, 37.5) && lt_approx(ccr.y - c.rect.y, 18.75, 0.02)
+    let n = lt_must_id(lo, "n")
+    let ncr = box_content_rect(n, lo.edge_pool, lo.extras.view_of())
+    assert lt_rect_is(ncr, 15.0, 7.5) && lt_approx(ncr.x - n.rect.x, 30.0, 0.02)
+    // Stretched to the line's 30px: the picture's viewport is drawn at the new height
+    let s = lt_must_id(lo, "s")
+    assert lt_rect_is(s.rect, 30.0, 22.5)
+    let .Some(vp) = lt_first_clip(lo, s, 0u64) else { assert false; return }
+    assert lt_rect_is(vp, 30.0, 22.5)
+}
+
+test "layout content url svg picture with only a ratio fills the containing block" {
+    let vb = lt_svg_uri("viewBox='0 0 10 1'")
+    let html = "<html><head><style>body{margin:0;font-size:12px}div{margin:0;width:200px}#c::before{content:url(\"$vb\")}</style></head><body><div id=\"c\">x</div></body></html>"
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let svgs: Vec<Rect> = []
+    lt_kind_rects(lo.root, BoxKind.Svg, mut svgs)
+    assert svgs.len() == 1
+    assert lt_rect_is(svgs[0], 150.0, 15.0)
+}
+
+// The sizes of the SVG pictures layout drew for CSS (backgrounds, list markers), in order.
+priv fn lt_svg_picture_sizes(lo: LayoutOutput) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for im in lo.images {
+        if im.format == ImageFormat.Svg {
+            out.push(Rect { x: 0.0, y: 0.0, w: im.svg_w, h: im.svg_h })
+        }
+    }
+    out
+}
+
+test "layout css background svg picture is sized by background-size and the default sizing algorithm" {
+    let a = lt_svg_uri("width='10' height='10'")
+    let b = lt_svg_uri("viewBox='0 0 20 10'")
+    let c = lt_svg_uri("width='40' height='10'")
+    let d = lt_svg_uri("width='40'")
+    let html = lt_svg_img_page("<div style=\"width:200px;height:100px;background:url('$a') no-repeat\"></div><div style=\"width:200px;height:100px;background:url('$b') no-repeat\"></div><div style=\"width:200px;height:100px;background:url('$a') no-repeat;background-size:contain\"></div><div style=\"width:200px;height:100px;background:url('$c') no-repeat;background-size:cover\"></div><div style=\"width:200px;height:100px;background:url('$a') no-repeat;background-size:50px\"></div><div style=\"width:200px;height:40px;background-image:url('$d');background-repeat:no-repeat\"></div>")
+    let lo = lt_run_layout(html, 400.0, 1000.0)
+    let sz = lt_svg_picture_sizes(lo)
+    assert sz.len() == 6
+    assert lt_rect_is(sz[0], 7.5, 7.5)
+    assert lt_rect_is(sz[1], 150.0, 75.0)
+    assert lt_rect_is(sz[2], 75.0, 75.0)
+    assert lt_rect_is(sz[3], 300.0, 75.0)
+    assert lt_rect_is(sz[4], 37.5, 37.5)
+    // A natural width and no ratio: the positioning area's height
+    assert lt_rect_is(sz[5], 30.0, 30.0)
+}
+
+test "paint repeated svg background picture is one tiling pattern clipped to the box" {
+    let a = lt_svg_uri("width='10' height='10'")
+    let html = lt_svg_img_page("<div style=\"width:200px;height:40px;background:url('$a') repeat-x\"></div>")
+    let page = lt_paint_single_page(html, 400.0, 600.0)
+    let patterns: u32 = 0
+    for cmd in page.commands {
+        if cmd is DrawCommand.FillPattern { fill } {
+            patterns += 1u32
+            assert lt_approx(fill.cell_w, 7.5, 0.01) && lt_approx(fill.cell_h, 7.5, 0.01)
+        }
+    }
+    assert patterns == 1u32
+}
+
+test "layout list-style-image svg picture is a marker at its natural size" {
+    let a = lt_svg_uri("width='10' height='10'")
+    let b = lt_svg_uri("viewBox='0 0 20 10'")
+    let html = lt_svg_img_page("<ul style=\"list-style-image:url('$a')\"><li>one</li></ul><ul style=\"list-style-image:url('$b')\"><li>two</li></ul>")
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let sz = lt_svg_picture_sizes(lo)
+    assert sz.len() == 2
+    assert lt_rect_is(sz[0], 7.5, 7.5)
+    // Only a ratio: fitted in the marker's default square (half the font's ascent)
+    assert sz[1].w > 1.0 && lt_approx(sz[1].w, 2.0 * sz[1].h, 0.02)
+}
+
+test "layout nested svg image picture uses the default sizing algorithm and its own viewport" {
+    let vb = lt_svg_uri("viewBox='0 0 20 10'")
+    let nat = lt_svg_uri("width='10' height='10'")
+    let html = lt_svg_img_page("<div><svg id=\"s1\" width=\"200\" height=\"60\"><image href=\"$vb\"/></svg></div><div><svg id=\"s2\" width=\"200\" height=\"60\"><image x=\"20\" width=\"40\" height=\"20\" href=\"$nat\"/></svg></div>")
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // The outer <svg>'s clip, then the picture's viewport (user units): 300 x 150 for a ratio
+    // only (it was the viewBox's 20 x 10)
+    let .Some(v1) = lt_first_clip(lo, lt_must_id(lo, "s1"), 1u64) else { assert false; return }
+    assert lt_rect_is(v1, 300.0, 150.0)
+    let .Some(v2) = lt_first_clip(lo, lt_must_id(lo, "s2"), 1u64) else { assert false; return }
+    assert lt_rect_is(v2, 40.0, 20.0) && lt_approx(v2.x, 20.0, 0.01)
+}
+
+test "layout img svg picture currentColor is black, not the page color" {
+    let cc = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='currentColor'/%3E%3C/svg%3E"
+    let html = lt_svg_img_page("<p style=\"color:#ff0000\"><img id=\"a\" src=\"$cc\"></p>")
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let a = lt_must_id(lo, "a")
+    let fills: u32 = 0
+    for c in lo.extras[a.extra_id.to_u64()].svg_commands {
+        if c is DrawCommand.DrawPath { path } {
+            if path.fill_color is .Some(col) {
+                assert col == Color.black()
+                fills += 1u32
+            }
+        }
+    }
+    assert fills == 1u32
+}

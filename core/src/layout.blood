@@ -189,10 +189,17 @@ priv struct LayoutState {
     fl_origin_sid: u32 = 0
     // Ids of the document's SVG elements, for an <svg> that uses another one's (svg.blood)
     svg_doc_ids: SvgDocIds = SvgDocIds.new()
+    // The natural sizes of the SVG pictures CSS url()s name, by image-cache key
+    svg_naturals: Vec<SvgNaturalEntry> = []
     edge_mru_a: BoxEdges
     edge_mru_a_id: u32
     edge_mru_b: BoxEdges
     edge_mru_b_id: u32
+}
+
+priv struct SvgNaturalEntry {
+    key: str
+    nat: SvgNatural
 }
 
 priv fn edges_eq(a: BoxEdges, b: BoxEdges) -> bool {
@@ -1304,7 +1311,8 @@ priv fn pseudo_content_has_image(ps: ComputedStyle) -> bool {
 // The box of a content picture: an anonymous replaced element at the picture's natural size
 // (CSS Generated Content 3 §2: width / height of the pseudo-element do not scale it), inheriting
 // from the pseudo-element. .None when the picture cannot be loaded (Chrome draws nothing).
-priv fn content_image_box(mut state: LayoutState, mut fonts: FontRegistry, url: str, ps_sid: u32) -> Option<LayoutBox> {
+// `cb_w` is the containing block's width, which a picture with only a ratio fills.
+priv fn content_image_box(mut state: LayoutState, mut fonts: FontRegistry, url: str, ps_sid: u32, cb_w: f64) -> Option<LayoutBox> {
     let (id_opt, svg) = decode_image_url(mut state, url, true)
     let w = 0.0
     let h = 0.0
@@ -1319,12 +1327,20 @@ priv fn content_image_box(mut state: LayoutState, mut fonts: FontRegistry, url: 
             }
         }
     } else if !svg.is_empty() {
-        let isz = svg_markup_intrinsic_size(svg)
-        w = isz.width
-        h = isz.height
+        // The default sizing algorithm (300 x 150 default object size); with only a ratio the
+        // picture fills the containing block's width, like an <img>
+        let (sdom, sroot) = svg_parse_picture(svg)
+        let .Some(r) = sroot else { return .None }
+        let nat = svg_natural_size(sdom, r)
+        let (sw, sh) = if nat.width < 0.0 && nat.height < 0.0 && nat.ratio > 0.0 {
+            (cb_w, cb_w / nat.ratio)
+        } else {
+            svg_default_sizing(nat, -1.0, -1.0, 225.0, 112.5)
+        }
+        w = sw
+        h = sh
         kind = BoxKind.Svg
-        let col = state.styled.pool.styles[ps_sid.to_u64()].color
-        svg_cmds = render_svg_str(svg, Rect { x: 0.0, y: 0.0, w, h }, mut fonts, col)
+        svg_cmds = render_svg_picture_node(sdom, r, Rect { x: 0.0, y: 0.0, w, h }, mut fonts, Color.black(), "", mut state.warnings)
     } else {
         return .None
     }
@@ -1377,7 +1393,7 @@ priv fn push_pseudo_content_atoms(
         }
         if k < n {
             if toks[k] is ContentToken.Image { url } {
-                if content_image_box(mut state, mut fonts, url, ps_sid) is .Some(ib) {
+                if content_image_box(mut state, mut fonts, url, ps_sid, cb_w) is .Some(ib) {
                     let w = ib.rect.w
                     let h = ib.rect.h
                     let ps = state.styled.pool.styles[ps_sid.to_u64()]
@@ -1430,33 +1446,127 @@ priv fn pseudo_content_images_width(mut state: LayoutState, mut fonts: FontRegis
     let w = 0.0
     for t in toks {
         if t is ContentToken.Image { url } {
-            if content_image_box(mut state, mut fonts, url, ps_sid) is .Some(ib) { w = w + ib.rect.w }
+            if content_image_box(mut state, mut fonts, url, ps_sid, 0.0) is .Some(ib) { w = w + ib.rect.w }
         }
     }
     w
 }
 
-priv fn attach_bg_image(mut state: LayoutState, mut b: LayoutBox) -> () {
+priv fn attach_bg_image(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox) -> () {
     let bg_url = state.styled.pool.styles[b.style_id.to_u64()].background_image_url
+    // The background positioning area (the padding box), which an SVG picture's tile size
+    // depends on
+    let bdr = box_border(b, state.edges)
+    let pa_w = std.f64.max(0.0, b.rect.w - bdr.left - bdr.right)
+    let pa_h = std.f64.max(0.0, b.rect.h - bdr.top - bdr.bottom)
     if !bg_url.is_empty() {
         let url = bg_url.clone()
-        if decode_bg_image_url(mut state, url) is .Some(bg_id) {
+        let size = state.styled.pool.styles[b.style_id.to_u64()].background_size
+        if bg_layer_picture(mut state, mut fonts, url, size, pa_w, pa_h) is .Some(bg_id) {
             let eidx = box_extra_ensure(mut b, mut state.extras)
             state.extras[eidx].background_image_id = .Some(bg_id)
         }
     }
     // The pictures of the layers below the first, decoded once per URL (layers and boxes that
-    // use the same picture share it); the id goes into the shared style.
+    // use the same picture share it); the id goes into the shared style. An SVG picture's tile
+    // is sized for the first box with the style.
     let sid = b.style_id.to_u64()
     let n_more = state.styled.pool.styles[sid].bg_more_images.len()
     for k in 0..n_more {
         if state.styled.pool.styles[sid].bg_more_images[k].img_id == 0u32 && !state.styled.pool.styles[sid].bg_more_images[k].url.is_empty() {
             let u = state.styled.pool.styles[sid].bg_more_images[k].url.clone()
-            if decode_bg_image_url(mut state, u) is .Some(id) {
+            let ns = 1u64 + state.styled.pool.styles[sid].bg_more_sizes.len()
+            let si = (k + 1u64) % ns
+            let size = if si == 0u64 { state.styled.pool.styles[sid].background_size } else { state.styled.pool.styles[sid].bg_more_sizes[si - 1u64] }
+            if bg_layer_picture(mut state, mut fonts, u, size, pa_w, pa_h) is .Some(id) {
                 state.styled.pool.styles[sid].bg_more_images[k].img_id = id
             }
         }
     }
+}
+
+// The picture of a background layer: a raster image, or an SVG picture drawn at its tile size
+// (CSS Backgrounds 3 §3.9: background-size with the CSS Images 3 §5.3 default sizing algorithm,
+// the positioning area pa_w x pa_h being the default object size).
+priv fn bg_layer_picture(mut state: LayoutState, mut fonts: FontRegistry, url: str, size: BackgroundSize, pa_w: f64, pa_h: f64) -> Option<u32> {
+    let .Some(nat) = url_picture_natural(mut state, url) else {
+        return decode_bg_image_url(mut state, url)
+    }
+    let (tw, th) = match size.kind {
+        BackgroundSizeKind.Contain => svg_contain_size(nat.ratio, pa_w, pa_h, false)
+        BackgroundSizeKind.Cover => svg_contain_size(nat.ratio, pa_w, pa_h, true)
+        BackgroundSizeKind.Explicit => svg_default_sizing(nat, size.width.resolve_opt(pa_w) ?? -1.0, size.height.resolve_opt(pa_h) ?? -1.0, pa_w, pa_h)
+        BackgroundSizeKind.Auto => svg_default_sizing(nat, -1.0, -1.0, pa_w, pa_h)
+    }
+    svg_picture_image(mut state, mut fonts, url, tw, th)
+}
+
+// The natural size of the SVG picture a url() names, or None when it is not one (a raster image,
+// or nothing). Known pictures are remembered, so each is decoded once for its size.
+priv fn url_picture_natural(mut state: LayoutState, url: str) -> Option<SvgNatural> {
+    if url.is_empty() {
+        return .None
+    }
+    let key = url_image_cache_key(state, url)
+    if state.image_cache.get_view(key).is_some() {
+        return .None
+    }
+    for e in state.svg_naturals {
+        if e.key == key { return .Some(e.nat) }
+    }
+    let (id_opt, svg) = decode_image_url(mut state, url, true)
+    if id_opt.is_some() || svg.is_empty() {
+        return .None
+    }
+    let nat = svg_markup_natural_size(svg)
+    state.svg_naturals.push(SvgNaturalEntry { key: move key, nat })
+    .Some(nat)
+}
+
+priv fn url_image_cache_key(state: LayoutState, url: str) -> str {
+    if dom_data_url_index(url) is .Some(n) {
+        if n < state.dom.data_urls.len() { return image_cache_key(state.dom.data_urls[n]) }
+        return ""
+    }
+    image_src_cache_key(state, url)
+}
+
+// The SVG picture a url() names drawn at w x h pt, as an image of format Svg (its draw commands,
+// DecodedImage.svg_cmds): one per picture and size. Like any picture used as an image, it does
+// not take the page's color (currentColor is black).
+priv fn svg_picture_image(mut state: LayoutState, mut fonts: FontRegistry, url: str, w: f64, h: f64) -> Option<u32> {
+    if w <= 0.01 || h <= 0.01 || w > 1.0e6 || h > 1.0e6 {
+        return .None
+    }
+    let base = url_image_cache_key(state, url)
+    let wr = std.f64.round(w * 1000.0)
+    let hr = std.f64.round(h * 1000.0)
+    let key = "$base\u{1}svg:$wr:$hr"
+    if state.image_cache.get_view(key) is .Some(cached) {
+        return .Some(cached.to_owned())
+    }
+    let (_, svg) = decode_image_url(mut state, url, true)
+    let (sdom, sroot) = svg_parse_picture(svg)
+    let .Some(r) = sroot else { return .None }
+    let cmds = render_svg_picture_node(sdom, r, Rect { x: 0.0, y: 0.0, w, h }, mut fonts, Color.black(), "", mut state.warnings)
+    let id = (state.images.len() + 1u64).to_u32()
+    let needs_writer = commands_need_writer_objects(cmds.view_of())
+    state.images.push(DecodedImage {
+        id
+        format: ImageFormat.Svg
+        width: 0u32
+        height: 0u32
+        bits_per_component: 8u8
+        color_space: ImageColorSpace.DeviceRGB
+        data: []
+        alpha: []
+        svg_cmds: move cmds
+        svg_w: w
+        svg_h: h
+        svg_needs_writer: needs_writer
+    })
+    state.image_cache.insert(move key, id)
+    .Some(id)
 }
 
 priv fn pseudo_box_has_visual(ps: ComputedStyle) -> bool {
@@ -1474,7 +1584,7 @@ priv fn pseudo_box_has_visual(ps: ComputedStyle) -> bool {
         || ps.height.resolve_opt(0.0).is_some()
 }
 
-priv fn build_empty_pseudo_box(mut state: LayoutState, ps_id: u32, avail_w: f64, avail_h: f64, is_block: bool) -> LayoutBox {
+priv fn build_empty_pseudo_box(mut state: LayoutState, mut fonts: FontRegistry, ps_id: u32, avail_w: f64, avail_h: f64, is_block: bool) -> LayoutBox {
     let ps = state.styled.pool.styles[ps_id.to_u64()]
     let pad = resolve_padding(ps, avail_w)
     let border = resolve_border(ps)
@@ -1505,7 +1615,7 @@ priv fn build_empty_pseudo_box(mut state: LayoutState, ps_id: u32, avail_w: f64,
         0u16,
         [],
     )
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -2031,6 +2141,24 @@ priv fn measure_node_intrinsic(
 
     // Replaced <img>
     if tag == "img" {
+        if img_src_svg_natural(state, node_id) is .Some(nat_in) {
+            // An SVG picture: its natural width, or from a height and its ratio, else the 300px
+            // default (the size attributes are in the style, as presentational hints); one with
+            // only a ratio adds nothing (Chrome: it fills what it is given). With a percentage
+            // width or max-width its min-content contribution is 0 (CSS Sizing 3 §5.2.1).
+            let nat = nat_in
+            if s.aspect_ratio > 0.001 { nat.ratio = s.aspect_ratio }
+            let spec_h: f64 = if s.height.kind == LengthKind.Pt { to_content_h(s, s.height.value, pad, border) } else { -1.0 }
+            let w = if spec_h < 0.0 && nat.width < 0.0 && nat.height < 0.0 && nat.ratio > 0.0 {
+                0.0
+            } else {
+                let (sw, _) = svg_default_sizing(nat, -1.0, spec_h, 225.0, 112.5)
+                if s.max_width.kind == LengthKind.Pt { std.f64.min(sw, to_content_w(s, s.max_width.value, pad, border)) } else { sw }
+            }
+            let compressible = s.width.kind == LengthKind.Percent || s.max_width.kind == LengthKind.Percent
+            let outer = w + h_chrome + h_margin
+            return IntrinsicWidths { min_w: if compressible { h_chrome + h_margin } else { outer }, max_w: outer }
+        }
         let w = if parse_attr_length_pt(state.dom, node_id, "width") is .Some(aw) { aw } else { 80.0 }
         let outer = w + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
@@ -2389,6 +2517,84 @@ priv fn resolve_replaced_size(
     (clamp_content_width(s, cw, avail_w, pad, border), clamp_content_height(s, ch, avail_h, pad, border))
 }
 
+// The content size of an <img> showing an SVG picture (CSS 2 §10.3.2, §10.6.2 and §10.4 with
+// CSS Images 3 §5.3): a specified width and / or height (eff_w / eff_h, or a flex item's
+// forced outer width), the rest from the natural size and ratio, else the 300 x 150 default
+// object size; with only a ratio and both sizes auto, the width fills the containing block.
+// min / max-width / -height keep the ratio when a size is auto.
+priv fn svg_img_used_size(
+    s: ComputedStyle,
+    nat_in: SvgNatural,
+    forced_outer_w: Option<f64>,
+    eff_w: Option<f64>,
+    eff_h: Option<f64>,
+    avail_w: f64,
+    avail_h: f64,
+    pad: EdgeValues,
+    border: EdgeValues,
+    margin: EdgeValues,
+) -> (f64, f64) {
+    let nat = nat_in
+    if s.aspect_ratio > 0.001 { nat.ratio = s.aspect_ratio }
+    let r = nat.ratio
+    let spec_w: f64 = if forced_outer_w is .Some(fw) {
+        std.f64.max(0.0, fw - pad.left - pad.right - border.left - border.right)
+    } else {
+        eff_w ?? -1.0
+    }
+    let spec_h: f64 = eff_h ?? -1.0
+    let (w, h) = if spec_w < 0.0 && spec_h < 0.0 && nat.width < 0.0 && nat.height < 0.0 && r > 0.0 {
+        let fill_w = std.f64.max(0.0, avail_w - margin.left - margin.right - pad.left - pad.right - border.left - border.right)
+        (fill_w, fill_w / r)
+    } else {
+        svg_default_sizing(nat, spec_w, spec_h, 225.0, 112.5)
+    }
+    if r > 0.0 && spec_w < 0.0 && spec_h < 0.0 {
+        return replaced_ratio_constraints(s, w, h, avail_w, avail_h, pad, border)
+    }
+    if r > 0.0 && spec_h < 0.0 {
+        let cw = clamp_content_width(s, w, avail_w, pad, border)
+        return (cw, clamp_content_height(s, cw / r, avail_h, pad, border))
+    }
+    if r > 0.0 && spec_w < 0.0 {
+        let ch = clamp_content_height(s, h, avail_h, pad, border)
+        return (clamp_content_width(s, ch * r, avail_w, pad, border), ch)
+    }
+    (clamp_content_width(s, w, avail_w, pad, border), clamp_content_height(s, h, avail_h, pad, border))
+}
+
+// CSS 2 §10.4: the min / max constraint table for a replaced element with a ratio and both
+// width and height auto (w x h its unconstrained size).
+priv fn replaced_ratio_constraints(s: ComputedStyle, w: f64, h: f64, avail_w: f64, avail_h: f64, pad: EdgeValues, border: EdgeValues) -> (f64, f64) {
+    if w <= 0.0 || h <= 0.0 {
+        return (clamp_content_width(s, w, avail_w, pad, border), clamp_content_height(s, h, avail_h, pad, border))
+    }
+    let inf: f64 = 1.0e18
+    let min_w = if s.min_width.resolve_opt(avail_w) is .Some(v) { std.f64.max(0.0, to_content_w(s, v, pad, border)) } else { 0.0 }
+    let min_h = if s.min_height.resolve_opt(avail_h) is .Some(v) { std.f64.max(0.0, to_content_h(s, v, pad, border)) } else { 0.0 }
+    let max_w = std.f64.max(min_w, if s.max_width.resolve_opt(avail_w) is .Some(v) { to_content_w(s, v, pad, border) } else { inf })
+    let max_h = std.f64.max(min_h, if s.max_height.resolve_opt(avail_h) is .Some(v) { to_content_h(s, v, pad, border) } else { inf })
+    let over_w = w > max_w
+    let under_w = w < min_w
+    let over_h = h > max_h
+    let under_h = h < min_h
+    if over_w && over_h {
+        if max_w / w <= max_h / h { return (max_w, std.f64.max(min_h, max_w * h / w)) }
+        return (std.f64.max(min_w, max_h * w / h), max_h)
+    }
+    if under_w && under_h {
+        if min_w / w <= min_h / h { return (std.f64.min(max_w, min_h * w / h), min_h) }
+        return (min_w, std.f64.min(max_h, min_w * h / w))
+    }
+    if under_w && over_h { return (min_w, max_h) }
+    if over_w && under_h { return (max_w, min_h) }
+    if over_w { return (max_w, std.f64.max(max_w * h / w, min_h)) }
+    if under_w { return (min_w, std.f64.min(min_w * h / w, max_h)) }
+    if over_h { return (std.f64.max(max_h * w / h, min_w), max_h) }
+    if under_h { return (std.f64.min(min_h * w / h, max_w), min_h) }
+    (w, h)
+}
+
 priv fn layout_svg_element(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -2523,6 +2729,25 @@ priv fn layout_resolve_image_src(mut state: LayoutState, src_s: u64, src_e: u64)
     (img_id_opt, svg_markup_opt, nat_w, nat_h)
 }
 
+// The natural size of an <img>'s SVG picture (a data: URI or a registered SVG), read from the
+// start of its markup without decoding the whole picture; None for any other src.
+priv fn img_src_svg_natural(state: LayoutState, node_id: u32) -> Option<SvgNatural> {
+    let (src_s, src_e) = state.dom.node_attr_range(node_id, "src")
+    if src_e <= src_s {
+        return .None
+    }
+    let src: view str = state.dom.text_buf[src_s..src_e]
+    if src_e - src_s <= 4096u64 {
+        if state.ext_images.named_svg(src) is .Some(markup) {
+            return .Some(svg_markup_natural_size(markup))
+        }
+    }
+    if data_uri_svg_head(src, 16384u64) is .Some(head) {
+        return .Some(svg_markup_natural_size(head))
+    }
+    .None
+}
+
 // The pictures of the <image> elements of an inline <svg> (SVG 2 §5.7), by node.
 priv fn layout_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut out: Map<u32, SvgImageRef>) {
     if node_id.to_u64() >= state.dom.nodes.len() || depth > 128u32 {
@@ -2550,77 +2775,36 @@ priv fn layout_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut 
     }
 }
 
-priv fn layout_img_element(
-    mut state: LayoutState,
-    mut fonts: FontRegistry,
-    node_id: u32,
-    avail_w: f64,
-    avail_h: f64,
-    inherited_href: str,
-    forced_outer_w: Option<f64>,
-) -> LayoutBox {
-    let sid = state.styled.node_style_id(node_id)
-    let s = state.styled.pool.styles[sid.to_u64()]
-    let pad = resolve_padding(s, avail_w)
-    let border = resolve_border(s)
-    let margin = resolve_margin(s, avail_w)
-
-    let (src_s, src_e) = state.dom.node_attr_range(node_id, "src")
-    let (img_id_opt, svg_markup_opt, nat_w, nat_h) = layout_resolve_image_src(mut state, src_s, src_e)
-
-    let ar = if s.aspect_ratio > 0.001 {
-        s.aspect_ratio
-    } else if nat_h > 0.001 {
-        nat_w / nat_h
-    } else {
-        1.0
-    }
-    let css_w = s.width.resolve_opt(avail_w)
-    let css_h = s.height.resolve_opt(avail_h)
-    let attr_w = parse_attr_length_pt(state.dom, node_id, "width")
-    let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
-
-    let eff_w: Option<f64> = if css_w is .Some(v) { .Some(to_content_w(s, v, pad, border)) } else { attr_w }
-    let eff_h: Option<f64> = if css_h is .Some(v) { .Some(to_content_h(s, v, pad, border)) } else { attr_h }
-    let (cw, ch) = resolve_replaced_size(s, forced_outer_w, eff_w, eff_h, css_h, nat_w, nat_h, ar, avail_w, avail_h, pad, border)
-
-    // Apply CSS object-fit & object-position to compute exact image draw rect inside content area
+// The rect an <img>'s picture is drawn in, relative to the border box: its content box of
+// cw x ch fitted by object-fit and placed by object-position (CSS Images 3 §4.5 / §4.6).
+// none_w x none_h is the picture's size with object-fit: none, nat_ar its natural ratio (0:
+// none, when contain / cover make it fill the box).
+priv fn img_object_rect(s: ComputedStyle, pad: EdgeValues, border: EdgeValues, cw: f64, ch: f64, none_w: f64, none_h: f64, nat_ar: f64) -> Rect {
     let img_x = border.left + pad.left
     let img_y = border.top + pad.top
     let img_w = cw
     let img_h = ch
-    let nat_ar = if nat_h > 0.001 { nat_w / nat_h } else { 1.0 }
     if cw > 0.0 && ch > 0.0 && s.object_fit != ObjectFit.Fill {
-        let box_ar = cw / ch
         match s.object_fit {
             ObjectFit.Contain => {
-                if nat_ar > box_ar {
-                    img_w = cw
-                    img_h = cw / nat_ar
-                } else {
-                    img_h = ch
-                    img_w = ch * nat_ar
-                }
+                let (fw, fh) = svg_contain_size(nat_ar, cw, ch, false)
+                img_w = fw
+                img_h = fh
             }
             ObjectFit.Cover => {
-                if nat_ar > box_ar {
-                    img_h = ch
-                    img_w = ch * nat_ar
-                } else {
-                    img_w = cw
-                    img_h = cw / nat_ar
-                }
+                let (fw, fh) = svg_contain_size(nat_ar, cw, ch, true)
+                img_w = fw
+                img_h = fh
             }
             ObjectFit.None => {
-                img_w = nat_w
-                img_h = nat_h
+                img_w = none_w
+                img_h = none_h
             }
             ObjectFit.ScaleDown => {
-                let fit_w = if nat_ar > box_ar { cw } else { ch * nat_ar }
-                let fit_h = if nat_ar > box_ar { cw / nat_ar } else { ch }
-                if nat_w <= fit_w && nat_h <= fit_h {
-                    img_w = nat_w
-                    img_h = nat_h
+                let (fit_w, fit_h) = svg_contain_size(nat_ar, cw, ch, false)
+                if none_w <= fit_w && none_h <= fit_h {
+                    img_w = none_w
+                    img_h = none_h
                 } else {
                     img_w = fit_w
                     img_h = fit_h
@@ -2641,12 +2825,129 @@ priv fn layout_img_element(
         img_x = img_x + off_x
         img_y = img_y + off_y
     }
+    Rect { x: img_x, y: img_y, w: img_w, h: img_h }
+}
 
+// The draw commands of an <img>'s SVG picture in its draw rect `draw` (from img_object_rect),
+// relative to that rect; a picture larger than the content box (object-fit: cover / none) is
+// clipped to it.
+priv fn svg_img_commands(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    dom: DomTree,
+    root: u32,
+    draw: Rect,
+    pad: EdgeValues,
+    border: EdgeValues,
+    cw: f64,
+    ch: f64,
+) -> Vec<DrawCommand> {
+    // A picture is a document of its own: currentColor is black, not the page's color (Chrome)
+    let pic = render_svg_picture_node(dom, root, Rect { x: 0.0, y: 0.0, w: draw.w, h: draw.h }, mut fonts, Color.black(), "", mut state.warnings)
+    let bx = border.left + pad.left
+    let by = border.top + pad.top
+    let eps: f64 = 0.01
+    if draw.x < bx - eps || draw.y < by - eps || draw.x + draw.w > bx + cw + eps || draw.y + draw.h > by + ch + eps {
+        let out: Vec<DrawCommand> = [DrawCommand.SaveState]
+        out.push(DrawCommand.ClipRect { rect: Rect { x: bx - draw.x, y: by - draw.y, w: cw, h: ch }, radii: CornerRadii.zero() })
+        for c in move pic {
+            out.push(move c)
+        }
+        out.push(DrawCommand.RestoreState)
+        return out
+    }
+    pic
+}
+
+// A flex or grid item <img> with an SVG picture whose height was stretched (align-self:
+// stretch): its picture is drawn again for the new content box, as Chrome does (stretched
+// without a viewBox, fitted by preserveAspectRatio with one).
+priv fn restretch_svg_img(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox, node_id: u32) -> () {
+    if b.kind != BoxKind.Svg || !state.dom.node_tag_is(node_id, "img") || b.extra_id == BOX_EXTRA_NONE {
+        return
+    }
+    let (src_s, src_e) = state.dom.node_attr_range(node_id, "src")
+    let (_, svg_markup_opt, _, _) = layout_resolve_image_src(mut state, src_s, src_e)
+    let .Some(markup) = svg_markup_opt else { return }
+    let (sdom, sroot) = svg_parse_picture(markup)
+    let .Some(r) = sroot else { return }
+    let s = state.styled.pool.styles[b.style_id.to_u64()]
+    let pad = box_padding(b, state.edges)
+    let border = box_border(b, state.edges)
+    let cw = std.f64.max(0.0, b.rect.w - pad.left - pad.right - border.left - border.right)
+    let ch = std.f64.max(0.0, b.rect.h - pad.top - pad.bottom - border.top - border.bottom)
+    let nat = svg_natural_size(sdom, r)
+    let (none_w, none_h) = svg_default_sizing(nat, -1.0, -1.0, cw, ch)
+    let draw = img_object_rect(s, pad, border, cw, ch, none_w, none_h, nat.ratio)
+    let cmds = svg_img_commands(mut state, mut fonts, sdom, r, draw, pad, border, cw, ch)
+    box_set_content_rect(mut b, Rect { x: b.rect.x + draw.x, y: b.rect.y + draw.y, w: draw.w, h: draw.h }, state.edges, mut state.extras)
+    let eidx = box_extra_ensure(mut b, mut state.extras)
+    state.extras[eidx].svg_commands = move cmds
+}
+
+priv fn layout_img_element(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    avail_w: f64,
+    avail_h: f64,
+    inherited_href: str,
+    forced_outer_w: Option<f64>,
+) -> LayoutBox {
+    let sid = state.styled.node_style_id(node_id)
+    let s = state.styled.pool.styles[sid.to_u64()]
+    let pad = resolve_padding(s, avail_w)
+    let border = resolve_border(s)
+    let margin = resolve_margin(s, avail_w)
+
+    let (src_s, src_e) = state.dom.node_attr_range(node_id, "src")
+    let (img_id_opt, svg_markup_opt, raster_w, raster_h) = layout_resolve_image_src(mut state, src_s, src_e)
+    // An SVG picture: parsed once, for its natural size and for drawing
+    let (svg_dom, svg_root): (DomTree, Option<u32>) = if svg_markup_opt is .Some(markup) { svg_parse_picture(markup) } else { (empty_dom_tree(), .None) }
+    let is_svg = svg_markup_opt.is_some()
+    let svg_nat: SvgNatural = if svg_root is .Some(r) { svg_natural_size(svg_dom, r) } else { SvgNatural {} }
+
+    let css_w = s.width.resolve_opt(avail_w)
+    let css_h = s.height.resolve_opt(avail_h)
+    // The width / height attributes are presentational hints, in the cascade (css.blood): a
+    // `height: auto` of the page overrides the attribute, as in Chrome
+    let eff_w: Option<f64> = if css_w is .Some(v) { .Some(to_content_w(s, v, pad, border)) } else { .None }
+    let eff_h: Option<f64> = if css_h is .Some(v) { .Some(to_content_h(s, v, pad, border)) } else { .None }
+    // The size the picture would have with object-fit: none, and its natural ratio (0: none)
+    let none_w = raster_w
+    let none_h = raster_h
+    let nat_ar = if raster_h > 0.001 { raster_w / raster_h } else { 1.0 }
+    let (cw, ch) = if is_svg {
+        let used = svg_img_used_size(s, svg_nat, forced_outer_w, eff_w, eff_h, avail_w, avail_h, pad, border, margin)
+        let (uw, uh) = used
+        let (nw, nh) = svg_default_sizing(svg_nat, -1.0, -1.0, uw, uh)
+        none_w = nw
+        none_h = nh
+        nat_ar = svg_nat.ratio
+        used
+    } else {
+        let ar = if s.aspect_ratio > 0.001 {
+            s.aspect_ratio
+        } else if raster_h > 0.001 {
+            raster_w / raster_h
+        } else {
+            1.0
+        }
+        resolve_replaced_size(s, forced_outer_w, eff_w, eff_h, css_h, raster_w, raster_h, ar, avail_w, avail_h, pad, border)
+    }
+
+    let draw = img_object_rect(s, pad, border, cw, ch, none_w, none_h, nat_ar)
+    let img_x = draw.x
+    let img_y = draw.y
+    let img_w = draw.w
+    let img_h = draw.h
     let svg_cmds: Vec<DrawCommand> = []
     let kind = BoxKind.Image
-    if svg_markup_opt is .Some(markup) {
-        svg_cmds = render_svg_str_noting(markup, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, mut fonts, s.color, mut state.warnings)
+    if is_svg {
         kind = BoxKind.Svg
+        if svg_root is .Some(r) {
+            svg_cmds = svg_img_commands(mut state, mut fonts, svg_dom, r, draw, pad, border, cw, ch)
+        }
     }
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
@@ -2662,7 +2963,7 @@ priv fn layout_img_element(
         state.extras[eidx].svg_commands = move svg_cmds
     }
     attach_node_metadata(mut state, mut b, node_id, inherited_href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -3986,7 +4287,7 @@ priv fn push_inline_pseudo_atoms(
             } else if !txt.is_empty() || ps.display == Display.Inline {
                 push_inline_text_pseudo_atoms(mut atoms, mut fonts, txt, ps, ps_sid, href, state.dom.quirks, avail_w)
             } else if pseudo_box_has_visual(ps) {
-                let pb = build_empty_pseudo_box(mut state, ps_sid, avail_w, avail_h, false)
+                let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, avail_w, avail_h, false)
                 let pbm = box_margin(pb, state.edges)
                 let tw = pb.rect.w + pbm.left + pbm.right
                 let th = pb.rect.h + pbm.top + pbm.bottom
@@ -6502,6 +6803,10 @@ priv fn position_absolute_box(
     let forced_outer_w: Option<f64> = if s.width.resolve_opt(cb_rect.w) is .Some(w) {
         let cw = clamp_content_width(s, to_content_w(s, w, pad, border), cb_rect.w, pad, border)
         .Some(cw + pad.left + pad.right + border.left + border.right)
+    } else if state.dom.node_tag_is(node_id, "img") && !s.margin_left.is_auto() && !s.margin_right.is_auto() {
+        // An absolutely positioned <img> with width auto is sized like an inline one (CSS 2
+        // §10.3.8), not shrink-to-fit or stretched between left and right
+        .None
     } else if !left_len.is_auto() && !right_len.is_auto() {
         let l = left_len.resolve(cb_rect.w)
         let r = right_len.resolve(cb_rect.w)
@@ -6607,7 +6912,7 @@ priv fn build_text_pseudo_box(
     let bh = ch + pad.top + pad.bottom + border.top + border.bottom
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: bw, h: bh }, ps_id, eid, 0u32, 0u16, move lines)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -6810,7 +7115,7 @@ priv fn layout_block_fast_leaf_text(
         let eid = intern_edges_fast(mut state, BoxEdges { margin, padding: pad, border })
         let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: box_w, h: final_ch + v_chrome }, sid, eid, 0u32, 0u16, [])
         attach_node_metadata(mut state, mut b, node_id, href)
-        attach_bg_image(mut state, mut b)
+        attach_bg_image(mut state, mut fonts, mut b)
         return .Some(move b)
     }
     let fm = get_sid_font_metrics(mut state, fonts, sid)
@@ -6847,7 +7152,7 @@ priv fn layout_block_fast_leaf_text(
     let eid = intern_edges_fast(mut state, BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: box_w, h: final_ch + v_chrome }, sid, eid, r_idx, 1u16, [])
     attach_node_metadata(mut state, mut b, node_id, href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     .Some(move b)
 }
 
@@ -6905,7 +7210,7 @@ priv fn layout_block_pseudo_elem(
         } else if !txt.is_empty() || ps_disp == Display.Inline {
             push_inline_text_pseudo_atoms(mut pending_inline, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, href, state.dom.quirks, flow_w)
         } else if has_vis {
-            let pb = build_empty_pseudo_box(mut state, ps_sid, flow_w, child_avail_h, false)
+            let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, flow_w, child_avail_h, false)
             let pbm = box_margin(pb, state.edges)
             let tw = pb.rect.w + pbm.left + pbm.right
             let th = pb.rect.h + pbm.top + pbm.bottom
@@ -6929,7 +7234,7 @@ priv fn layout_block_pseudo_elem(
         cursor_y = cursor_y + ph
     } else if has_vis {
         flush_pseudo_pending_inline(mut state, mut fonts, mut pending_inline, content_x, mut cursor_y, flow_w, parent_sid, active_floats, mut children_boxes)
-        let pb = build_empty_pseudo_box(mut state, ps_sid, flow_w, child_avail_h, true)
+        let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, flow_w, child_avail_h, true)
         let pbm = box_margin(pb, state.edges)
         shift_box_tree(mut state, mut pb, content_x + pbm.left - pb.rect.x, cursor_y + pbm.top - pb.rect.y)
         cursor_y = cursor_y + pbm.top + pb.rect.h + pbm.bottom
@@ -6951,6 +7256,10 @@ priv fn layout_float_box(
     let fl_pad = resolve_padding(fl_s, flow_w)
     let fl_border = resolve_border(fl_s)
     let fl_margin = resolve_margin(fl_s, flow_w)
+    // A floated <img> is sized like an inline one (CSS 2 §10.3.6), not shrink-to-fit
+    if fl_s.width.is_auto() && state.dom.node_tag_is(cid, "img") && !fl_s.margin_left.is_auto() && !fl_s.margin_right.is_auto() {
+        return layout_element(mut state, mut fonts, cid, flow_w, child_avail_h, href, .None)
+    }
     let fl_w = if fl_s.width.resolve_opt(flow_w) is .Some(w) {
         let cfw = clamp_content_width(fl_s, to_content_w(fl_s, w, fl_pad, fl_border), flow_w, fl_pad, fl_border)
         cfw + fl_pad.left + fl_pad.right + fl_border.left + fl_border.right
@@ -8803,7 +9112,7 @@ const LIST_IMAGE_MARKER_GAP: f64 = 5.25
 // The picture a list item's marker is (list-style-image) as (image id, width, height) in pt, or None
 // when it has none, a ::marker `content` replaces it, or the picture cannot be drawn (the marker then
 // falls back to list-style-type, as in Chrome; a `bloodpdf://` name not registered adds a warning).
-priv fn list_marker_image(mut state: LayoutState, sid: u32) -> Option<(u32, f64, f64)> {
+priv fn list_marker_image(mut state: LayoutState, mut fonts: FontRegistry, sid: u32) -> Option<(u32, f64, f64)> {
     let cs = state.styled.pool.styles[sid.to_u64()]
     if cs.list_style_image_url.is_empty() {
         return .None
@@ -8813,6 +9122,17 @@ priv fn list_marker_image(mut state: LayoutState, sid: u32) -> Option<(u32, f64,
         return .None
     }
     let url = cs.list_style_image_url.clone()
+    // An SVG picture: the default sizing algorithm with Blink's default object size for a marker
+    // picture, a square as wide as half the font's ascent
+    if url_picture_natural(mut state, url) is .Some(nat) {
+        let fid = fonts.resolve(cs.font_family, cs.font_weight, cs.font_style)
+        let d = fonts.ascent_pt(fid, cs.font_size) * 0.5
+        let (w, h) = svg_default_sizing(nat, -1.0, -1.0, d, d)
+        if svg_picture_image(mut state, mut fonts, url, w, h) is .Some(id) {
+            return .Some((id, w, h))
+        }
+        return .None
+    }
     if decode_bg_image_url(mut state, url) is .Some(id) {
         for i in 0..state.images.len() {
             if state.images[i].id == id {
@@ -8951,6 +9271,7 @@ priv fn layout_block_place_image_marker(
     // Drawn relative to the content box, from its inline-start edge: mirror about it in RTL
     let x0 = if m_rtl { cr.w - x_start - iw } else { x_start }
     let eidx = box_extra_ensure(mut child_box, mut state.extras)
+    // An SVG picture is drawn in its place when the page is painted (push_picture_draw)
     state.extras[eidx].svg_commands.push(DrawCommand.DrawImage {
         image_id: img_id
         rect: Rect { x: x0, y: baseline - ih, w: iw, h: ih }
@@ -8983,7 +9304,7 @@ priv fn layout_block_apply_list_marker(
     // The ::marker style when a ::marker rule matched (font, color, content), else the item's
     let has_mstyle = cs.marker_sid != 0u32 && cs.marker_sid.to_u64() < state.styled.pool.styles.len()
     let ms = if has_mstyle { state.styled.pool.styles[cs.marker_sid.to_u64()] } else { cs }
-    if list_marker_image(mut state, csid) is .Some((img_id, iw, ih)) {
+    if list_marker_image(mut state, mut fonts, csid) is .Some((img_id, iw, ih)) {
         layout_block_place_image_marker(mut state, mut fonts, mut child_box, cs, inside_reserved, img_id, iw, ih)
         return
     }
@@ -10353,7 +10674,7 @@ priv fn layout_block_step_children(
 
         flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
         state.marker_indent_used = false
-        let marker_img: Option<(u32, f64, f64)> = if cs_disp == Display.ListItem { list_marker_image(mut state, csid) } else { .None }
+        let marker_img: Option<(u32, f64, f64)> = if cs_disp == Display.ListItem { list_marker_image(mut state, mut fonts, csid) } else { .None }
         // Kept through the item's leading blocks: the picture stands on the first line inside the item
         if marker_img is .Some((_, _, ih)) {
             state.pending_marker_ascent = std.f64.max(state.pending_marker_ascent, ih)
@@ -10741,7 +11062,7 @@ priv fn build_final_container_box(
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(kind, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, eid, 0u32, 0u16, move children_boxes)
     attach_node_metadata(mut state, mut b, node_id, href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -11467,7 +11788,9 @@ priv fn layout_flex_box_impl(
                         let bb = box_border(b, state.edges)
                         bp.top + bp.bottom + bb.top + bb.bottom
                     }
+                    let h0 = b.rect.h
                     stretch_box_height(mut state, mut b, std.f64.max(floor_h, stretch_h))
+                    if b.kind == BoxKind.Svg && std.f64.abs(b.rect.h - h0) > 0.001 { restretch_svg_img(mut state, mut fonts, mut b, it.node_id) }
                 }
                 let cross_off = if !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
                     std.f64.max(bm.top, max_baseline - flex_first_baseline_offset(b, state.runs))
@@ -12606,7 +12929,9 @@ priv fn layout_grid_box_impl(
             // when its automatic minimum size is content-based (an item in
             // fixed-size rows shrinks to them and its content overflows).
             let floor_h = if row_items[i].minimum > 0.0 { b.rect.h } else { 0.0 }
+            let h0 = b.rect.h
             stretch_box_height(mut state, mut b, std.f64.max(floor_h, span_h - bm.top - bm.bottom))
+            if b.kind == BoxKind.Svg && std.f64.abs(b.rect.h - h0) > 0.001 { restretch_svg_img(mut state, mut fonts, mut b, p.node_id) }
         }
         let y_off = match eff_align {
             AlignItems.FlexEnd => span_h - b.rect.h - bm.bottom
@@ -13442,7 +13767,7 @@ priv fn layout_table_box_impl(
     })
     let b = make_layout_box(BoxKind.Table, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, tbl_sid, tbl_eid, 0u32, 0u16, move section_boxes)
     attach_node_metadata(mut state, mut b, node_id, href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 

@@ -3747,7 +3747,7 @@ pub fn PageStreamEncoder.encode_overlay_stream(
     }
 }
 
-priv fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
+pub fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
     for i in 0..cmds.len() {
         match cmds[i] {
             DrawCommand.BeginOpacityGroup { .. }
@@ -4805,6 +4805,7 @@ priv fn sw_reserve_exact(mut sw: StreamingPdfWriter, add: u64) -> () {
 priv fn sw_images_out_bytes(images: [DecodedImage], named: [NamedImageEntry]) -> u64 {
     let n: u64 = 0
     for img in images {
+        if img.format == ImageFormat.Svg { continue }
         // Flate data is written as it is; raw pixels compressed at write time take at most
         // their size plus 5 bytes per 64 000-byte stored block.
         let c = if registered_image_slot(named, img) is .Some(k) {
@@ -4850,6 +4851,11 @@ priv fn sw_emit_fonts_and_images(
         sw_reserve_exact(mut sw, sw_images_out_bytes(images.view_of(), named) + extra_out)
     }
     for img in mut images {
+        // An SVG picture is drawn as vectors where it is used (DecodedImage.svg_cmds)
+        if img.format == ImageFormat.Svg {
+            img.svg_cmds = []
+            continue
+        }
         let obj_id = if registered_image_slot(named, img) is .Some(k) {
             sw_emit_image_xobject(mut sw, named[k].image)
         } else {

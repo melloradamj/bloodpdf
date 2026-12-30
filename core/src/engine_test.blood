@@ -3285,3 +3285,23 @@ test "engine streamed table rows match tr:last-child only at the table's end" {
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "1 0 0 rg") == 1u32
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0 1 0 rg") == 1u32
 }
+
+// An inset / outset / groove / ridge border's two shades meet at 45 degrees at the corners (a
+// five-point clip), not along one diagonal of the whole box, which changed a long top border's
+// colour part-way along (every <fieldset> has a groove border).
+test "engine bevelled border halves meet at the corners" {
+    let html = "<html><body style=\"margin:0\"><div style=\"width:400pt;height:20pt;border:4px groove #888\"></div></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let txt = std.text.from_utf8_lossy(res.pdf_bytes.view_of())
+    let five: u32 = 0u32
+    let three: u32 = 0u32
+    for line in txt.split("\n") {
+        if line.ends_with(" h W n") && line.contains(" m ") {
+            let n = std.text.count(line, " l ")
+            if n == 4u64 { five += 1u32 } else if n == 2u64 { three += 1u32 }
+        }
+    }
+    assert five >= 2u32 && three == 0u32
+}

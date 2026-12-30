@@ -1490,6 +1490,35 @@ test "engine conic gradients are drawn and two-position repeating stops keep the
     assert engine_test_count_ascii(b, "/FunctionType 4") >= 3u32
 }
 
+// Chrome draws a gradient background at its background-size, from its background-position, and
+// repeats it like a picture: 20px cells on a 400x100px box are 20 x 5 tiles. bloodpdf makes one
+// shading for the tile and draws it in every tile (each clip reaching 0.75pt into the next tile,
+// so viewers show no seams); `no-repeat center` is one tile in the middle.
+test "engine gradient backgrounds follow background-size, -position and -repeat like Chrome" {
+    let html = """
+    <!doctype html><html><head><style>body { margin: 0; } div { width: 300pt; height: 75pt; }</style></head><body>
+      <div style="background-image: linear-gradient(90deg, #000 50%, transparent 50%); background-size: 20px 20px"></div>
+      <div style="background: radial-gradient(circle, #36c 30%, transparent 31%) 5px 7px / 24px 24px"></div>
+      <div style="background: linear-gradient(#fc0, #f60) no-repeat center / 50% 60px"></div>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.margin_left = 0.0
+    opts.margin_top = 0.0
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    // 15pt cells: 19 x 4 of the 20 x 5 tiles have a next tile right and below
+    assert engine_test_count_ascii(b, " cm 0 -0.75 15.75 15.75 re W n") == 76u32
+    assert engine_test_count_ascii(b, " cm 0 0 15 15 re W n") == 1u32
+    // 18pt cells from (3.75pt, 5.25pt): columns from -14.25pt (18 of them), rows from -12.75pt (5)
+    assert engine_test_count_ascii(b, " cm 0 -0.75 18.75 18.75 re W n") == 68u32
+    assert engine_test_bytes_contains_ascii(b, "q 1 0 0 1 -14.25 ")
+    // one 150 x 45pt tile, 75pt from the left
+    assert engine_test_count_ascii(b, " cm 0 0 150 45 re W n") == 1u32
+    assert engine_test_bytes_contains_ascii(b, "q 1 0 0 1 75 ")
+}
+
 test "engine margin box text with arabic uses the family's fallback font without missing glyph warnings" {
     let fonts = FontRegistry.new()
     let imgs = ImageCache.new()

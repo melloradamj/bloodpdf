@@ -6432,6 +6432,25 @@ pub fn css_anonymous_box_style(parent: ComputedStyle, display: Display) -> Compu
     s
 }
 
+// The elements whose UA margins Chromium writes in quirky `__qem` units (html.css).
+priv fn css_tag_has_quirky_margins(tag: str) -> bool {
+    packed_str_idx(";p;h1;h2;h3;h4;h5;h6;ul;ol;dl;menu;dir;blockquote;pre;listing;xmp;plaintext;", tag) >= 0
+}
+
+// Whether the declaration that sets margin-top (by margin, margin-top, margin-block or
+// margin-block-start) is the UA stylesheet's, in cascade-sorted `matched` (the last one wins).
+priv fn css_margin_top_from_ua(matched: [CssMatchedDecl]) -> bool {
+    let i = matched.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let p = matched[i].property
+        if p == "margin" || p == "margin-top" || p == "margin-block" || p == "margin-block-start" {
+            return matched[i].priority_tier == 0u8
+        }
+    }
+    false
+}
+
 priv fn css_push_rule_decls(mut out: Vec<CssMatchedDecl>, rule: CssCompiledRule) {
     let sp = rule.sel.specificity
     for di in 0..rule.declarations.len() {
@@ -7509,6 +7528,9 @@ priv fn css_compute_single_element(
 
     let computed = base
     let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+    if tree.quirks && css_tag_has_quirky_margins(tree.node_tag(node_id)) {
+        computed.margin_top_quirk = css_margin_top_from_ua(matched_main.view_of())
+    }
     css_apply_legacy_block_align(mut computed, parent_style)
     // Chromium StyleAdjuster: tables never take the -webkit-* text-align values (<center>,
     // align=center around a table), they reset to start.

@@ -1196,6 +1196,20 @@ pub struct RadialGradient {
     pub ry_off: f64 = 0.0
 }
 
+// Tiles of one gradient background layer (CSS Backgrounds 3 §3.6-3.9): tile (i, j) is the
+// rect (x0 + i * w, y0 + j * h, w, h) for i < nx, j < ny. Exactly one of the gradients is set.
+pub struct GradientTiles {
+    pub x0: f64
+    pub y0: f64
+    pub w: f64
+    pub h: f64
+    pub nx: u32
+    pub ny: u32
+    pub linear: Option<LinearGradient> = .None
+    pub radial: Option<RadialGradient> = .None
+    pub conic: Option<ConicGradient> = .None
+}
+
 // CSS conic-gradient(): angles clockwise from the top; stop offsets are fractions of a turn.
 pub struct ConicGradient {
     pub from_deg: f64 = 0.0
@@ -1544,6 +1558,10 @@ pub struct ComputedStyle {
     pub background_position: BackgroundPosition
     pub background_repeat: BackgroundRepeat
     pub vertical_align_offset: Length
+    // Quirks mode: margin-top is the UA stylesheet's quirky margin (Chromium html.css `__qem`:
+    // p, h1-h6, ul, ol, dl, menu, dir, blockquote, pre, listing, xmp, plaintext), which Blink
+    // drops where it collapses into the start of the body or a table cell.
+    pub margin_top_quirk: bool = false
     pub text_indent_pct: f64
     // display: contents (with display Inline): the element makes no box of its own; the layout's
     // DOM fixup lays its children out in its place (contents_fixup_dom)
@@ -2116,6 +2134,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !len_eq(a.background_position.y, b.background_position.y)
         || a.background_repeat != b.background_repeat
         || !len_eq(a.vertical_align_offset, b.vertical_align_offset)
+        || a.margin_top_quirk != b.margin_top_quirk
     {
         return false
     }
@@ -2632,6 +2651,9 @@ pub enum DrawCommand {
     FillLinearGradient { rect: Rect, radii: CornerRadii, gradient: LinearGradient }
     FillRadialGradient { rect: Rect, radii: CornerRadii, gradient: RadialGradient }
     FillConicGradient { rect: Rect, radii: CornerRadii, gradient: ConicGradient }
+    // A gradient background with a background-size / -position: the same gradient tile drawn
+    // nx * ny times, inside the painting area `clip` (with its corner radii).
+    FillGradientTiles { clip: Rect, radii: CornerRadii, tiles: GradientTiles }
     DrawLine { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: BorderStyle }
     DrawTextDecoration { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: TextDecorationStyle }
     DrawPath { path: VectorPath }

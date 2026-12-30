@@ -1130,7 +1130,9 @@ priv fn emit_gradient_alpha_gs(
     } else {
         let alpha_fn_id = emit_gradient_function(mut w, stops, true)
         let gsh_id = emit_shading_dict_obj(mut w, sh_type, true, coords, alpha_fn_id)
-        .Some(emit_smask_gs_for_gray_shading(mut w, mut tr, gsh_id, x0, y0, x1, y1))
+        // 1pt past the box (the fill is clipped to it anyway): a tiled gradient's clip reaches a
+        // little into the next tile, and the mask must not cut it off there.
+        .Some(emit_smask_gs_for_gray_shading(mut w, mut tr, gsh_id, x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0))
     }
 }
 
@@ -1759,6 +1761,93 @@ priv fn push_radial_scale_cm(mut s: std.bytes.Bytes, res: RadialShadingResult) -
         push_num(mut s, res.cy_pdf * (1.0 - res.sy))
         s.push_str(" cm\n")
     }
+}
+
+// A tiled gradient background: one shading (and alpha mask) made for a tile at the origin, then
+// drawn in every tile by a translation, inside the painting area. The soft mask is set after the
+// translation, so it moves with the tile.
+priv fn emit_gradient_tiles(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    mut s: std.bytes.Bytes,
+    mut st: PdfStreamState,
+    clip: Rect,
+    radii: CornerRadii,
+    tiles: GradientTiles,
+    page_h: f64,
+) -> () {
+    if tiles.w <= 0.0 || tiles.h <= 0.0 || tiles.nx == 0u32 || tiles.ny == 0u32 {
+        return
+    }
+    // Tile space: top-down rect at (0, 0) on a "page" one tile high, so its PDF origin is the
+    // tile's bottom-left corner.
+    let local = Rect { x: 0.0, y: 0.0, w: tiles.w, h: tiles.h }
+    let sh: Option<u32> = .None
+    let gs: Option<u32> = .None
+    let radial_res: Option<RadialShadingResult> = .None
+    if tiles.linear is .Some(lg) {
+        if emit_linear_gradient_shading(mut w, mut tr, local, tiles.h, lg) is .Some(r) {
+            sh = .Some(r.sh_idx)
+            gs = r.gs_idx
+        }
+    } else if tiles.radial is .Some(rg) {
+        if emit_radial_gradient_shading(mut w, mut tr, local, tiles.h, rg) is .Some(r) {
+            sh = .Some(r.sh_idx)
+            gs = r.gs_idx
+            radial_res = .Some(r)
+        }
+    } else if tiles.conic is .Some(cg) {
+        if emit_conic_gradient_shading(mut w, mut tr, local, tiles.h, cg) is .Some(r) {
+            sh = .Some(r.sh_idx)
+            gs = r.gs_idx
+        }
+    }
+    let .Some(sh_idx) = sh else { return }
+    // Each tile's clip reaches 0.75pt into the next tile (drawn after it, so painted over): an
+    // anti-aliased viewer then shows no seam between tiles. Only for stops that are opaque or
+    // fully transparent, where painting the overlap twice changes nothing.
+    let stops: [GradientStop] = if tiles.linear is .Some(lg) {
+        lg.stops.view_of()
+    } else if tiles.radial is .Some(rg) {
+        rg.stops.view_of()
+    } else if tiles.conic is .Some(cg) {
+        cg.stops.view_of()
+    } else {
+        []
+    }
+    let overlap_ok = for gs_stop in stops {
+        if gs_stop.color.a != 0u8 && gs_stop.color.a != 255u8 { break false }
+    } else { true }
+    let seam: f64 = if overlap_ok { 0.75 } else { 0.0 }
+    end_text_if_open(mut st, mut s)
+    s.push_str("q\n")
+    push_rounded_rect_path(mut s, clip, radii, page_h)
+    s.push_str("W n\n")
+    for j in 0u32..tiles.ny {
+        let ty = tiles.y0 + j.to_f64() * tiles.h
+        let ext_y = if j + 1u32 < tiles.ny { seam } else { 0.0 }
+        for i in 0u32..tiles.nx {
+            let tx = tiles.x0 + i.to_f64() * tiles.w
+            let ext_x = if i + 1u32 < tiles.nx { seam } else { 0.0 }
+            s.push_str("q 1 0 0 1 ")
+            push_num(mut s, tx)
+            s.push_byte(32u8)
+            push_num(mut s, page_h - ty - tiles.h)
+            s.push_str(" cm 0 ")
+            push_num(mut s, 0.0 - ext_y)
+            s.push_byte(32u8)
+            push_num(mut s, tiles.w + ext_x)
+            s.push_byte(32u8)
+            push_num(mut s, tiles.h + ext_y)
+            s.push_str(" re W n\n")
+            if radial_res is .Some(rr) {
+                push_radial_scale_cm(mut s, rr)
+            }
+            push_gs_opt(mut s, gs)
+            push_sh_end(mut s, sh_idx)
+        }
+    }
+    s.push_str("Q\n")
 }
 
 @derive(Copy)
@@ -3010,6 +3099,11 @@ priv fn emit_draw_commands_range(
                     }
                 }
             }
+            DrawCommand.FillGradientTiles { clip, radii, tiles } => {
+                if clip.w > 0.0 && clip.h > 0.0 {
+                    emit_gradient_tiles(mut w, mut tr, mut s, mut st, clip, radii, tiles, page_h)
+                }
+            }
             DrawCommand.DrawTextDecoration { x1, y1, x2, y2, color, width, style } => {
                 end_text_if_open(mut st, mut s)
                 emit_text_decoration(mut w, mut tr, mut s, x1, y1, x2, y2, color, width, style, page_h)
@@ -3538,7 +3632,8 @@ priv fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
             DrawCommand.BeginOpacityGroup { .. }
             | DrawCommand.FillLinearGradient { .. }
             | DrawCommand.FillRadialGradient { .. }
-            | DrawCommand.FillConicGradient { .. } => return true
+            | DrawCommand.FillConicGradient { .. }
+            | DrawCommand.FillGradientTiles { .. } => return true
             DrawCommand.DrawPath { path } => {
                 if path.fill_gradient.is_some() || path.fill_radial_gradient.is_some() {
                     return true

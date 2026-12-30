@@ -6846,6 +6846,22 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
     // CSS-wide cascade keywords: inherit / initial / unset (CSS Cascading 3 §7.3)
     if v_lower == "inherit" || v_lower == "initial" || v_lower == "unset" {
         let is_inh = v_lower == "inherit" || (v_lower == "unset" && css_prop_is_inherited(prop))
+        if prop == "font" {
+            // the font shorthand's longhands (`font: inherit` is common on form controls)
+            let inh = v_lower != "initial"
+            let src = if inh { parent } else { ComputedStyle.default() }
+            style.font_family = src.font_family.clone()
+            style.font_size = src.font_size
+            style.font_size_kw = src.font_size_kw
+            style.font_size_kw_mult = src.font_size_kw_mult
+            style.font_weight = src.font_weight
+            style.font_style = src.font_style
+            style.font_variant = src.font_variant
+            style.line_height = src.line_height
+            style.line_height_is_mult = src.line_height_is_mult
+            style.line_height_is_normal = src.line_height_is_normal
+            return
+        }
         if is_inh || prop != "flex" || v_lower == "unset" {
             if css_copy_single_prop(mut style, parent, is_inh, prop) { return }
         }

@@ -3177,3 +3177,20 @@ test "css: text-decoration inherit takes the parent's lines" {
     assert !css_test_sty(st, tree, "c").text_underline
     assert !css_test_sty(st, tree, "d").text_underline
 }
+
+// `font: inherit` (form control resets) sets all the font longhands from the parent.
+test "font shorthand inherit and initial" {
+    let html = """
+        <html><body style="font: italic bold 18px/30px Georgia">
+            <textarea id="t" style="font: inherit"></textarea><button id="b" style="font: initial"></button>
+        </body></html>
+    """
+    let dom = parse_html(html)
+    let st = compute_styles(dom, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let t = css_test_sty(st, dom, "t")
+    assert t.font_family.len() == 1u64 && t.font_family[0] == "Georgia"
+    assert css_test_approx(t.font_size, 13.5) && t.font_weight == 700u16 && t.font_style == FontStyle.Italic
+    assert !t.line_height_is_normal
+    let b = css_test_sty(st, dom, "b")
+    assert b.font_weight == 400u16 && b.font_style == FontStyle.Normal && b.line_height_is_normal
+}

@@ -3016,15 +3016,19 @@ test "an svg element the engine does not draw gives a warning; title, desc, meta
     let ok = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><title>t</title><desc>d</desc><metadata>m</metadata><defs><linearGradient id=\"g\"><stop offset=\"0\"/></linearGradient></defs><style>.a{fill:red}</style><g><rect class=\"a\" width=\"5\" height=\"5\"/><text x=\"1\" y=\"9\">a<tspan>b</tspan></text></g></svg>")
     assert ok.is_empty()
     // mask, marker, textPath, switch and drop-shadow / colour-matrix filters are drawn (svg_test)
-    let ws = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><mask id=\"m\"><rect width=\"5\" height=\"5\" fill=\"#fff\"/></mask><mask id=\"m2\"/><filter id=\"f\"><feGaussianBlur stdDeviation=\"2\"/></filter><filter id=\"f2\"><feTurbulence/></filter><rect width=\"9\" height=\"9\" mask=\"url(#m)\" filter=\"url(#f)\"/><text><textPath href=\"#p\">x</textPath></text><foreignObject width=\"5\" height=\"5\"></foreignObject></svg>")
+    let ws = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><mask id=\"m\"><rect width=\"5\" height=\"5\" fill=\"#fff\"/></mask><mask id=\"m2\"/><filter id=\"f\"><feGaussianBlur stdDeviation=\"2\"/></filter><filter id=\"f2\"><feTurbulence/></filter><rect width=\"9\" height=\"9\" mask=\"url(#m)\" filter=\"url(#f)\"/><text><textPath href=\"#p\">x</textPath></text><g transform=\"scale(2)\"><foreignObject width=\"5\" height=\"5\"></foreignObject></g></svg>")
     assert !engine_test_has_warning(ws.view_of(), "unsupported SVG element: mask")
     assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: filter")
     assert !engine_test_has_warning(ws.view_of(), "unsupported SVG element: feGaussianBlur")
     assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: feTurbulence")
     assert !engine_test_has_warning(ws.view_of(), "unsupported SVG element: textPath")
     assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: foreignObject")
+    // A foreignObject's HTML is laid out (layout_test) unless scaled, or overflowing the box it
+    // is clipped to
     let fo = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><foreignObject width=\"5\" height=\"5\"><div>x</div></foreignObject></svg>")
     assert fo.len() == 1u64
+    let fo_ok = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><foreignObject width=\"5\" height=\"5\" style=\"overflow:visible\"><div>x</div></foreignObject></svg>")
+    assert fo_ok.is_empty()
     // Once per element name
     let n = for i in 0..ws.len() {
         if ws[i] == "unsupported SVG element: filter" {

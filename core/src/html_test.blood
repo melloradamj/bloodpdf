@@ -945,3 +945,25 @@ test "html dom_outer_html parses back to the same subtree" {
     }
     assert dom_outer_html(tree3, tf3, 4096u64) == ""
 }
+
+test "html parser: a foreignObject's content is HTML, scoped by it" {
+    // It was parsed as SVG (is_svg, tags kept as written), so the layout could not draw it
+    let dom = parse_html("<p>a<svg><foreignObject width=\"10\" height=\"10\"><div><p>in</p></div></span></foreignObject><rect/></svg>b</p>")
+    let div_id: u32 = DOM_NONE
+    let rect_id: u32 = DOM_NONE
+    let inner_p: u32 = DOM_NONE
+    for i in 0..dom.nodes.len() {
+        if dom.nodes[i].kind != NodeKind.Element { continue }
+        let t = dom.node_tag(i.to_u32())
+        if t == "div" { div_id = i.to_u32() }
+        if t == "rect" { rect_id = i.to_u32() }
+        if t == "p" && i > 1 { inner_p = i.to_u32() }
+    }
+    assert div_id != DOM_NONE && !dom.nodes[div_id.to_u64()].is_svg
+    assert dom.node_tag(dom.nodes[div_id.to_u64()].parent) == "foreignObject"
+    // The inner <p> did not close the outer one across the svg, nor did the stray </span>
+    assert inner_p != DOM_NONE && dom.nodes[inner_p.to_u64()].parent == div_id
+    // Back to SVG after </foreignObject>
+    assert rect_id != DOM_NONE && dom.nodes[rect_id.to_u64()].is_svg
+    assert dom.node_tag(dom.nodes[rect_id.to_u64()].parent) == "svg"
+}

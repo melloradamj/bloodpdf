@@ -2706,14 +2706,61 @@ priv fn layout_svg_element(
     let box_h = ch + pad.top + pad.bottom + border.top + border.bottom
     resolve_replaced_auto_margins(s, avail_w, box_w, forced_outer_w, block_cb_is_rtl(state, node_id, s), mut margin)
 
+    let fo_boxes = layout_svg_foreign_objects(mut state, mut fonts, node_id, target, pad.left + border.left, pad.top + border.top, inherited_href)
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
-    let b = make_layout_box(BoxKind.Svg, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, eid, 0u32, 0u16, [])
+    let b = make_layout_box(BoxKind.Svg, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, eid, 0u32, 0u16, move fo_boxes)
     if !cmds.is_empty() {
         let eidx = box_extra_ensure(mut b, mut state.extras)
         state.extras[eidx].svg_commands = move cmds
     }
     attach_node_metadata(mut state, mut b, node_id, inherited_href)
     b
+}
+
+// The HTML of an inline <svg>'s foreignObjects (SVG 2 §23.1), laid out as a block of the
+// foreignObject's width at its place in the svg (ox, oy: the svg's content box in its border
+// box), as children of the svg's box. One the layout cannot place like Chrome (scaled, turned,
+// under a clip path, mask, filter or opacity, or overflowing its box, which Chrome clips) is
+// left out with a warning, so the page can be drawn another way.
+priv fn layout_svg_foreign_objects(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    target: Rect,
+    ox: f64,
+    oy: f64,
+    inherited_href: str,
+) -> Vec<LayoutBox> {
+    let out: Vec<LayoutBox> = []
+    let fos = svg_foreign_objects(state.dom, node_id, target, state.styled.node_style.view_of(), state.styled.pool.styles.view_of())
+    for fo in fos {
+        if fo.w <= 0.0 || fo.h <= 0.0 {
+            continue
+        }
+        let placed = false
+        if fo.ok {
+            let boxes: Vec<LayoutBox> = []
+            layout_block_push_into(mut state, mut fonts, fo.node_id, fo.w, fo.h, inherited_href, .Some(fo.w), [], mut boxes)
+            let fits = !fo.clips || for fb in boxes.view_of() {
+                if fb.rect.h > fo.h + 0.5 || fb.rect.w > fo.w + 0.5 { break false }
+            } else {
+                true
+            }
+            if fits {
+                for fb in move boxes {
+                    shift_box_tree(mut state, mut fb, ox + fo.x, oy + fo.y)
+                    out.push(move fb)
+                }
+                placed = true
+            }
+        }
+        if !placed {
+            let msg = "unsupported SVG element: foreignObject"
+            let seen = for w in state.warnings.view_of() { if w == msg { break true } } else { false }
+            if !seen { state.warnings.push(msg) }
+        }
+    }
+    out
 }
 
 // The picture of a src / href (DOM text src_s..src_e): a data: URI or a registered

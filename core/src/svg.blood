@@ -938,7 +938,9 @@ const SVG_KNOWN_ELEMENTS: str = ";svg;g;a;defs;use;symbol;path;rect;circle;ellip
 // Warns once per document ("unsupported SVG element: <name>") for each element under node_id
 // that is not drawn (mask, filter, marker, foreignObject, ...), so a caller can render the page
 // another way. In a standalone SVG picture (`standalone`) <style> is not applied either.
-priv fn svg_note_unsupported(dom: DomTree, node_id: u32, depth: u32, standalone: bool, mut warnings: Vec<str>) {
+// `fo_ok`: a foreignObject here is laid out by the layout (layout_svg_foreign_objects), which
+// warns about one it cannot place; one in a picture, a resource or a borrowed symbol warns here.
+priv fn svg_note_unsupported(dom: DomTree, node_id: u32, depth: u32, standalone: bool, fo_ok: bool, mut warnings: Vec<str>) {
     if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
         return
     }
@@ -955,7 +957,7 @@ priv fn svg_note_unsupported(dom: DomTree, node_id: u32, depth: u32, standalone:
     if lower == "switch" {
         // Only the child the switch draws
         if svg_switch_child(dom, node_id) is .Some(cid) {
-            svg_note_unsupported(dom, cid, depth + 1, standalone, mut warnings)
+            svg_note_unsupported(dom, cid, depth + 1, standalone, fo_ok, mut warnings)
         }
         return
     }
@@ -973,16 +975,19 @@ priv fn svg_note_unsupported(dom: DomTree, node_id: u32, depth: u32, standalone:
     if filtered_picture {
         svg_note_msg("unsupported SVG element: filter", mut warnings)
     }
-    if !packed_str_has(SVG_KNOWN_ELEMENTS, lower) || !filter_ok || (standalone && lower == "style") {
+    let fo_drawn = lower == "foreignobject" && fo_ok && !standalone
+    if (!packed_str_has(SVG_KNOWN_ELEMENTS, lower) && !fo_drawn) || !filter_ok || (standalone && lower == "style") {
         svg_note_msg("unsupported SVG element: $tag", mut warnings)
     }
     // A foreignObject holds HTML: its one warning is enough
     if lower == "foreignobject" {
         return
     }
+    // The content of resources (symbols, markers, patterns, masks) is drawn where it is used
+    let child_fo_ok = fo_ok && !packed_str_has(SVG_NOT_RENDERED, lower)
     let cid = n.first_child
     while cid != DOM_NONE {
-        svg_note_unsupported(dom, cid, depth + 1, standalone, mut warnings)
+        svg_note_unsupported(dom, cid, depth + 1, standalone, child_fo_ok, mut warnings)
         cid = dom.nodes[cid.to_u64()].next_sibling
     }
 }
@@ -4094,24 +4099,135 @@ pub fn render_svg_picture_node(
     svg_render_root(dom, svg_node_id, target, mut reg, inherited_color, no_ids.view_of(), no_styles.view_of(), mut doc_ids, Map.new<u32, SvgImageRef>(), mut warnings, true, par)
 }
 
-priv fn svg_render_root(
-    dom: DomTree,
-    svg_node_id: u32,
-    target: Rect,
-    mut reg: FontRegistry,
-    inherited_color: Color,
-    node_style: [u32],
-    styles: [ComputedStyle],
-    mut doc_ids: SvgDocIds,
-    move images: Map<u32, SvgImageRef>,
-    mut warnings: Vec<str>,
-    picture: bool,
-    par_override: str,
-) -> Vec<DrawCommand> {
-    let cmds: Vec<DrawCommand> = []
-    if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 {
-        return cmds
+// A foreignObject of an inline <svg>, for the layout: its box in pt from the svg's content
+// origin (x, y, width, height through the transforms), and whether the layout can place its
+// HTML there (`ok`: a CSS px per user unit, no rotation or skew, and no clip path, mask, filter
+// or opacity on it or around it, which the HTML would need too).
+@derive(Copy)
+pub struct SvgForeignBox {
+    pub node_id: u32
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub ok: bool
+    // overflow is not visible (the default): Chrome clips the HTML to the box
+    pub clips: bool
+}
+
+priv fn svg_has_foreign_object(dom: DomTree, node_id: u32, depth: u32) -> bool {
+    if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
+        return false
     }
+    let n = dom.nodes[node_id.to_u64()]
+    if n.kind != NodeKind.Element || !n.is_svg {
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(dom.node_tag(node_id), "foreignobject") {
+        return true
+    }
+    let cid = n.first_child
+    while cid != DOM_NONE {
+        if svg_has_foreign_object(dom, cid, depth + 1) { return true }
+        cid = dom.nodes[cid.to_u64()].next_sibling
+    }
+    false
+}
+
+// The foreignObjects an inline <svg> drawn into `target` shows (not in resources or borrowed
+// symbols, which svg_note_unsupported warns about), in document order.
+pub fn svg_foreign_objects(dom: DomTree, svg_node_id: u32, target: Rect, node_style: [u32], styles: [ComputedStyle]) -> Vec<SvgForeignBox> {
+    let out: Vec<SvgForeignBox> = []
+    if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 || !svg_has_foreign_object(dom, svg_node_id, 0) {
+        return out
+    }
+    let (base_ctm, vb_w, vb_h) = svg_root_ctm(dom, svg_node_id, target, false, "")
+    let defs = svg_collect_defs(dom, svg_node_id)
+    if !node_style.is_empty() {
+        svg_collect_props_pass(dom, svg_node_id, 0, node_style, styles, mut defs)
+    }
+    let root_st = svg_default_state(base_ctm, Color.black())
+    svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, defs)
+    if !root_st.visible {
+        return out
+    }
+    let effects = root_st.opacity < 1.0 || svg_get_clip_path_id(dom, svg_node_id).is_some()
+        || svg_node_prop(dom, svg_node_id, defs, "mask").is_some() || svg_node_prop(dom, svg_node_id, defs, "filter").is_some()
+    let cid = dom.first_child(svg_node_id)
+    while cid != DOM_NONE {
+        svg_find_foreign(dom, cid, root_st, vb_w, vb_h, defs, 0, effects, mut out)
+        cid = dom.next_sibling(cid)
+    }
+    out
+}
+
+priv fn svg_find_foreign(
+    dom: DomTree,
+    node_id: u32,
+    parent_st: SvgState,
+    vb_w: f64,
+    vb_h: f64,
+    defs: SvgDefs,
+    depth: u32,
+    effects: bool,
+    mut out: Vec<SvgForeignBox>,
+) {
+    if node_id.to_u64() >= dom.nodes.len() || depth > 16 {
+        return
+    }
+    let n = dom.nodes[node_id.to_u64()]
+    if n.kind != NodeKind.Element || !n.is_svg {
+        return
+    }
+    let tag = svg_lower_ascii(dom.node_tag(node_id))
+    if packed_str_has(SVG_NOT_RENDERED, tag) || !svg_tests_pass(dom, node_id) {
+        return
+    }
+    if tag != "foreignobject" && tag != "switch" && !packed_str_has(";g;a;svg;", tag) {
+        return
+    }
+    let st = svg_clone_state(parent_st)
+    svg_apply_node_attrs(mut st, dom, node_id, vb_w, defs)
+    if !st.visible {
+        return
+    }
+    let fx = effects || st.opacity < 1.0 || svg_get_clip_path_id(dom, node_id).is_some()
+        || svg_node_prop(dom, node_id, defs, "mask").is_some() || svg_node_prop(dom, node_id, defs, "filter").is_some()
+    if tag == "foreignobject" {
+        let fs = st.font_size
+        let x = svg_attr_len(dom, node_id, "x", vb_w, fs)
+        let y = svg_attr_len(dom, node_id, "y", vb_h, fs)
+        let w = svg_attr_len(dom, node_id, "width", vb_w, fs)
+        let h = svg_attr_len(dom, node_id, "height", vb_h, fs)
+        let m = st.ctm
+        let px_units = std.f64.abs(m.b) < 1.0e-6 && std.f64.abs(m.c) < 1.0e-6
+            && std.f64.abs(m.a - 0.75) < 1.0e-4 && std.f64.abs(m.d - 0.75) < 1.0e-4
+        let p = Matrix2D.apply(m, Point { x, y })
+        let ov = svg_lower_ascii((svg_node_prop(dom, node_id, defs, "overflow") ?? "hidden").trim())
+        out.push(SvgForeignBox {
+            node_id, x: p.x, y: p.y, w: w * 0.75, h: h * 0.75,
+            ok: px_units && !fx && w >= 0.0 && h >= 0.0,
+            clips: ov != "visible" && ov != "auto",
+        })
+        return
+    }
+    if tag == "switch" {
+        if svg_switch_child(dom, node_id) is .Some(cid) {
+            svg_find_foreign(dom, cid, st, vb_w, vb_h, defs, depth + 1, fx, mut out)
+        }
+        return
+    }
+    let cid = n.first_child
+    while cid != DOM_NONE {
+        svg_find_foreign(dom, cid, st, vb_w, vb_h, defs, depth + 1, fx, mut out)
+        cid = dom.nodes[cid.to_u64()].next_sibling
+    }
+}
+
+// The root's user space: its viewBox fitted into `target` (preserveAspectRatio, or the
+// <image>'s `par_override`), or, without one, a picture with a natural size stretched and any
+// other a CSS px per unit; with the viewport's size in user units.
+priv fn svg_root_ctm(dom: DomTree, svg_node_id: u32, target: Rect, picture: bool, par_override: str) -> (Matrix2D, f64, f64) {
     let par = if !par_override.is_empty() {
         par_override.clone()
     } else {
@@ -4134,6 +4250,28 @@ priv fn svg_render_root(
         (0.0, 0.0, target.w / 0.75, target.h / 0.75)
     }
     let base_ctm = svg_viewbox_matrix(vb_x, vb_y, vb_w, vb_h, target, par)
+    (base_ctm, vb_w, vb_h)
+}
+
+priv fn svg_render_root(
+    dom: DomTree,
+    svg_node_id: u32,
+    target: Rect,
+    mut reg: FontRegistry,
+    inherited_color: Color,
+    node_style: [u32],
+    styles: [ComputedStyle],
+    mut doc_ids: SvgDocIds,
+    move images: Map<u32, SvgImageRef>,
+    mut warnings: Vec<str>,
+    picture: bool,
+    par_override: str,
+) -> Vec<DrawCommand> {
+    let cmds: Vec<DrawCommand> = []
+    if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 {
+        return cmds
+    }
+    let (base_ctm, vb_w, vb_h) = svg_root_ctm(dom, svg_node_id, target, picture, par_override)
 
     let defs = svg_collect_defs(dom, svg_node_id)
     defs.images = move images
@@ -4159,9 +4297,9 @@ priv fn svg_render_root(
     if !root_st.visible || root_st.opacity <= 0.0 {
         return cmds
     }
-    svg_note_unsupported(dom, svg_node_id, 0, node_style.is_empty(), mut warnings)
+    svg_note_unsupported(dom, svg_node_id, 0, node_style.is_empty(), !picture, mut warnings)
     for ti in 0..defs.ref_targets.len() {
-        svg_note_unsupported(dom, defs.ref_targets[ti], 0, false, mut warnings)
+        svg_note_unsupported(dom, defs.ref_targets[ti], 0, false, false, mut warnings)
     }
 
     let overflow_val = svg_lower_ascii(svg_get_attr_ci(dom, svg_node_id, "overflow") ?? "hidden")

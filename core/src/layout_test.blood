@@ -5943,3 +5943,24 @@ test "layout svg width percentage in a shrink-to-fit box sizes like chrome" {
     }
     assert lt_approx(rect_w, 75.0, 0.1)
 }
+
+test "layout foreignObject html is laid out in its box inside the svg" {
+    let html = """
+    <html><body style="margin:0">
+      <svg id="s" width="300" height="200" style="display:block;margin-left:10px"><g transform="translate(20 30)"><switch>
+        <foreignObject x="10" y="5" width="120" height="80" requiredExtensions="http://www.w3.org/1999/xhtml"><div id="d" style="width:60px;height:20px;display:flex;align-items:unsafe center;justify-content:unsafe center"><span id="t">x</span></div></foreignObject>
+        <text>fallback</text>
+      </switch></g></svg>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 600.0, 800.0)
+    let s = lt_must_id(lo, "s")
+    let d = lt_must_id(lo, "d")
+    // At svg x 30, y 35 (in px): 22.5pt, 26.25pt from the svg's corner
+    assert lt_approx(d.rect.x - s.rect.x, 22.5, 0.1)
+    assert lt_approx(d.rect.y - s.rect.y, 26.25, 0.1)
+    assert lt_approx(d.rect.w, 45.0, 0.1)
+    // unsafe center is center
+    let t = lt_must_id(lo, "t")
+    assert t.rect.x > d.rect.x + 5.0
+}

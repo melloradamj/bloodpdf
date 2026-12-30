@@ -317,6 +317,8 @@ priv struct HtmlBuilder {
     open_stack: Vec<u32>
     capped_stack: Vec<HtmlCappedTag>
     svg_depth: u32
+    // svg_depth at each open <foreignObject>, whose content is HTML (svg_depth 0 inside)
+    fo_saved: Vec<u32> = []
     strip_next_newline: bool
     styles: Vec<str>
     meta: DocumentMeta
@@ -437,6 +439,11 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
 priv fn HtmlBuilder.push_open(mut b: HtmlBuilder, node_id: u32, tag_id: u16, is_svg: bool) -> bool {
     if is_svg {
         b.svg_depth += 1
+        // An HTML integration point (HTML 13.2.6.5): the content of a foreignObject is HTML
+        if std.text.eq_ignore_ascii_case(b.tag_pool[tag_id.to_u64()], "foreignobject") {
+            b.fo_saved.push(b.svg_depth)
+            b.svg_depth = 0
+        }
     }
     if b.open_stack.len() < MAX_DOM_DEPTH {
         b.open_stack.push(node_id)
@@ -453,9 +460,22 @@ priv fn HtmlBuilder.pop_capped_top(mut b: HtmlBuilder) {
     }
     let last_idx = b.capped_stack.len() - 1
     let was_svg = b.capped_stack[last_idx].is_svg
+    let tid = b.capped_stack[last_idx].tag_id
     b.capped_stack.truncate(last_idx)
+    if was_svg {
+        b.leave_foreign_object(tid)
+    }
     if was_svg && b.svg_depth > 0 {
         b.svg_depth -= 1
+    }
+}
+
+// Closing a foreignObject: back to the SVG content around it.
+priv fn HtmlBuilder.leave_foreign_object(mut b: HtmlBuilder, tag_id: u16) {
+    if !b.fo_saved.is_empty() && std.text.eq_ignore_ascii_case(b.tag_pool[tag_id.to_u64()], "foreignobject") {
+        let last = b.fo_saved.len() - 1
+        b.svg_depth = b.fo_saved[last]
+        b.fo_saved.truncate(last)
     }
 }
 
@@ -720,6 +740,9 @@ priv fn HtmlBuilder.pop_top(mut b: HtmlBuilder) {
     let last_idx = b.open_stack.len() - 1
     let popped_id = b.open_stack[last_idx]
     b.open_stack.truncate(last_idx)
+    if b.nodes[popped_id.to_u64()].is_svg {
+        b.leave_foreign_object(b.nodes[popped_id.to_u64()].tag_id)
+    }
     if b.nodes[popped_id.to_u64()].is_svg && b.svg_depth > 0 {
         b.svg_depth -= 1
     }
@@ -772,7 +795,8 @@ priv fn HtmlBuilder.close_if_open_in_scope(mut b: HtmlBuilder, target: str, stop
             return
         }
         let tf = b.tag_flags[tid]
-        if (tf & HTML_TF_STOP_COMMON) != 0u8 {
+        // SVG elements (a foreignObject holding HTML) bound the scope too
+        if (tf & HTML_TF_STOP_COMMON) != 0u8 || b.nodes[nid.to_u64()].is_svg {
             return
         }
         if stop_group == STOP_CELL && (tf & HTML_TF_STOP_CELL) != 0u8 {
@@ -873,6 +897,9 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
         let top_tag: view str = b.tag_pool[top_node.tag_id.to_u64()]
         if top_tag == raw_tag {
             b.open_stack.truncate(top_idx)
+            if top_node.is_svg {
+                b.leave_foreign_object(top_node.tag_id)
+            }
             if top_node.is_svg && b.svg_depth > 0 {
                 b.svg_depth -= 1
             }
@@ -921,6 +948,10 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
             while b.open_stack.len().to_i64() > idx {
                 b.pop_top()
             }
+            return
+        }
+        // In a foreignObject's HTML, an end tag does not close the SVG around it
+        if node.is_svg && b.svg_depth == 0 {
             return
         }
         // Do not cross table boundary when closing non-table tags

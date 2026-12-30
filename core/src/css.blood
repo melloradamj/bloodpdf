@@ -5160,6 +5160,13 @@ priv fn css_parse_list_style_type(raw: str) -> Option<ListStyleType> {
     }
 }
 
+// An alignment value with the `unsafe` overflow position (CSS Box Alignment 3 §4.4): the
+// alignment itself, which is how it is drawn here anyway (draw.io's foreignObject labels use
+// `align-items: unsafe center`). `safe` is left unparsed.
+priv fn css_align_unsafe(v: str) -> str {
+    if v.starts_with("unsafe ") { v[7..v.len()].trim().clone() } else { v.clone() }
+}
+
 priv fn css_parse_justify_content_kw(v: str, cur: JustifyContent) -> JustifyContent {
     match packed_str_idx(";flex-start;start;flex-end;end;center;space-between;space-around;space-evenly;normal;stretch;left;right;", v) {
         0 | 1 | 10 => JustifyContent.FlexStart, 2 | 3 | 11 => JustifyContent.FlexEnd, 4 => JustifyContent.Center
@@ -7151,10 +7158,10 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             }
         }
         79 => {
-            style.justify_content = css_parse_justify_content_kw(v_lower, style.justify_content)
+            style.justify_content = css_parse_justify_content_kw(css_align_unsafe(v_lower), style.justify_content)
         }
-        80 => style.align_items = css_parse_align_items_kw(v_lower, style.align_items)
-        81 => style.align_self = css_parse_align_self_kw(v_lower, style.align_self)
+        80 => style.align_items = css_parse_align_items_kw(css_align_unsafe(v_lower), style.align_items)
+        81 => style.align_self = css_parse_align_self_kw(css_align_unsafe(v_lower), style.align_self)
         82 => { if css_parse_f64(v_lower) is .Some(g) { style.flex_grow = if g < 0.0 { 0.0 } else { g } } }
         83 => { if css_parse_f64(v_lower) is .Some(s) { style.flex_shrink = if s < 0.0 { 0.0 } else { s } } }
         84 => css_set_len(mut style.flex_basis, val, ctx)
@@ -7230,10 +7237,10 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         104 => style.grid_auto_rows = css_parse_grid_tracks(val, ctx)
         105 => style.grid_auto_columns = css_parse_grid_tracks(val, ctx)
         106 => {
-            style.align_content = css_parse_align_content_kw(v_lower, style.align_content)
+            style.align_content = css_parse_align_content_kw(css_align_unsafe(v_lower), style.align_content)
         }
-        107 => { if css_parse_justify_items(v_lower) is .Some(ji) { style.justify_items = ji } }
-        108 => { if css_parse_justify_items(v_lower) is .Some(js) { style.justify_self = js } }
+        107 => { if css_parse_justify_items(css_align_unsafe(v_lower)) is .Some(ji) { style.justify_items = ji } }
+        108 => { if css_parse_justify_items(css_align_unsafe(v_lower)) is .Some(js) { style.justify_self = js } }
         109 => {
             let toks = css_split_ws_tokens(v_lower)
             if !toks.is_empty() {

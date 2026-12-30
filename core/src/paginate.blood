@@ -2063,6 +2063,24 @@ priv fn box_has_fixed_block_size(b: LayoutBox, style_pool: StylePool, edge_pool:
     pct_free || cr.y + cr.h > content_end + 1.0
 }
 
+// A box whose set height (not auto) its in-flow content overflows: it still ends where that
+// height does, and what follows it starts there, over the overflowing content (Chrome).
+priv fn box_set_height_overflowed(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, extras: [LayoutExtra]) -> bool {
+    let h = style_pool.styles[b.style_id.to_u64()].height
+    if h.kind == LengthKind.Auto || h.kind == LengthKind.None || is_atomic_kind(b.kind) || is_table_box(b.kind) {
+        return false
+    }
+    let cr = box_content_rect(b, edge_pool, extras)
+    for i in 0..b.children.len() {
+        let c = b.children[i]
+        let cpos = style_pool.styles[c.style_id.to_u64()].position
+        if cpos != Position.Absolute && cpos != Position.Fixed && c.rect.y + c.rect.h > cr.y + cr.h + 0.5 {
+            return true
+        }
+    }
+    false
+}
+
 // A paragraph item whose lines all fit in `avail` but not its block-end padding and border:
 // Chrome breaks it before its last line (which keeps those with it), even against orphans,
 // rather than move the row (measured in grid and wrapping flex rows).
@@ -3769,9 +3787,52 @@ priv fn banded_break_slice(
     }
 }
 
+// Where a set-height grid / flex container whose rows overflow it ends, when it ends on this
+// page: the offset of its content-box end from the page top, if the space it has used since
+// (start_page, start_y), with this page counted to its end, reaches `need` (its height less the
+// block-end padding/border). Chrome ends the box there and continues the flow after it, while
+// the overflowing rows go on to the next pages.
+priv fn Paginator.banded_end_on_page(p: Paginator, start_page: u32, start_y: f64, need: f64) -> Option<f64> {
+    let used_to_end = p.flow_used_since(start_page, start_y) - p.cursor_y + p.page_content_h()
+    if used_to_end + FRAG_EPS < need {
+        return .None
+    }
+    .Some(std.f64.max(0.0, p.page_content_h() - (used_to_end - need)))
+}
+
+// Holds a set-height container's rows that run past the page where it ends as overflow for the
+// next pages (Paginator.place_overflow_pending): the current row's pieces `items` at their
+// offsets `rels` from the next page top, then the rows not placed yet (`order[from..]` of
+// `slots`) below them, at their distances from `ref_y` (layout y) past the pieces' end.
+priv fn Paginator.banded_hold_overflow(
+    mut p: Paginator,
+    move items: Vec<Option<LayoutBox>>,
+    rels: [f64],
+    mut slots: Vec<Option<LayoutBox>>,
+    order: [u64],
+    from: u64,
+    ref_y: f64,
+    x_offset: f64,
+) -> () {
+    let cont_h = 0.0
+    for k in 0..items.len() {
+        if std.mem.take(mut items[k]) is .Some(it) {
+            cont_h = std.f64.max(cont_h, rels[k] + it.rect.h)
+            p.overflow_pending.push(OverflowPiece { slot: .Some(move it), x_offset, rel_y: rels[k] })
+        }
+    }
+    for k in from..order.len() {
+        if std.mem.take(mut slots[order[k]]) is .Some(it) {
+            let rel = std.f64.max(0.0, cont_h + it.rect.y - ref_y)
+            p.overflow_pending.push(OverflowPiece { slot: .Some(move it), x_offset, rel_y: rel })
+        }
+    }
+}
+
 priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, x_offset: f64) -> () {
     let fill_driven = box_is_fill_driven(box, p.style_pool, p.edge_pool, p.extras.view_of())
     let fixed_size = box_has_fixed_block_size(box, p.style_pool, p.edge_pool, p.extras.view_of())
+    let set_h_overflowed = !fixed_size && box_set_height_overflowed(box, p.style_pool, p.edge_pool, p.extras.view_of())
     let content_box = box_content_rect(box, p.edge_pool, p.extras.view_of())
     let children = std.mem.take(mut box.children)
     if children.is_empty() {
@@ -3822,6 +3883,10 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
 
     let prev_band_end_y = box_content_rect(box, p.edge_pool, p.extras.view_of()).y
     let child_slots = wrap_box_slots(move children)
+    // A set height the rows overflow: the box ends where its height does, and rows past a break
+    // after that are held as overflow for the next pages (Paginator.banded_end_on_page).
+    let held_need = box.rect.h - bot_inset
+    let held = false
     let pos: u64 = 0
     while pos < n {
         let band_start_y = if child_slots[order[pos]] is .Some(cb) { cb.rect.y } else { 0.0 }
@@ -3843,6 +3908,16 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
             }
         }
         let band_gap = std.f64.max(0.0, band_start_y - prev_band_end_y)
+        // The first row may start above the content box: a single-line flex container whose
+        // items are centered (or end-aligned) in a set height they overflow, or lines that
+        // align-content centers. It starts that far above the cursor, over the content before
+        // it, as in Chrome. Above the first page's top it is cut off there (Chrome); on a later
+        // page Chrome draws it at the end of the page before, which this paginator has left,
+        // so it starts at the page top.
+        if pos == 0u64 && band_start_y < prev_band_end_y - 0.01 && bands_on_page == 0u64 {
+            let up_y = p.cursor_y + band_start_y - prev_band_end_y
+            p.cursor_y = if p.cur_page == 0u32 { up_y } else { std.f64.max(0.0, up_y) }
+        }
 
         // CSS Flexbox §12 / Grid: forced break-before/break-after on any item in a row propagates to the row band
         let band_brk_before = BreakValue.Auto
@@ -3873,6 +3948,13 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
                 )
             }
         } else if !p.page_is_empty && band_gap > p.remaining_h() {
+            if set_h_overflowed && p.banded_end_on_page(box_start_page, box_start_y, held_need) is .Some(end_y) {
+                let none: Vec<Option<LayoutBox>> = []
+                p.banded_hold_overflow(move none, [], mut child_slots, order.view_of(), pos, band_start_y, x_offset)
+                p.cursor_y = end_y
+                held = true
+                break
+            }
             banded_break_slice(
                 mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
                 mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
@@ -3911,7 +3993,7 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
             // The last row keeps the container's block-end padding/border (and those of the
             // ancestors it ends) on its page, as Blink does for a last line or child: when only
             // they do not fit, the row moves to the next page.
-            let end_need = if end_pos >= n && !fill_driven { bot_inset + p.end_reserve } else { 0.0 }
+            let end_need = if end_pos >= n && !fill_driven && !set_h_overflowed { bot_inset + p.end_reserve } else { 0.0 }
             if end_need > 0.0
                 && cur_h <= avail + FRAG_EPS
                 && cur_h + end_need > avail + FRAG_EPS
@@ -3960,6 +4042,12 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
                 }
             }
             if !can_split && (!p.page_is_empty || bands_on_page > 0u64) {
+                if set_h_overflowed && p.banded_end_on_page(box_start_page, box_start_y, held_need) is .Some(end_y) {
+                    p.banded_hold_overflow(move items, rels.view_of(), mut child_slots, order.view_of(), end_pos, band_end_y, x_offset)
+                    p.cursor_y = end_y
+                    held = true
+                    break
+                }
                 banded_break_slice(
                     mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
                     mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
@@ -4063,12 +4151,21 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
             items = move next_items
             rels = move next_rels
             if !items.is_empty() {
+                if set_h_overflowed && p.banded_end_on_page(box_start_page, box_start_y, held_need) is .Some(end_y) {
+                    p.banded_hold_overflow(move items, rels.view_of(), mut child_slots, order.view_of(), end_pos, band_end_y, x_offset)
+                    p.cursor_y = end_y
+                    held = true
+                    break
+                }
                 banded_break_slice(
                     mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
                     mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
                     mut is_first_slice, mut bands_on_page,
                 )
             }
+        }
+        if held {
+            break
         }
         prev_band_end_y = band_end_y
         pos = end_pos
@@ -4088,14 +4185,14 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
 
     // A fixed-height grid / flex container keeps its height across pages: its empty part below
     // the last row is breakable space, then its block-end border/padding (moved whole).
-    if fill_driven || fixed_size {
+    if fill_driven || fixed_size || set_h_overflowed {
         if is_first_slice {
             box_start_page = slice_start_page
             box_start_y = slice_start_y
         }
         let used = p.flow_used_since(box_start_page, box_start_y)
         let fill = box.rect.h - used - bot_inset
-        if fill < 0.0 && fixed_size {
+        if fill < 0.0 && (fixed_size || set_h_overflowed) {
             // Rows a break pushed down overflow a set height: the box ends where its height
             // does (not above this page's part of it).
             let floor_y = if is_first_slice { slice_start_y + top_inset } else { slice_start_y }

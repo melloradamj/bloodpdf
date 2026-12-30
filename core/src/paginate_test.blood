@@ -2069,6 +2069,33 @@ test "paginate fixed-height flex row: a stretched item does not grow past the ro
     assert pt_approx(pt_fills_bottom(green1.view_of()), pt_fills_bottom(red1.view_of()), 0.5)
 }
 
+// A set-height wrapping flex container whose lines align-content centres overflow it on both
+// sides: its first line starts above it (over the content before it), it ends where its height
+// does and what follows starts there, while the lines past the break go on to the next page.
+test "paginate overflowing set-height flex lines start above the box and end with its height" {
+    let items = "<div class=\"i\"><p>OV-1</p></div><div class=\"i\"><p>OV-2</p></div><div class=\"i\"><p>OV-3</p></div><div class=\"i\"><p>OV-4</p></div><div class=\"i\"><p>OV-5</p></div><div class=\"i\"><p>OV-6</p></div>"
+    let html = "<html><head><style>body { margin: 0; font-family: Helvetica; } p { margin: 0; font-size: 10pt; line-height: 12pt; } .f { display: flex; flex-wrap: wrap; align-content: center; height: 100pt } .i { flex: 0 0 100%; height: 40pt; background: #0000ff }</style></head><body><div style=\"height: 600pt\"></div><div class=\"f\">$items</div><p>OV-AFTER</p></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let top = 42.52
+    // 240pt of lines in 100pt: they start 70pt above the box (at 530pt)
+    let .Some(first) = pt_page_find_text_run(out.pages[0], "OV-1") else { assert false; return }
+    assert first.y > top + 530.0 && first.y < top + 545.0
+    // The box ends at 700pt, on the first page: the next paragraph starts there
+    let .Some(after) = pt_page_find_text_run(out.pages[0], "OV-AFTER") else { assert false; return }
+    assert after.y > top + 700.0 && after.y < top + 715.0
+    // The last line (730pt to 770pt) crosses the page end: its rest starts the next page
+    let blue1 = pt_page_fills(out.pages[1], 0u8, 0u8, 255u8)
+    assert !blue1.is_empty()
+    assert pt_approx(pt_fills_top(blue1.view_of()), top, 0.5)
+    assert pt_approx(pt_fills_bottom(blue1.view_of()) - top, 770.0 - (out.pages[0].height - 2.0 * top), 1.0)
+    // At the start of the document the lines run up past the page top (cut off there)
+    let html2 = "<html><head><style>body { margin: 0; font-family: Helvetica; } p { margin: 0; font-size: 10pt; line-height: 12pt; } .f { display: flex; flex-wrap: wrap; align-content: center; height: 100pt } .i { flex: 0 0 100%; height: 40pt; background: #0000ff }</style></head><body><div class=\"f\">$items</div></body></html>"
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    let .Some(third) = pt_page_find_text_run(out2.pages[0], "OV-3") else { assert false; return }
+    assert third.y > top + 10.0 && third.y < top + 25.0
+}
+
 // A box with nothing to draw that runs past the last page's end still makes the next page, as
 // in Chrome (only a page the flow did not reach, after a margin, is left out).
 test "paginate an invisible box running past the end makes a last page" {

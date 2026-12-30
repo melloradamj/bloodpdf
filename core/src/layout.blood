@@ -8770,57 +8770,6 @@ priv struct BlockLayoutSetup {
     has_after: bool
 }
 
-priv fn build_block_style_id(mut state: LayoutState, node_id: u32, avail_w: f64) -> u32 {
-    let sid = state.styled.node_style_id(node_id)
-    if state.dom.node_tag_is(node_id, "fieldset") {
-        let s = state.styled.pool.styles[sid.to_u64()]
-        if border_side_w(s.border_top) == 0.0
-            && border_side_w(s.border_right) == 0.0
-            && border_side_w(s.border_bottom) == 0.0
-            && border_side_w(s.border_left) == 0.0
-        {
-            let ms = state.styled.pool.get(sid)
-            let fs_b = BorderSide { width: 0.75, style: BorderStyle.Solid, color: Color.rgb(148u8, 163u8, 184u8) }
-            ms.border_top = fs_b
-            ms.border_right = fs_b
-            ms.border_bottom = fs_b
-            ms.border_left = fs_b
-            if ms.padding_top.resolve(avail_w) == 0.0 && ms.padding_left.resolve(avail_w) == 0.0 {
-                ms.padding_top = Length.pt(8.0)
-                ms.padding_right = Length.pt(10.0)
-                ms.padding_bottom = Length.pt(8.0)
-                ms.padding_left = Length.pt(10.0)
-            }
-            return state.styled.pool.intern(move ms)
-        }
-    } else if state.dom.node_tag_is(node_id, "button") {
-        let s = state.styled.pool.styles[sid.to_u64()]
-        if s.background_color.is_transparent()
-            && s.background_gradient.is_none()
-            && border_side_w(s.border_top) == 0.0
-        {
-            let ms = state.styled.pool.get(sid)
-            ms.background_color = Color.rgb(241u8, 245u8, 249u8)
-            let bt_b = BorderSide { width: 0.75, style: BorderStyle.Solid, color: Color.rgb(100u8, 116u8, 139u8) }
-            ms.border_top = bt_b
-            ms.border_right = bt_b
-            ms.border_bottom = bt_b
-            ms.border_left = bt_b
-            if ms.border_radius.is_zero() {
-                ms.border_radius = CornerRadii.uniform(3.0)
-            }
-            if ms.padding_top.resolve(avail_w) == 0.0 && ms.padding_left.resolve(avail_w) == 0.0 {
-                ms.padding_top = Length.pt(3.5)
-                ms.padding_right = Length.pt(8.0)
-                ms.padding_bottom = Length.pt(3.5)
-                ms.padding_left = Length.pt(8.0)
-            }
-            return state.styled.pool.intern(move ms)
-        }
-    }
-    sid
-}
-
 priv fn compute_block_setup(
     state: LayoutState,
     node_id: u32,
@@ -8835,22 +8784,6 @@ priv fn compute_block_setup(
     let pad = resolve_padding(s, avail_w)
     let border = resolve_border(s)
     let margin = resolve_margin(s, avail_w)
-
-    if tag == "fieldset" {
-        if border.top == 0.0 && border.right == 0.0 && border.bottom == 0.0 && border.left == 0.0 {
-            border = EdgeValues { top: 0.75, right: 0.75, bottom: 0.75, left: 0.75 }
-            if pad.top == 0.0 && pad.left == 0.0 {
-                pad = EdgeValues { top: 8.0, right: 10.0, bottom: 8.0, left: 10.0 }
-            }
-        }
-    } else if tag == "button" {
-        if s.background_color.is_transparent() && s.background_gradient.is_none() && border.top == 0.0 {
-            border = EdgeValues { top: 0.75, right: 0.75, bottom: 0.75, left: 0.75 }
-            if pad.top == 0.0 && pad.left == 0.0 {
-                pad = EdgeValues { top: 3.5, right: 8.0, bottom: 3.5, left: 8.0 }
-            }
-        }
-    }
 
     let v_chrome = pad.top + pad.bottom + border.top + border.bottom
     let (cw, box_w) = resolve_container_cw_and_margins(s, pad, border, avail_w, avail_h, forced_outer_w, true, block_cb_is_rtl(state, node_id, s), mut margin)
@@ -8975,7 +8908,7 @@ priv fn layout_block_push_hr(
     href: str,
     mut out: Vec<LayoutBox>,
 ) -> () {
-    let sid = build_block_style_id(mut state, node_id, setup.box_w)
+    let sid = state.styled.node_style_id(node_id)
     let b = layout_block_hr(
         mut state, node_id, sid, setup.pad, setup.border, setup.margin,
         setup.box_w, setup.cw, avail_h, setup.content_x, href,
@@ -8994,7 +8927,7 @@ priv fn layout_block_try_fast_leaf(
     mut out: Vec<LayoutBox>,
 ) -> bool {
     let only_cid = state.dom.first_child(node_id)
-    let sid = build_block_style_id(mut state, node_id, avail_w)
+    let sid = state.styled.node_style_id(node_id)
     if layout_block_fast_leaf_text(
         mut state, mut fonts, node_id, only_cid, sid, setup.pad, setup.border, setup.margin,
         setup.box_w, setup.cw, avail_h, setup.content_x, setup.content_y, setup.v_chrome, href,
@@ -9593,7 +9526,7 @@ priv fn layout_block_finalize_push(
     move children_boxes: Vec<LayoutBox>,
     mut out: Vec<LayoutBox>,
 ) -> () {
-    let sid = build_block_style_id(mut state, node_id, avail_w)
+    let sid = state.styled.node_style_id(node_id)
     let cursor_y = cursor_y_in
     let col_rules: Vec<Rect> = []
     let mc_flow: Vec<LayoutBox> = []

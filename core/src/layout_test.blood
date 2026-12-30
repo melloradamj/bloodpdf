@@ -5726,6 +5726,29 @@ test "layout: an auto-width table grows to its min-width and stays within its ma
     assert lt_must_id(lo, "u").rect.w <= 120.01
 }
 
+// Tailwind's preflight removes the borders and padding of <fieldset> (and button borders and
+// backgrounds): Chrome draws none, so bloodpdf adds no default ones either.
+test "layout: a fieldset or button whose borders the page removes draws none" {
+    let html = """
+    <html><head><style>
+      *, ::before, ::after { box-sizing: border-box; border: 0 solid #e5e7eb }
+      fieldset { margin: 0; padding: 0 } button { padding: 0; background-color: transparent }
+    </style></head><body style="margin:0">
+      <fieldset id="f"><div id="c">x</div></fieldset>
+      <button id="b" style="display:block">btn</button>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let f = lt_must_id(lo, "f").rect
+    let c = lt_must_id(lo, "c").rect
+    assert lt_approx(c.x, f.x, 0.01) && lt_approx(c.y, f.y, 0.01)
+    assert lt_approx(f.h, c.h, 0.01)
+    let b = lt_must_id(lo, "b")
+    assert lt_approx(lt_run_with(lo, "btn").x, b.rect.x, 0.01)
+    let page = lt_paint_single_page(html, 400.0, 400.0)
+    assert lt_count_fill_color(page, Color.rgb(148u8, 163u8, 184u8)) == 0u32
+}
+
 // Tailwind v3's ring is `inset 0 0 0 0px #fff, inset 0 0 0 1px <color>` with ring-inset: the
 // 0px shadow paints nothing and the 1px one is 1px (0.75pt) wide.
 test "paint: an inset box-shadow band is as wide as its spread" {

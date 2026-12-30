@@ -3741,6 +3741,12 @@ priv fn push_styled_atom(
     })
 }
 
+// The most inline pieces (words, spaces) one block's lines are laid out from at once: about
+// 30,000 words. Each piece costs about 330 bytes, twice while its lines are broken, so a block
+// of 400,000 words (2 MB of text in one <p>) would need over 500 MB: a 80 MB engine trapped.
+// Past this a block's text is cut and the render warns, so the caller can use another renderer.
+priv const MAX_INLINE_ATOMS: u64 = 60000
+
 priv fn push_text_atoms(
     mut atoms: Vec<InlineAtom>,
     mut fonts: FontRegistry,
@@ -3949,6 +3955,11 @@ priv fn push_text_atoms_impl(
     let n = text.len()
     let i: u64 = 0
     while i < n {
+        if atoms.len() >= MAX_INLINE_ATOMS {
+            // Too much text in one block to lay out within the memory cap: the rest is left out
+            // (flush_block_frame_inline warns).
+            break
+        }
         let b = text.byte(i)
         if b == 10u8 && preserve_nl {
             push_plain_atom(mut atoms, InlineAtomKind.HardBreak, props, font_id, 0.0, ascent, descent, lh, link_href)
@@ -10464,6 +10475,9 @@ priv fn flush_block_frame_inline(
         frame.clear_strut = false
     }
     let flush_atoms = std.mem.take(mut frame.pending_inline)
+    if flush_atoms.len() >= MAX_INLINE_ATOMS {
+        push_warning_once(mut state, "content too large: a block holds more than 30000 words; its text is cut")
+    }
     let in_floats = std.mem.take(mut frame.inline_floats)
     // ::first-line: these atoms start the block's first line when no line or in-flow block came
     // before; the ::first-line is the block's own or that of an ancestor whose first line it is

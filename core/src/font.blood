@@ -3214,8 +3214,27 @@ priv fn font_style_score(want: FontStyle, got: FontStyle) -> u32 {
     }
 }
 
+// How far face weight `b` is from the wanted weight `a` in the order of CSS Fonts 4 §5.2 (lower
+// is better): from 400 to 500, heavier faces up to 500 first, then lighter ones, then heavier
+// than 500; below 400, lighter first; above 500, heavier first. So 800 picks 900 over 700, as
+// in Chrome (a plain distance tied them and took the face registered first).
 priv fn font_weight_diff(a: u16, b: u16) -> u32 {
-    if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+    let want = a.to_u32()
+    let have = b.to_u32()
+    if have == want {
+        return 0u32
+    }
+    if want >= 400u32 && want <= 500u32 {
+        if have > want && have <= 500u32 { return have - want }
+        if have < want { return 1000u32 + (want - have) }
+        return 2000u32 + (have - want)
+    }
+    if want < 400u32 {
+        if have < want { return want - have }
+        return 1000u32 + (have - want)
+    }
+    if have > want { return have - want }
+    1000u32 + (want - have)
 }
 
 priv fn font_clean_bounds(raw: str) -> (u64, u64) {
@@ -3274,7 +3293,7 @@ priv fn font_find_best_ttf_slice(
     cp: u32,
 ) -> Option<u32> {
     let best_id: Option<u32> = .None
-    let best_score: u32 = 1_000_000
+    let best_score: u32 = 10_000_000
     let has_target = fe > fs
     for i in 0..ttfs.len() {
         let entry = ttfs[i]
@@ -3290,7 +3309,7 @@ priv fn font_find_best_ttf_slice(
             true
         }
         if matched && (cp == 0u32 || ttf_cmap_lookup(entry.ttf, cp) != 0) {
-            let score = font_style_score(style, entry.style) * 100 + font_weight_diff(weight, entry.weight)
+            let score = font_style_score(style, entry.style) * 10000 + font_weight_diff(weight, entry.weight)
             if score < best_score {
                 best_score = score
                 best_id = .Some(entry.id)
@@ -3369,6 +3388,105 @@ pub fn FontRegistry.resolve(reg: FontRegistry, families: Vec<str>, weight: u16, 
     // 3. Standard 14 fallback
     let first_fam = if !families.is_empty() { font_clean_family_name(families[0]) } else { "sans-serif" }
     font_resolve_std14(first_fam, weight, style)
+}
+
+// What the style cascade needs to resolve the `ch` unit (the advance of "0" in the element's
+// first available font, CSS Values 4 §6.1.1) before layout: each registered TrueType face with
+// its "0" advance in em. font_ch_ratio picks a face as FontRegistry.resolve does.
+pub struct FontChFace {
+    family_lower: str
+    weight: u16
+    style: FontStyle
+    is_mono: bool
+    is_serif: bool
+    ratio: f64
+}
+
+pub fn FontRegistry.ch_faces(reg: FontRegistry) -> Vec<FontChFace> {
+    let out: Vec<FontChFace> = Vec.with_capacity<FontChFace>(reg.ttfs.len())
+    for i in 0..reg.ttfs.len() {
+        let e = reg.ttfs[i]
+        // The exact "0" advance in em (measure_codepoint quantizes to the font size); a font
+        // without "0" counts it 0.5em (CSS Values 4)
+        let gid = ttf_cmap_lookup(e.ttf, 48u32)
+        let upem = e.ttf.units_per_em.to_f64()
+        let r = if gid != 0 && upem > 0.0 { ttf_glyph_advance_raw(e.ttf, gid).to_f64() / upem } else { 0.5 }
+        out.push(FontChFace {
+            family_lower: e.family_lower.clone()
+            weight: e.weight
+            style: e.style
+            is_mono: e.is_mono
+            is_serif: e.is_serif
+            ratio: if r > 0.0 { r } else { 0.5 }
+        })
+    }
+    out
+}
+
+// font_find_best_ttf_slice over FontChFace (no codepoint test).
+priv fn font_ch_best(faces: [FontChFace], raw_family: str, fs: u64, fe: u64, kind: u8, weight: u16, style: FontStyle) -> Option<f64> {
+    let best: Option<f64> = .None
+    let best_score: u32 = 10_000_000
+    let has_target = fe > fs
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let matched = if has_target {
+            font_slice_eq_lower(raw_family, fs, fe, f.family_lower)
+        } else if kind == 1u8 {
+            f.is_mono
+        } else if kind == 2u8 {
+            f.is_serif
+        } else if kind == 3u8 {
+            !f.is_mono && !f.is_serif
+        } else {
+            true
+        }
+        if matched {
+            let score = font_style_score(style, f.style) * 10000 + font_weight_diff(weight, f.weight)
+            if score < best_score {
+                best_score = score
+                best = .Some(f.ratio)
+            }
+        }
+    }
+    best
+}
+
+// The "0" advance (em) of the face FontRegistry.resolve would pick, or `.None` when it would
+// pick a standard 14 font (the cascade then keeps its 0.5em / 0.6em estimate).
+pub fn font_ch_ratio(faces: [FontChFace], families: [str], weight: u16, style: FontStyle) -> Option<f64> {
+    if faces.is_empty() {
+        return .None
+    }
+    for i in 0..families.len() {
+        let raw = families[i]
+        let (fs, fe) = font_clean_bounds(raw)
+        if fe <= fs {
+            continue
+        }
+        let gk = font_generic_kind_slice(raw, fs, fe)
+        if gk != 0u8 {
+            if font_ch_best(faces, raw, fs, fe, 0u8, weight, style) is .Some(r) { return .Some(r) }
+            if font_ch_best(faces, "", 0, 0, gk, weight, style) is .Some(r) { return .Some(r) }
+            if gk == 2u8 {
+                if font_ch_best(faces, "", 0, 0, 3u8, weight, style) is .Some(r) { return .Some(r) }
+            }
+            return .None
+        }
+        if font_ch_best(faces, raw, fs, fe, 0u8, weight, style) is .Some(r) { return .Some(r) }
+        let fam = font_clean_family_name(raw)
+        if packed_str_has(";helvetica;times;times-roman;times new roman;courier;courier new;symbol;zapfdingbats;", fam) {
+            let fb_gk: u8 = if font_is_mono_name(fam) { 1u8 }
+                else if !font_is_serif_name(fam) && fam != "symbol" && fam != "zapfdingbats" { 3u8 }
+                else { 0u8 }
+            if fb_gk != 0u8 {
+                if font_ch_best(faces, "", 0, 0, fb_gk, weight, style) is .Some(r) { return .Some(r) }
+            }
+            return .None
+        }
+    }
+    if font_ch_best(faces, "", 0, 0, 3u8, weight, style) is .Some(r) { return .Some(r) }
+    font_ch_best(faces, "", 0, 0, 0u8, weight, style)
 }
 
 pub fn FontRegistry.has_glyph(reg: FontRegistry, font_id: u32, cp: u32) -> bool {

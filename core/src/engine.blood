@@ -258,7 +258,10 @@ priv fn render_dom_with_sheet(
     let viewport_h = setup.viewport_h
     let content_w = setup.content_w
     let content_h = setup.content_h
-    let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
+    let sess = CssStyleSession.new(sheet, viewport_w, viewport_h)
+    sess.ch_faces = fonts.ch_faces()
+    sess.style_initial(dom)
+    let styled = sess.into_styled_tree()
     sheet_inherit_margin_boxes_from_root(mut sheet, dom, styled.pool, styled.node_style.view_of())
     sheet.rules = []
     let meta = build_doc_meta(dom, options)
@@ -429,6 +432,7 @@ priv fn sr_process_batch(
         r.meta = build_doc_meta(dom, r.options)
 
         let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
+        css.ch_faces = fonts.ch_faces()
         css.style_initial(dom)
         sheet_inherit_margin_boxes_from_root(mut sheet, dom, css.pool, css.node_style.view_of())
         // Kept until the streamed table starts: without it the whole document is styled again.

@@ -7631,6 +7631,59 @@ priv fn css_push_rule_decls(mut out: Vec<CssMatchedDecl>, rule: CssCompiledRule)
     }
 }
 
+// Whether a declaration may use the `ch` unit (a digit or '.' before "ch", or a var() that may
+// hold one): only then is the font looked up for it.
+priv fn css_values_use_ch(matched: [CssMatchedDecl]) -> bool {
+    for m in matched {
+        if m.property.starts_with("--") { continue }
+        let v = m.value
+        let n = v.len()
+        let i: u64 = 1
+        while i + 1 < n {
+            let c = v.byte(i)
+            if (c == 'c' || c == 'C') && (v.byte(i + 1) == 'h' || v.byte(i + 1) == 'H') {
+                let b = v.byte(i - 1)
+                if std.text.is_ascii_digit(b) || b == '.' { return true }
+            }
+            if c == '(' && i >= 3 && std.text.eq_ignore_ascii_case(css_slice(v, i - 3, i), "var") { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+// The element's font-weight and font-style for picking its `ch` face: they are applied with the
+// other properties (pass 3), after `ch` lengths need them, so take the last declarations here.
+priv fn css_own_font_style(style: ComputedStyle, matched: [CssMatchedDecl], tree: DomTree, node_id: u32, node_props: CssNodePropStore) -> FontStyle {
+    let fs = style.font_style
+    for m in matched {
+        if m.property == "font-style" {
+            let v = std.text.ascii_lower_str(css_resolve_var_chain_depth(m.value, tree, node_id, node_props, 0).trim())
+            if v == "normal" { fs = FontStyle.Normal }
+            else if v == "italic" { fs = FontStyle.Italic }
+            else if v.starts_with("oblique") { fs = FontStyle.Oblique }
+        }
+    }
+    fs
+}
+
+priv fn css_own_font_weight(style: ComputedStyle, parent: ComputedStyle, matched: [CssMatchedDecl], tree: DomTree, node_id: u32, node_props: CssNodePropStore) -> u16 {
+    let w = style.font_weight
+    for m in matched {
+        if m.property == "font-weight" {
+            let v = std.text.ascii_lower_str(css_resolve_var_chain_depth(m.value, tree, node_id, node_props, 0).trim())
+            if v == "normal" { w = 400u16 }
+            else if v == "bold" { w = 700u16 }
+            else if v == "bolder" { w = if parent.font_weight < 400u16 { 400u16 } else if parent.font_weight < 600u16 { 700u16 } else { 900u16 } }
+            else if v == "lighter" { w = if parent.font_weight < 600u16 { 100u16 } else if parent.font_weight < 800u16 { 400u16 } else { 700u16 } }
+            else if css_parse_f64(v) is .Some(n) {
+                if n >= 1.0 && n <= 1000.0 { w = n.to_u16() }
+            }
+        }
+    }
+    w
+}
+
 priv fn css_apply_matched_list(
     mut style: ComputedStyle,
     parent: ComputedStyle,
@@ -7641,6 +7694,7 @@ priv fn css_apply_matched_list(
     rem_pt: f64,
     vw_pt: f64,
     vh_pt: f64,
+    ch_faces: [FontChFace],
 ) -> bool {
     if matched.is_empty() {
         return false
@@ -7717,7 +7771,13 @@ priv fn css_apply_matched_list(
     css_resolve_font_size_keyword(mut style, parent, fs_raw)
 
     // Pass 3: all other properties using this element's resolved font-size, font-family, color & direction
-    let ch_mult = if css_is_monospace_family(style.font_family.view_of()) { 0.6 } else { 0.5 }
+    let ch_mult = if css_values_use_ch(matched.view_of()) && font_ch_ratio(ch_faces, style.font_family.view_of(), css_own_font_weight(style, parent, matched.view_of(), tree, node_id, node_props), css_own_font_style(style, matched.view_of(), tree, node_id, node_props)) is .Some(r) {
+        r
+    } else if css_is_monospace_family(style.font_family.view_of()) {
+        0.6
+    } else {
+        0.5
+    }
     let ctx = CssEvalCtx {
         em_pt: style.font_size
         rem_pt
@@ -7764,10 +7824,11 @@ priv fn css_apply_pseudo_matched_list(
     rem_pt: f64,
     vw_pt: f64,
     vh_pt: f64,
+    ch_faces: [FontChFace],
 ) {
     let own_cp = for m in matched { if m.property.starts_with("--") { break true } } else { false }
     if !own_cp {
-        let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+        let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
         return
     }
     let saved = node_props.get_all(node_id)
@@ -7786,7 +7847,7 @@ priv fn css_apply_pseudo_matched_list(
         })
         k += 2u64
     }
-    let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+    let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
     node_props.set(node_id, saved.view_of())
 }
 
@@ -8505,6 +8566,7 @@ priv fn css_compute_single_element(
     mut matched_after: Vec<CssMatchedDecl>,
     mut matched_marker: Vec<CssMatchedDecl>,
     mut matched_line_letter: Vec<CssMatchedDecl>,
+    ch_faces: [FontChFace],
 ) -> bool {
     let idx = node_id.to_u64()
     let parent_sid = node_style[parent_id.to_u64()]
@@ -8724,7 +8786,7 @@ priv fn css_compute_single_element(
     }
 
     let computed = base
-    let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+    let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
     if node.is_svg || !computed.svg_props.is_empty() || !matched_main.is_empty() {
         css_collect_svg_props(mut computed, matched_main.view_of(), node.is_svg, tree, node_id, node_props)
     }
@@ -8753,7 +8815,7 @@ priv fn css_compute_single_element(
     // Pseudo-elements ::before and ::after
     if !matched_before.is_empty() {
         let pb = css_inherit_from(computed)
-        css_apply_pseudo_matched_list(mut pb, computed, mut matched_before, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+        css_apply_pseudo_matched_list(mut pb, computed, mut matched_before, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
         if pb.has_content {
             let b_sid = pool.intern(move pb)
             before_styles.insert(node_id, b_sid)
@@ -8761,7 +8823,7 @@ priv fn css_compute_single_element(
     }
     if !matched_after.is_empty() {
         let pa = css_inherit_from(computed)
-        css_apply_pseudo_matched_list(mut pa, computed, mut matched_after, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+        css_apply_pseudo_matched_list(mut pa, computed, mut matched_after, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
         if pa.has_content {
             let a_sid = pool.intern(move pa)
             after_styles.insert(node_id, a_sid)
@@ -8771,7 +8833,7 @@ priv fn css_compute_single_element(
     // ::marker: its own style (inheriting from the list item), referenced by marker_sid
     if !matched_marker.is_empty() {
         let pm = css_inherit_from(computed)
-        css_apply_pseudo_matched_list(mut pm, computed, mut matched_marker, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+        css_apply_pseudo_matched_list(mut pm, computed, mut matched_marker, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
         // `content: none` hides the marker; `normal` (has_content false) keeps the list-style marker
         let content_none = false
         for i in 0..matched_marker.len() {
@@ -8798,7 +8860,7 @@ priv fn css_compute_single_element(
         let letter_parent = computed.clone()
         if !matched_line_letter.is_empty() {
             let pl = css_inherit_from(computed)
-            css_apply_pseudo_matched_list(mut pl, computed, mut matched_line_letter, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+            css_apply_pseudo_matched_list(mut pl, computed, mut matched_line_letter, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
             letter_parent = pl.clone()
             computed.first_line_sid = pool.intern(move pl)
         }
@@ -8811,7 +8873,7 @@ priv fn css_compute_single_element(
         }
         if !matched_line_letter.is_empty() {
             let pf = css_inherit_from(letter_parent)
-            css_apply_pseudo_matched_list(mut pf, letter_parent, mut matched_line_letter, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+            css_apply_pseudo_matched_list(mut pf, letter_parent, mut matched_line_letter, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
             computed.first_letter_sid = pool.intern(move pf)
         }
     }
@@ -8892,6 +8954,9 @@ pub struct CssStyleSession {
     child_tmp: Vec<u32>
     // Quote nesting depth for open-quote / close-quote, in document order
     quote_depth: i32
+    // The registered fonts' "0" advances, for the `ch` unit (set by the engine before styling;
+    // empty: `ch` is 0.5em, 0.6em in a monospace family)
+    pub ch_faces: Vec<FontChFace>
 }
 
 pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: f64) -> CssStyleSession {
@@ -8922,6 +8987,7 @@ pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: 
         matched_line_letter: []
         child_tmp: []
         quote_depth: 0
+        ch_faces: []
     }
 }
 
@@ -9006,7 +9072,7 @@ priv fn css_session_walk_subtree(
                     }
                 }
                 if !h_matched.is_empty() {
-                    if css_apply_matched_list(mut doc_style, ComputedStyle.default(), mut h_matched, tree, item.node_id, mut s.node_props, s.rem_pt, s.viewport_w, s.viewport_h) {
+                    if css_apply_matched_list(mut doc_style, ComputedStyle.default(), mut h_matched, tree, item.node_id, mut s.node_props, s.rem_pt, s.viewport_w, s.viewport_h, s.ch_faces.view_of()) {
                         next_cp_scope = item.node_id
                     }
                     s.rem_pt = doc_style.font_size
@@ -9030,7 +9096,7 @@ priv fn css_session_walk_subtree(
                 }
                 if has_author_body {
                     let inh_parent = doc_style.clone()
-                    if css_apply_matched_list(mut doc_style, inh_parent, mut b_matched, tree, item.node_id, mut s.node_props, s.rem_pt, s.viewport_w, s.viewport_h) {
+                    if css_apply_matched_list(mut doc_style, inh_parent, mut b_matched, tree, item.node_id, mut s.node_props, s.rem_pt, s.viewport_w, s.viewport_h, s.ch_faces.view_of()) {
                         next_cp_scope = item.node_id
                     }
                 }
@@ -9095,6 +9161,7 @@ priv fn css_session_walk_subtree(
             mut s.matched_after,
             mut s.matched_marker,
             mut s.matched_line_letter,
+            s.ch_faces.view_of(),
         )
         let next_cp_scope = if defined_cp { item.node_id } else { item.cp_scope }
 

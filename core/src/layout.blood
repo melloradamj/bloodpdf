@@ -6690,21 +6690,12 @@ priv fn layout_block_hr(
     } else {
         0.0
     }
-    let eff_sid = sid
-    if border.top == 0.0 && border.bottom == 0.0 && s.background_color.is_transparent() {
-        let hr_style = state.styled.pool.get(sid)
-        hr_style.border_top = BorderSide {
-            width: 0.75
-            style: BorderStyle.Solid
-            color: Color.rgb(203u8, 213u8, 225u8)
-        }
-        eff_sid = state.styled.pool.intern(move hr_style)
-        border.top = 0.75
-    }
+    // An <hr> whose borders are all removed (`border: 0`, Tailwind's `border-0`) draws only its
+    // background, as in Chrome (the UA style gives it its usual 1px borders).
     let total_h = hr_h + pad.top + pad.bottom + border.top + border.bottom
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let _ = (cw, content_x)
-    let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: box_w, h: total_h }, eff_sid, eid, 0u32, 0u16, [])
+    let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: box_w, h: total_h }, sid, eid, 0u32, 0u16, [])
     attach_node_metadata(mut state, mut b, node_id, href)
     b
 }

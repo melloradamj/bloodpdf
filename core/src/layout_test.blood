@@ -5356,3 +5356,17 @@ test "collapsed table: row and row group borders take room like cell borders" {
     assert lt_approx(b.y - a.y, plain + 2.25, 0.01)
     assert lt_approx(c.y - b.y, plain + 1.5, 0.01)
 }
+
+// Tailwind: `<hr class="h-px border-0 bg-gradient-to-r ...">`. An <hr> with no borders is only
+// its height and background, as in Chrome; it used to get a made-up 1px grey top border (1px
+// taller, and a solid line over the gradient).
+test "an hr with border 0 has only its own height" {
+    let html = """
+    <html><body style="margin:0"><p id="a" style="margin:0">A</p><hr id="hr" style="margin:0;height:1px;border:0"><p id="b" style="margin:0">B</p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "hr").rect.h, 0.75, 0.01)
+    let a = lt_must_id(lo, "a").rect
+    let b = lt_must_id(lo, "b").rect
+    assert lt_approx(b.y - (a.y + a.h), 0.75, 0.01)
+}

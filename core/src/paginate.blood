@@ -2014,6 +2014,17 @@ priv fn box_is_fill_driven(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     cr.y + cr.h > content_end + 1.0
 }
 
+// A paragraph item whose lines all fit in `avail` but not its block-end padding and border:
+// Chrome breaks it before its last line (which keeps those with it), even against orphans,
+// rather than move the row (measured in grid and wrapping flex rows).
+priv fn lines_fit_without_end_inset(b: LayoutBox, avail: f64) -> bool {
+    if b.children.len() < 2u64 || !all_children_are_text_lines(b) {
+        return false
+    }
+    let last = b.children[b.children.len() - 1u64]
+    last.rect.y + last.rect.h - b.rect.y <= avail + FRAG_EPS
+}
+
 // Whether a grid item sits lower in its area than its top: aligned to the end or the centre
 // (align-self, else the container's align-items), or with an auto top margin.
 priv fn grid_item_aligned_down(style_pool: StylePool, it: LayoutBox, container_align: AlignItems) -> bool {
@@ -3839,7 +3850,9 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
                 for k in 0..items.len() {
                     if items[k] is .Some(it) {
                         let a_k = avail - rels[k]
-                        if a_k > 0.05 && rels[k] + it.rect.h > avail + FRAG_EPS && frag_min_first_h(p, it, 0u32, false, true) > a_k + FRAG_EPS {
+                        if a_k > 0.05 && rels[k] + it.rect.h > avail + FRAG_EPS && frag_min_first_h(p, it, 0u32, false, true) > a_k + FRAG_EPS
+                            && !lines_fit_without_end_inset(it, a_k)
+                        {
                             can_split = false
                         }
                         // A grid item moved down its area by its alignment (end, center) or an auto
@@ -4671,7 +4684,12 @@ priv fn split_box_vertical(
                 break
             }
         }
-        let too_few = fit == 0u64 || (fit < orphans && fit < n)
+        // All the lines fit and only the block-end padding/border does not: Chrome breaks before
+        // the last line to keep those with it, even against orphans (widows still pull lines
+        // when the orphans let them: 6 lines break 4 + 2, 2 lines 1 + 1).
+        let end_inset_break = fit + 1u64 == n && fit > 0u64 && !fill_driven
+            && used + all_kids[fit].rect.h <= avail_h + FRAG_EPS
+        let too_few = !end_inset_break && (fit == 0u64 || (fit < orphans && fit < n))
         if too_few && !force_progress && !allow_empty_head {
             box.children = move all_kids
             return (.None, .Some(move box))

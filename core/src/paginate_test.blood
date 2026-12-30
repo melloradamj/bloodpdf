@@ -2025,6 +2025,21 @@ test "paginate grid row with an end-aligned item past the page end moves whole" 
     assert pt_page_contains_text(out2.pages[0], "T1") && pt_page_contains_text(out2.pages[0], "START-ITEM")
 }
 
+// A two-line grid item whose lines fit at the page end but not its bottom padding breaks 1 + 1
+// (the last line keeps the padding), as Chrome does in grid and flex rows and in normal flow.
+test "paginate grid item breaks before its last line when only its bottom padding does not fit" {
+    let item = "<div style=\"padding: 6pt; font-size: 10pt; line-height: 12pt; background: #ff0000\">GL-ONE<br>GL-TWO</div>"
+    let html = pt_frag_html("<div style=\"height: 723.96pt\"></div><div style=\"display: grid\">$item</div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "GL-ONE")
+    assert pt_page_contains_text(out.pages[1], "GL-TWO")
+    // with room for neither the second line, the item moves whole (orphans)
+    let html2 = pt_frag_html("<div style=\"height: 730pt\"></div><div style=\"display: grid\">$item</div>")
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert !pt_page_contains_text(out2.pages[0], "GL-ONE")
+}
+
 test "paginate bottom-anchored absolute child of a fragmented block lands on its last page" {
     let html = pt_frag_html("<div style=\"position: relative; height: 900pt; border-bottom: 10pt solid #0000ff\"><p>ABS-TOP</p><div style=\"position: absolute; bottom: 20pt; left: 0\"><p>ABS-BOTTOM</p></div></div>")
     let out = pt_run_paginate(html, RenderOptions.default())

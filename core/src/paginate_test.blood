@@ -2646,3 +2646,15 @@ test "paint fx: background-position with edge offsets" {
     }
     assert n == 1u32
 }
+
+// The first child of a flow-root block keeps its top margin at the start of the document, also
+// when the block does not fit on the page (it was truncated as if after a break).
+test "paginate first page keeps a margin inside a flow-root block that runs on" {
+    let short = "<html><head><style>body { margin: 20px; font-size: 12px } .wrap { display: flow-root } h1 { font-size: 24px; margin: 16px 0 }</style></head><body><div class=\"wrap\"><h1>LONGX</h1><p>after</p></div></body></html>"
+    let tall = "<html><head><style>body { margin: 20px; font-size: 12px } .wrap { display: flow-root } h1 { font-size: 24px; margin: 16px 0 }</style></head><body><div class=\"wrap\"><h1>LONGX</h1><p>after</p><div style=\"height: 2000px\"></div></div></body></html>"
+    let o1 = pt_run_paginate(short, RenderOptions.default())
+    let o2 = pt_run_paginate(tall, RenderOptions.default())
+    let .Some(t1) = pt_page_find_text_run(o1.pages[0], "LONGX") else { assert false; return }
+    let .Some(t2) = pt_page_find_text_run(o2.pages[0], "LONGX") else { assert false; return }
+    assert pt_approx(t1.y, t2.y, 0.1)
+}

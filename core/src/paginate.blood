@@ -2067,6 +2067,13 @@ priv fn Paginator.apply_flow_gap(mut p: Paginator, gap: f64, next_h: f64, next_t
         return
     }
     if p.page_is_empty {
+        // Margins are truncated at a break, not at the start of the document: on the first page
+        // a margin that does not collapse with its parent's (a first child in a flow-root block
+        // without top padding or border) keeps its space, as in Chrome.
+        if p.cur_page == 0u32 && gap > 0.0 && gap <= p.remaining_h() {
+            p.cursor_y = p.cursor_y + gap
+            return
+        }
         p.keep_margin_after_forced_break(next_top_margin)
         return
     }

@@ -2112,15 +2112,20 @@ priv fn measure_node_intrinsic(
         let sz = svg_intrinsic_size(state.dom, node_id)
         // width="0" is no width; no size and no viewBox: the 300 x 150 default; only a ratio
         // (a viewBox): no natural width, so it adds nothing (Chrome: it fills what it is given,
-        // 0 in a shrink-to-fit box), unless a CSS height gives it one
+        // 0 in a shrink-to-fit box), unless a CSS height gives it one. width="<n>%" of the box
+        // being sized: like Chrome, a CSS height times the viewBox's ratio, else the 300px
+        // default (then the percentage of that is the used width).
+        let css_h_ratio = s.height.kind == LengthKind.Pt && sz.aspect_ratio > 0.0 && sz.has_viewbox
         let w = if sz.has_width || (sz.has_height && sz.has_viewbox) {
             sz.width
         } else if !sz.has_viewbox && sz.width_frac <= 0.0 {
             225.0
         } else if sz.width_frac <= 0.0 {
             if s.height.kind == LengthKind.Pt && sz.aspect_ratio > 0.0 { to_content_h(s, s.height.value, pad, border) * sz.aspect_ratio } else { 0.0 }
+        } else if css_h_ratio {
+            to_content_h(s, s.height.value, pad, border) * sz.aspect_ratio
         } else {
-            100.0
+            225.0
         }
         let outer = w + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
@@ -2654,13 +2659,20 @@ priv fn layout_svg_element(
     }
     let css_w = s.width.resolve_opt(avail_w)
     let css_h = s.height.resolve_opt(avail_h)
-    let eff_w: Option<f64> = if css_w is .Some(v) { .Some(to_content_w(s, v, pad, border)) } else { .None }
     let eff_h: Option<f64> = if css_h is .Some(v) { .Some(to_content_h(s, v, pad, border)) } else { .None }
     // The size from the width / height attributes (an outer <svg>'s are its CSS width / height,
     // SVG 2 §8.2): width="0" makes no box; a missing one is auto: with a viewBox the width fills
     // the containing block and the height follows the viewBox's ratio, without one the size is
     // the 300 x 150 default (CSS 2 §10.3.2).
     let inner_w = std.f64.max(0.0, avail_w - pad.left - pad.right - border.left - border.right)
+    // width="<n>%" with a CSS height: both are given, the ratio does not set the width
+    let eff_w: Option<f64> = if css_w is .Some(v) {
+        .Some(to_content_w(s, v, pad, border))
+    } else if sz.width_frac > 0.0 && eff_h.is_some() {
+        .Some(sz.width_frac * inner_w)
+    } else {
+        .None
+    }
     let nat_w = if sz.has_width || (sz.has_height && sz.has_viewbox) {
         sz.width
     } else if sz.width_frac > 0.0 {
@@ -2682,7 +2694,8 @@ priv fn layout_svg_element(
     // Render SVG at local (0, 0, cw, ch); paginate.blood translates via Matrix2D.translate!
     let target = Rect { x: 0.0, y: 0.0, w: cw, h: ch }
     let images = Map.new<u32, SvgImageRef>()
-    layout_svg_images(mut state, node_id, 0u32, mut images)
+    let visited: Vec<u32> = []
+    layout_svg_images(mut state, node_id, 0u32, mut images, mut visited)
     let cmds = render_svg_node_in_page(
         state.dom, node_id, target, mut fonts, s.color,
         state.styled.node_style.view_of(), state.styled.pool.styles.view_of(), mut state.svg_doc_ids, move images,
@@ -2782,14 +2795,26 @@ priv fn img_src_svg_natural(state: LayoutState, node_id: u32) -> Option<SvgNatur
     .None
 }
 
-// The pictures of the <image> elements of an inline <svg> (SVG 2 §5.7), by node.
-priv fn layout_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut out: Map<u32, SvgImageRef>) {
+// The pictures of the <image> elements of an inline <svg> (SVG 2 §5.7), by node, and of those
+// in the elements it points at elsewhere in the document (a symbol of another <svg>; `visited`:
+// the ones walked already).
+priv fn layout_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut out: Map<u32, SvgImageRef>, mut visited: Vec<u32>) {
     if node_id.to_u64() >= state.dom.nodes.len() || depth > 128u32 {
         return
     }
     let n = state.dom.nodes[node_id.to_u64()]
     if n.kind != NodeKind.Element {
         return
+    }
+    if n.data_len > 0u32 && visited.len() < 256u64 {
+        let targets = svg_node_ref_targets(state.dom, node_id, mut state.svg_doc_ids)
+        for t in targets {
+            let seen = for v in visited.view_of() { if v == t { break true } } else { false }
+            if !seen {
+                visited.push(t)
+                layout_svg_images(mut state, t, depth + 1u32, mut out, mut visited)
+            }
+        }
     }
     if std.text.eq_ignore_ascii_case(state.dom.node_tag(node_id), "image") {
         let (hs, he) = state.dom.node_attr_range(node_id, "href")
@@ -2804,7 +2829,7 @@ priv fn layout_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut 
     }
     let cid = n.first_child
     while cid != DOM_NONE {
-        layout_svg_images(mut state, cid, depth + 1u32, mut out)
+        layout_svg_images(mut state, cid, depth + 1u32, mut out, mut visited)
         cid = state.dom.nodes[cid.to_u64()].next_sibling
     }
 }

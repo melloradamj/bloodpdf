@@ -7703,12 +7703,13 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s
 }
 
-// The SVG properties svg.blood draws (SVG_PROP_NAMES there), and `font`, which goes to it as its
-// computed longhands.
-const CSS_SVG_PROPS: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;font;"
+// The SVG properties svg.blood draws (SVG_PROP_NAMES there), mask and filter (which it reads for
+// each element, warning about what it cannot draw), and `font`, which goes to it as its computed
+// longhands.
+const CSS_SVG_PROPS: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;marker-start;marker-mid;marker-end;marker;mask-type;mask;filter;font;"
 // The inherited SVG-only properties: an HTML element passes them on to an <svg> inside it
 // (color and the fonts reach the SVG through the computed style).
-const CSS_SVG_INHERITED: str = ";fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;fill-opacity;stroke-opacity;text-anchor;dominant-baseline;"
+const CSS_SVG_INHERITED: str = ";fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;fill-opacity;stroke-opacity;text-anchor;dominant-baseline;marker-start;marker-mid;marker-end;marker;"
 
 priv fn css_svg_font_longhands(style: ComputedStyle) -> str {
     let st = match style.font_style { FontStyle.Italic => "italic", FontStyle.Oblique => "oblique", _ => "normal" }
@@ -9971,6 +9972,15 @@ priv fn css_note_unsupported(prop: str, svg: bool, mut checked: Vec<str>, mut wa
     warnings.push(move msg)
 }
 
+// A property of an SVG element's style="": mask and filter are read by svg.blood, which warns
+// about the ones it cannot draw.
+priv fn css_note_unsupported_svg_inline(prop: str, mut checked: Vec<str>, mut warnings: Vec<str>) {
+    if prop == "mask" || prop == "filter" {
+        return
+    }
+    css_note_unsupported(prop, true, mut checked, mut warnings)
+}
+
 // The property names of a style="" value (with no comment), checked without parsing the values.
 priv fn css_note_inline_prop_names(text: str, svg: bool, mut checked: Vec<str>, mut warnings: Vec<str>) {
     let n = text.len()
@@ -9983,7 +9993,11 @@ priv fn css_note_inline_prop_names(text: str, svg: bool, mut checked: Vec<str>, 
             let raw = css_slice(text, start, i).trim()
             if !raw.is_empty() {
                 let name = if raw.starts_with("--") { raw } else { css_webkit_alias(std.text.ascii_lower_str(raw)) }
-                css_note_unsupported(name, svg, mut checked, mut warnings)
+                if svg {
+                    css_note_unsupported_svg_inline(name, mut checked, mut warnings)
+                } else {
+                    css_note_unsupported(name, false, mut checked, mut warnings)
+                }
             }
         }
         // Skip the value: up to the next `;` outside quotes and brackets.
@@ -10055,7 +10069,7 @@ pub fn css_warn_unsupported_inline_props(dom: DomTree, from_node: u64, mut warni
             if text.contains("/*") {
                 for d in parse_inline_declarations(text) {
                     if n.is_svg {
-                        css_note_unsupported(d.property, true, mut checked_svg, mut warnings)
+                        css_note_unsupported_svg_inline(d.property, mut checked_svg, mut warnings)
                     } else {
                         css_note_unsupported(d.property, false, mut checked, mut warnings)
                     }

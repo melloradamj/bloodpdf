@@ -3015,29 +3015,35 @@ test "an svg element the engine does not draw gives a warning; title, desc, meta
     // Such elements were skipped silently, so a caller could not send the page elsewhere
     let ok = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><title>t</title><desc>d</desc><metadata>m</metadata><defs><linearGradient id=\"g\"><stop offset=\"0\"/></linearGradient></defs><style>.a{fill:red}</style><g><rect class=\"a\" width=\"5\" height=\"5\"/><text x=\"1\" y=\"9\">a<tspan>b</tspan></text></g></svg>")
     assert ok.is_empty()
-    let ws = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><mask id=\"m\"><rect width=\"5\" height=\"5\" fill=\"#fff\"/></mask><mask id=\"m2\"/><filter id=\"f\"><feGaussianBlur stdDeviation=\"2\"/></filter><rect width=\"9\" height=\"9\" mask=\"url(#m)\" filter=\"url(#f)\"/><text><textPath href=\"#p\">x</textPath></text><foreignObject width=\"5\" height=\"5\"></foreignObject></svg>")
-    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: mask")
+    // mask, marker, textPath, switch and drop-shadow / colour-matrix filters are drawn (svg_test)
+    let ws = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><mask id=\"m\"><rect width=\"5\" height=\"5\" fill=\"#fff\"/></mask><mask id=\"m2\"/><filter id=\"f\"><feGaussianBlur stdDeviation=\"2\"/></filter><filter id=\"f2\"><feTurbulence/></filter><rect width=\"9\" height=\"9\" mask=\"url(#m)\" filter=\"url(#f)\"/><text><textPath href=\"#p\">x</textPath></text><foreignObject width=\"5\" height=\"5\"></foreignObject></svg>")
+    assert !engine_test_has_warning(ws.view_of(), "unsupported SVG element: mask")
     assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: filter")
-    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: feGaussianBlur")
-    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: textPath")
+    assert !engine_test_has_warning(ws.view_of(), "unsupported SVG element: feGaussianBlur")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: feTurbulence")
+    assert !engine_test_has_warning(ws.view_of(), "unsupported SVG element: textPath")
     assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: foreignObject")
     let fo = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><foreignObject width=\"5\" height=\"5\"><div>x</div></foreignObject></svg>")
     assert fo.len() == 1u64
     // Once per element name
     let n = for i in 0..ws.len() {
-        if ws[i] == "unsupported SVG element: mask" {
+        if ws[i] == "unsupported SVG element: filter" {
             break i
         }
     } else {
         0u64
     }
     for i in n + 1..ws.len() {
-        assert ws[i] != "unsupported SVG element: mask"
+        assert ws[i] != "unsupported SVG element: filter"
     }
-    // A symbol of another svg that the page uses, and an SVG picture in <img>
-    let used = engine_test_svg_warnings("<svg style=\"display:none\"><symbol id=\"s\"><marker id=\"mk\"/><path d=\"M0 0h5v5z\"/></symbol><symbol id=\"unused\"><switch/></symbol></svg><svg width=\"20\" height=\"20\"><use href=\"#s\"/></svg>")
-    assert engine_test_has_warning(used.view_of(), "unsupported SVG element: marker")
-    assert !engine_test_has_warning(used.view_of(), "unsupported SVG element: switch")
+    // A filter on a picture (which it would have to recolour), and the child a switch draws
+    let pic = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><filter id=\"g\"><feColorMatrix type=\"saturate\" values=\"0\"/></filter><g filter=\"url(#g)\"><image width=\"5\" height=\"5\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E\"/></g><switch><foreignObject requiredExtensions=\"http://example.com/x\"/><rect width=\"2\" height=\"2\"/><foreignObject/></switch></svg>")
+    assert engine_test_has_warning(pic.view_of(), "unsupported SVG element: filter")
+    assert !engine_test_has_warning(pic.view_of(), "unsupported SVG element: foreignObject")
+    // A symbol of another svg that the page uses
+    let used = engine_test_svg_warnings("<svg style=\"display:none\"><symbol id=\"s\"><animate/><path d=\"M0 0h5v5z\"/></symbol><symbol id=\"unused\"><foreignObject/></symbol></svg><svg width=\"20\" height=\"20\"><use href=\"#s\"/></svg>")
+    assert engine_test_has_warning(used.view_of(), "unsupported SVG element: animate")
+    assert !engine_test_has_warning(used.view_of(), "unsupported SVG element: foreignObject")
     let img = engine_test_svg_warnings("<img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Canimate attributeName='x'/%3E%3C/svg%3E\">")
     assert engine_test_has_warning(img.view_of(), "unsupported SVG element: animate")
     // A standalone SVG picture's <style> is not applied (no page cascade)
@@ -3284,4 +3290,32 @@ test "engine streamed table rows match tr:last-child only at the table's end" {
     assert res.page_count >= 3u32
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "1 0 0 rg") == 1u32
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0 1 0 rg") == 1u32
+}
+
+test "an svg mask and a gradient stroke become PDF soft masks over a transparency group" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<svg width=\"200\" height=\"100\"><defs><mask id=\"m\"><rect width=\"100\" height=\"100\" fill=\"white\"/></mask><mask id=\"a\" mask-type=\"alpha\"><rect width=\"100\" height=\"100\"/></mask><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"red\"/><stop offset=\"1\" stop-color=\"blue\"/></linearGradient></defs><rect width=\"80\" height=\"80\" fill=\"red\" mask=\"url(#m)\"/><rect x=\"100\" width=\"80\" height=\"80\" fill=\"none\" stroke=\"url(#g)\" stroke-width=\"8\"/></svg>"
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    assert res.warnings.is_empty()
+    assert engine_test_count_ascii(b, "/SMask << /Type /Mask /S /Luminosity") == 1u32
+    assert engine_test_count_ascii(b, "/SMask << /Type /Mask /S /Alpha") == 1u32
+    // The luminosity mask's group is in RGB (its luminance is read from it)
+    assert engine_test_bytes_contains_ascii(b, "/Group << /Type /Group /S /Transparency /CS /DeviceRGB >>")
+    let (missing, pages, _) = rc_check_pdf(b)
+    assert pages == 1u32
+    assert missing.is_empty()
+}
+
+test "an image in a symbol that an svg borrows from another svg is drawn" {
+    // Only the pictures of the drawn svg were resolved, so the symbol's <image> drew nothing
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let pic = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='%23f00'/%3E%3C/svg%3E"
+    let html = "<svg width=\"0\" height=\"0\"><symbol id=\"ic\" viewBox=\"0 0 10 10\"><image width=\"10\" height=\"10\" href=\"$pic\"/></symbol></svg><svg width=\"40\" height=\"40\"><use href=\"#ic\"/></svg>"
+    let res = render_html_to_pdf(html, opts)
+    assert res.warnings.is_empty()
+    // The picture's red square, drawn by its own SVG commands
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "1 0 0 rg")
 }

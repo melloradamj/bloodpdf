@@ -882,3 +882,281 @@ priv fn svg_test_fill_bbox(cmds: [DrawCommand]) -> Rect {
     }
     Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
 }
+
+// The index of the first command that is a BeginSoftMask, or the length.
+priv fn svg_test_soft_mask_at(cmds: [DrawCommand]) -> u64 {
+    for i in 0..cmds.len() {
+        if cmds[i] is DrawCommand.BeginSoftMask { .. } { return i }
+    }
+    cmds.len()
+}
+
+priv fn svg_test_count_paths(cmds: [DrawCommand]) -> u64 {
+    let n: u64 = 0
+    for c in cmds {
+        if c is DrawCommand.DrawPath { .. } { n += 1 }
+    }
+    n
+}
+
+test "svg stroke with a gradient or a pattern is painted through the stroke as an alpha mask" {
+    // Such strokes drew nothing
+    let markup = """
+    <svg viewBox="0 0 200 100" width="200" height="100" overflow="visible">
+      <defs>
+        <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        <linearGradient id="gu" gradientUnits="userSpaceOnUse" x1="0" x2="200"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        <pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2"/></pattern>
+      </defs>
+      <rect x="20" y="20" width="100" height="50" fill="none" stroke="url(#g)" stroke-width="10"/>
+    </svg>
+    """
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black())
+    let at = svg_test_soft_mask_at(cmds.view_of())
+    assert at + 2 < cmds.len()
+    match cmds[at] {
+        DrawCommand.BeginSoftMask { mask, alpha } => {
+            assert alpha
+            assert mask.len() == 1
+            match mask[0] {
+                DrawCommand.DrawPath { path } => {
+                    assert path.stroke_color.is_some() && path.fill_color.is_none()
+                    assert svg_test_near(path.stroke_width, 10.0)
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    match cmds[at + 1] {
+        DrawCommand.DrawPath { path } => {
+            // The gradient on a rect around the stroke, its stops moved so that t is 0 at the
+            // shape's left edge (x 20) and 1 at its right edge (x 120)
+            let .Some(lg) = path.fill_gradient else { assert false; return }
+            let bb = svg_ops_bbox(path.ops.view_of())
+            assert bb.x < 15.0 && bb.x + bb.w > 125.0
+            assert svg_test_near(lg.angle_deg, 90.0)
+            assert std.f64.abs(bb.x + lg.stops[0].offset * bb.w - 20.0) < 0.05
+            assert std.f64.abs(bb.x + lg.stops[1].offset * bb.w - 120.0) < 0.05
+        }
+        _ => assert false
+    }
+    match cmds[at + 2] { DrawCommand.EndSoftMask => {}, _ => assert false }
+
+    // A horizontal line has no height: an objectBoundingBox gradient paints nothing (as in
+    // Chrome), a userSpaceOnUse one does; a pattern stroke fills the rect with the pattern
+    let lines = """
+    <svg viewBox="0 0 200 100" width="200" height="100">
+      <defs>
+        <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        <linearGradient id="gu" gradientUnits="userSpaceOnUse" x1="0" x2="200"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        <pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2"/></pattern>
+      </defs>
+      <line x1="0" y1="10" x2="200" y2="10" stroke="url(#g)" stroke-width="4"/>
+      <line x1="0" y1="20" x2="200" y2="20" stroke="url(#gu)" stroke-width="4"/>
+      <path d="M0 40 L100 90" style="stroke:url(#p)" stroke-width="6"/>
+    </svg>
+    """
+    let lc = render_svg_str(lines, Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black())
+    let masks: u64 = 0
+    let pattern_in_mask = false
+    let inside = false
+    for c in lc.view_of() {
+        match c {
+            DrawCommand.BeginSoftMask { .. } => { masks += 1; inside = true }
+            DrawCommand.EndSoftMask => { inside = false }
+            DrawCommand.FillPattern { .. } => { if inside { pattern_in_mask = true } }
+            _ => {}
+        }
+    }
+    assert masks == 2
+    assert pattern_in_mask
+}
+
+test "svg markers are drawn at the vertices, turned by orient and scaled by the stroke width" {
+    let markup = """
+    <svg viewBox="0 0 200 100" width="200" height="100" overflow="visible">
+      <defs>
+        <marker id="a" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="red"/></marker>
+        <marker id="d" markerWidth="4" markerHeight="4" refX="2" refY="2" markerUnits="userSpaceOnUse"><circle cx="2" cy="2" r="2"/></marker>
+      </defs>
+      <polyline points="0,0 100,0 100,50" fill="none" stroke="black" stroke-width="2" marker-start="url(#a)" marker-mid="url(#d)" marker-end="url(#a)"/>
+      <rect width="10" height="10" marker-start="url(#d)"/>
+    </svg>
+    """
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black())
+    // The polyline, three markers (each clipped to its viewport), and the rect (no markers)
+    assert svg_test_count_paths(cmds.view_of()) == 5
+    let tips: Vec<(f64, f64)> = []
+    let firsts: Vec<(f64, f64)> = []
+    for c in cmds.view_of() {
+        if c is DrawCommand.DrawPath { path } {
+            if path.fill_color == .Some(Color.rgb(255, 0, 0)) {
+                // The arrow's tip (10, 5) is refX / refY: at the vertex
+                match path.ops[1] { PathOp.LineTo { x, y } => tips.push((x, y)), _ => assert false }
+                match path.ops[0] { PathOp.MoveTo { x, y } => firsts.push((x, y)), _ => assert false }
+            }
+        }
+    }
+    assert tips.len() == 2
+    let (sx, sy) = tips[0]
+    assert svg_test_near(sx, 0.0) && svg_test_near(sy, 0.0)
+    // auto-start-reverse: the start arrow points back (its tail to the right of the tip),
+    // 5 x 2 (stroke width) = 10 long
+    let (fx, _) = firsts[0]
+    assert svg_test_near(fx, 10.0)
+    let (ex, ey) = tips[1]
+    assert svg_test_near(ex, 100.0) && svg_test_near(ey, 50.0)
+    // The end arrow points down (the segment into the last vertex): its tail is above the tip
+    let (_, efy) = firsts[1]
+    assert svg_test_near(efy, 40.0)
+}
+
+test "svg mask draws the element through the mask's luminance or alpha" {
+    let markup = """
+    <svg viewBox="0 0 200 100" width="200" height="100" overflow="visible">
+      <defs>
+        <mask id="m"><rect width="200" height="100" fill="white"/><circle cx="50" cy="50" r="20" fill="black"/></mask>
+        <mask id="ma" style="mask-type:alpha"><rect width="200" height="100" fill="black"/></mask>
+        <mask id="empty"></mask>
+      </defs>
+      <rect width="100" height="100" fill="red" mask="url(#m)"/>
+      <rect x="100" width="100" height="100" fill="blue" style="mask:url(#ma)"/>
+      <rect width="10" height="10" fill="green" mask="url(#empty)"/>
+    </svg>
+    """
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black())
+    let kinds: Vec<bool> = []
+    let begins: u64 = 0
+    let ends: u64 = 0
+    for c in cmds.view_of() {
+        match c {
+            DrawCommand.BeginSoftMask { mask, alpha } => {
+                begins += 1
+                kinds.push(alpha)
+                // The mask region clip, then the mask's shapes
+                match mask[1] { DrawCommand.ClipPath { .. } => {}, _ => assert false }
+                assert svg_test_count_paths(mask.view_of()) >= 1
+            }
+            DrawCommand.EndSoftMask => { ends += 1 }
+            DrawCommand.DrawPath { path } => {
+                // An empty mask hides the element
+                assert path.fill_color != .Some(Color.rgb(0, 128, 0))
+            }
+            _ => {}
+        }
+    }
+    assert begins == 2 && ends == 2
+    assert !kinds[0] && kinds[1]
+}
+
+test "svg switch draws its first child whose conditions pass" {
+    let markup = """
+    <svg viewBox="0 0 100 100" width="100" height="100">
+      <switch>
+        <rect requiredExtensions="http://example.com/x" width="10" height="10" fill="red"/>
+        <rect systemLanguage="fr, de" width="10" height="10" fill="red"/>
+        <rect systemLanguage="en-GB" width="10" height="10" fill="green"/>
+        <rect width="10" height="10" fill="red"/>
+      </switch>
+      <rect systemLanguage="fr" width="10" height="10" fill="red"/>
+    </svg>
+    """
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg, Color.black())
+    assert svg_test_count_paths(cmds.view_of()) == 1
+    for c in cmds.view_of() {
+        if c is DrawCommand.DrawPath { path } {
+            assert path.fill_color == .Some(Color.rgb(0, 128, 0))
+        }
+    }
+}
+
+test "svg textPath places each character along the path, turned to it" {
+    let markup = """
+    <svg viewBox="0 0 300 300" width="300" height="300">
+      <defs><path id="up" d="M100 200 L100 0"/></defs>
+      <text font-size="20"><textPath href="#up">ABC</textPath></text>
+      <text font-size="20"><textPath href="#up" startOffset="190">XYZ</textPath></text>
+    </svg>
+    """
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 300.0, h: 300.0 }, mut reg, Color.black())
+    let texts: Vec<str> = []
+    let first_m: Option<Matrix2D> = .None
+    for c in cmds.view_of() {
+        match c {
+            DrawCommand.Transform { matrix } => { if first_m.is_none() { first_m = .Some(matrix) } }
+            DrawCommand.DrawText { run } => texts.push(run.text.clone())
+            _ => {}
+        }
+    }
+    // One run per character; past the path's end (startOffset 190 of 200) only the first fits
+    assert texts.len() == 4
+    assert texts[0] == "A" && texts[1] == "B" && texts[2] == "C" && texts[3] == "X"
+    // The path goes up: the glyphs are turned by -90 degrees at its start (100, 200)
+    let .Some(m) = first_m else { assert false; return }
+    assert svg_test_near(m.a, 0.0) && svg_test_near(m.b, -1.0) && svg_test_near(m.c, 1.0)
+    assert svg_test_near(m.e, 100.0) && m.f < 200.0 && m.f > 180.0
+}
+
+test "svg drop shadow and colour matrix filters are drawn as layers" {
+    let markup = """
+    <svg viewBox="0 0 200 100" width="200" height="100" overflow="visible">
+      <defs>
+        <filter id="ds"><feDropShadow dx="4" dy="4" stdDeviation="0" flood-color="black" flood-opacity="0.5"/></filter>
+        <filter id="gray"><feColorMatrix type="saturate" values="0"/></filter>
+        <filter id="old"><feGaussianBlur in="SourceAlpha" stdDeviation="2"/><feOffset dx="3" dy="3" result="o"/><feFlood flood-color="blue"/><feComposite in2="o" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+        <filter id="blur"><feGaussianBlur stdDeviation="3"/></filter>
+      </defs>
+      <rect width="50" height="50" fill="red" filter="url(#ds)"/>
+    </svg>
+    """
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black())
+    // The filter region clip, the shadow (black at half alpha, moved 4, 4), then the rect
+    let paths: Vec<VectorPath> = []
+    let moved = false
+    for c in cmds.view_of() {
+        match c {
+            DrawCommand.DrawPath { path } => paths.push(path.clone())
+            DrawCommand.Transform { matrix } => { if svg_test_near(matrix.e, 4.0) && svg_test_near(matrix.f, 4.0) { moved = true } }
+            _ => {}
+        }
+    }
+    assert moved
+    assert paths.len() == 2
+    assert paths[0].fill_color == .Some(Color.black()) && svg_test_near(paths[0].fill_opacity, 0.5)
+    assert paths[1].fill_color == .Some(Color.rgb(255, 0, 0))
+
+    // saturate(0) in linear RGB: red becomes the grey Chrome draws
+    let gray = render_svg_str(markup.replace("url(#ds)", "url(#gray)"), Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black())
+    for c in gray.view_of() {
+        if c is DrawCommand.DrawPath { path } {
+            let .Some(fc) = path.fill_color else { assert false; return }
+            assert fc.r == fc.g && fc.g == fc.b && fc.r > 110u8 && fc.r < 135u8
+        }
+    }
+    // The classic blur / offset / flood / composite / merge shadow: blue silhouette layers
+    // under the red rect
+    let old = render_svg_str(markup.replace("url(#ds)", "url(#old)"), Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black())
+    let blue: u64 = 0
+    let last_red = false
+    for c in old.view_of() {
+        if c is DrawCommand.DrawPath { path } {
+            let col = path.fill_color ?? (path.stroke_color ?? Color.white())
+            if col == Color.rgb(0, 0, 255) { blue += 1 }
+            last_red = col == Color.rgb(255, 0, 0)
+        }
+    }
+    assert blue >= 3 && last_red
+    // A blur of the element itself needs pixels: it is drawn unfiltered, and the page warns
+    let ws: Vec<str> = []
+    let plain = render_svg_str_noting(markup.replace("url(#ds)", "url(#blur)"), Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black(), mut ws)
+    assert svg_test_count_paths(plain.view_of()) == 1
+    let warned = for w in ws.view_of() { if w == "unsupported SVG element: filter" { break true } } else { false }
+    assert warned
+}

@@ -940,6 +940,10 @@ priv fn svg_note_unsupported(dom: DomTree, node_id: u32, depth: u32, standalone:
             warnings.push(msg)
         }
     }
+    // A foreignObject holds HTML: its one warning is enough
+    if lower == "foreignobject" {
+        return
+    }
     let cid = n.first_child
     while cid != DOM_NONE {
         svg_note_unsupported(dom, cid, depth + 1, standalone, mut warnings)

@@ -2999,6 +2999,8 @@ test "an svg element the engine does not draw gives a warning; title, desc, meta
     assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: feGaussianBlur")
     assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: textPath")
     assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: foreignObject")
+    let fo = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><foreignObject width=\"5\" height=\"5\"><div>x</div></foreignObject></svg>")
+    assert fo.len() == 1u64
     // Once per element name
     let n = for i in 0..ws.len() {
         if ws[i] == "unsupported SVG element: mask" {

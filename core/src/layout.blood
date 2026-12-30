@@ -4659,6 +4659,12 @@ priv fn truncate_run_end_keep(
     if ell_w >= max_w {
         return fonts.shape_run(run.font_id, ell, run.font_size, run.color, run.x, run.y, run.letter_spacing, 0.0)
     }
+    // Blink (NGLineTruncator) takes the ellipsis width rounded up to a LayoutUnit (1/64 px) and
+    // keeps the characters that end within the rest, measured as shaped in the whole text (a
+    // character's advance has its kerning with the next one): text that fits with the ellipsis
+    // only within those hundredths loses its last character (or space)
+    let lu: f64 = 0.75 / 64.0
+    let text_max = max_w - std.f64.ceil(ell_w / lu - 0.000001) * lu + 0.0001
     let cps = decode_utf8_codepoints(run.text)
     let keep: Vec<u32> = []
     let cur_w = 0.0
@@ -4669,7 +4675,8 @@ priv fn truncate_run_end_keep(
         let cw = fonts.measure_codepoint(run.font_id, cp, run.font_size) + run.letter_spacing
             + (if font_is_word_separator_cp(cp) { word_spacing } else { 0.0 })
             + (if prev_cp != 0u32 { fonts.measure_pair_adjust(run.font_id, prev_cp, cp, run.font_size, allow_liga) } else { 0.0 })
-        if cur_w + cw + ell_w > max_w + 0.01 {
+        let next_kern = if i + 1u64 < cps.len() { fonts.measure_pair_adjust(run.font_id, cp, cps[i + 1u64], run.font_size, allow_liga) } else { 0.0 }
+        if cur_w + cw + next_kern > text_max {
             break
         }
         keep.push(cp)
@@ -5037,7 +5044,6 @@ priv fn layout_inline_atoms_floats_ex(
     let bs_overflow_wrap = block_style.overflow_wrap_break
     let bs_text_overflow = block_style.text_overflow
     let bs_overflow = block_style.overflow
-    let bs_white_space = block_style.white_space
     let bs_direction = block_style.direction
     let bs_dir_auto = block_style.dir_auto || block_style.unicode_bidi == UnicodeBidi.Plaintext
     let bs_bidi_override = block_style.unicode_bidi == UnicodeBidi.BidiOverride
@@ -5443,9 +5449,10 @@ priv fn layout_inline_atoms_floats_ex(
     let line_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(line_ranges.len())
     let cur_y = start_y
     let total_lines = line_ranges.len()
+    // Any line that overflows gets the ellipsis, whatever the white-space (pre, or a long word
+    // in wrapping text), as in Chrome
     let do_ellipsis = bs_text_overflow == TextOverflow.Ellipsis
         && bs_overflow != Overflow.Visible
-        && bs_white_space == WhiteSpace.Nowrap
     let is_rtl = if bs_dir_auto {
         let auto_cps: Vec<u32> = []
         for ai in 0..atoms.len() {
@@ -10156,9 +10163,12 @@ priv fn clamp_line_add_ellipsis(mut atoms: Vec<InlineAtom>, mut fonts: FontRegis
     let lsp = atoms[j].props.letter_spacing
     let ell = ellipsis_text(fonts, fid)
     let ell_w = fonts.measure_text(fid, ell, fs, lsp)
+    // as truncate_run_end_keep: the ellipsis width rounded up to a LayoutUnit (1/64 px)
+    let lu: f64 = 0.75 / 64.0
+    let ell_fit = std.f64.ceil(ell_w / lu - 0.000001) * lu
     let k = j
     let guard: u32 = 0u32
-    while line_w + ell_w > avail_w + 0.01 && guard < 4096u32 {
+    while line_w + ell_fit > avail_w + 0.0001 && guard < 4096u32 {
         guard = guard + 1u32
         let cut = match atoms[k].kind {
             InlineAtomKind.Word { text } => {

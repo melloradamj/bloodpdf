@@ -5810,3 +5810,26 @@ test "-webkit-line-clamp clamps a vertical -webkit-box to N lines with an ellips
     // -webkit-line-clamp on a box that is no vertical -webkit-box does nothing
     assert lt_must_id(lo, "d").rect.h > 30.0
 }
+
+// text-overflow: ellipsis as Chrome (NGLineTruncator): the ellipsis width is rounded up to a
+// LayoutUnit (1/64 px), so text that fits with the ellipsis only within that rounding loses its
+// last character (here the space); and any overflowing line gets the ellipsis, also with
+// white-space: pre or a long word in wrapping text (it used to need nowrap).
+test "text-overflow ellipsis rounds its width like Chrome and applies to pre text" {
+    let fonts = FontRegistry.new()
+    let s = ComputedStyle.default()
+    let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+    let ell = ellipsis_text(fonts, fid)
+    let w = fonts.measure_text(fid, "Hello world ", 10.0, 0.0) + fonts.measure_text(fid, ell, 10.0, 0.0)
+    let html = """
+    <html><body style="margin:0"><div id="a" style="width:${w}pt;font-size:10pt;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Hello world again</div>
+    <div id="b" style="width:60pt;font-size:10pt;white-space:pre;overflow:hidden;text-overflow:ellipsis">Hello world again and more</div>
+    <div id="c" style="width:60pt;font-size:10pt;overflow:hidden;text-overflow:ellipsis">Supercalifragilisticexpialidocious word</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let want = "Hello world"
+    want.push(ell)
+    assert lt_text_of(lo, "a") == want
+    assert lt_text_of(lo, "b").ends_with(ell)
+    assert lt_text_of(lo, "c").contains(ell)
+}

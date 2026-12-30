@@ -6276,12 +6276,13 @@ priv fn css_parse_string_set(raw: str) -> Vec<StringSetOp> {
 }
 
 priv fn css_parse_justify_items(v_lower: str) -> Option<JustifyItems> {
-    match packed_str_idx(";stretch;start;flex-start;left;end;flex-end;right;center;auto;", v_lower) {
+    match packed_str_idx(";stretch;start;flex-start;left;end;flex-end;right;center;auto;normal;", v_lower) {
         0 => .Some(JustifyItems.Stretch)
         1 | 2 | 3 => .Some(JustifyItems.Start)
         4 | 5 | 6 => .Some(JustifyItems.End)
         7 => .Some(JustifyItems.Center)
         8 => .Some(JustifyItems.Auto)
+        9 => .Some(JustifyItems.Normal)
         _ => .None
     }
 }
@@ -6664,24 +6665,26 @@ priv fn css_apply_grid_end_line(mut gp: GridPlacement, lower: str, allow_neg_one
 }
 
 priv fn css_parse_align_items_kw(s: str, cur: AlignItems) -> AlignItems {
-    match packed_str_idx(";stretch;flex-start;start;flex-end;end;center;baseline;", s) {
+    match packed_str_idx(";stretch;flex-start;start;flex-end;end;center;baseline;normal;", s) {
         0 => AlignItems.Stretch
         1 | 2 => AlignItems.FlexStart
         3 | 4 => AlignItems.FlexEnd
         5 => AlignItems.Center
         6 => AlignItems.Baseline
+        7 => AlignItems.Normal
         _ => cur
     }
 }
 
 priv fn css_parse_align_self_kw(s: str, cur: AlignSelf) -> AlignSelf {
-    match packed_str_idx(";auto;stretch;flex-start;start;flex-end;end;center;baseline;", s) {
+    match packed_str_idx(";auto;stretch;flex-start;start;flex-end;end;center;baseline;normal;", s) {
         0 => AlignSelf.Auto
         1 => AlignSelf.Stretch
         2 | 3 => AlignSelf.FlexStart
         4 | 5 => AlignSelf.FlexEnd
         6 => AlignSelf.Center
         7 => AlignSelf.Baseline
+        8 => AlignSelf.Normal
         _ => cur
     }
 }

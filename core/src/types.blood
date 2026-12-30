@@ -781,6 +781,8 @@ pub enum JustifyItems {
     End
     Center
     Auto
+    // `normal`: stretch, except start for a grid item with a natural aspect ratio (an image)
+    Normal
 }
 
 @derive(Copy, Eq, Show)
@@ -1091,6 +1093,8 @@ pub enum AlignItems {
     FlexEnd
     Center
     Baseline
+    // `normal` (the initial value): stretch for flex items; for grid items as JustifyItems.Normal
+    Normal
 }
 
 @derive(Copy, Eq, Show)
@@ -1101,6 +1105,7 @@ pub enum AlignSelf {
     FlexEnd
     Center
     Baseline
+    Normal
 }
 
 @derive(Copy, Eq, Show)
@@ -1726,7 +1731,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         flex_direction: FlexDirection.Row
         flex_wrap: FlexWrap.Nowrap
         justify_content: JustifyContent.Normal
-        align_items: AlignItems.Stretch
+        align_items: AlignItems.Normal
         align_self: AlignSelf.Auto
         flex_grow: 0.0
         flex_shrink: 1.0
@@ -1764,7 +1769,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         clip_path: ClipPathSpec.None
         transform_origin: TransformOrigin.center()
         align_content: AlignContent.Stretch
-        justify_items: JustifyItems.Stretch
+        justify_items: JustifyItems.Normal
         justify_self: JustifyItems.Auto
         grid_template_areas: []
         grid_area: ""

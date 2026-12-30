@@ -11929,9 +11929,17 @@ priv fn flex_first_baseline_offset(b: LayoutBox, runs: TextRunPool) -> f64 {
     b.rect.h
 }
 
+// align-self for a flex item: `normal` behaves as stretch.
 priv fn resolve_item_align(container_align: AlignItems, item_self: AlignSelf) -> AlignItems {
+    let a = resolve_grid_item_align(container_align, item_self)
+    if a == AlignItems.Normal { AlignItems.Stretch } else { a }
+}
+
+// align-self for a grid item, `normal` kept (grid_item_stretches decides it).
+priv fn resolve_grid_item_align(container_align: AlignItems, item_self: AlignSelf) -> AlignItems {
     match item_self {
         AlignSelf.Auto => container_align
+        AlignSelf.Normal => AlignItems.Normal
         AlignSelf.Stretch => AlignItems.Stretch
         AlignSelf.FlexStart => AlignItems.FlexStart
         AlignSelf.FlexEnd => AlignItems.FlexEnd
@@ -12933,9 +12941,13 @@ priv fn layout_grid_box_impl(
         let ps = state.styled.pool.styles[p.style_id.to_u64()]
         let cm = resolve_margin(ps, span_w)
         let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
+        let ratio_item = grid_item_is_ratio_replaced(state, p.node_id)
         let forced_w: Option<f64> = if ps.width.is_auto() {
-            if eff_j == JustifyItems.Stretch || eff_j == JustifyItems.Auto {
+            if grid_item_justify_stretches(eff_j, ratio_item) {
                 .Some(std.f64.max(0.0, span_w - cm.left - cm.right))
+            } else if ratio_item {
+                // its natural size (or the width its ratio gives a stretched height, below)
+                .None
             } else {
                 let hm = std.f64.max(0.0, cm.left) + std.f64.max(0.0, cm.right)
                 .Some(std.f64.min(std.f64.max(0.0, col_items[i].max_c - hm) + 0.5, std.f64.max(0.0, span_w - hm)))
@@ -12943,7 +12955,20 @@ priv fn layout_grid_box_impl(
         } else {
             .None
         }
-        let b = layout_element(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, forced_w)
+        // A picture's percentage height resolves against its grid area when the rows it spans
+        // have fixed sizes (its width then follows from its ratio).
+        let item_avail_h = if ratio_item && ps.height.kind == LengthKind.Percent {
+            let ah = 0.0
+            let fixed = true
+            for r in p.row..(p.row + p.row_span) {
+                let tr = if r < grid_tpl_rows.len() { grid_tpl_rows[r] } else { grid_auto_track(grid_auto_rows.view_of(), r - grid_tpl_rows.len()) }
+                if tr.kind == TrackSizeKind.Pt { ah = ah + tr.value } else { fixed = false }
+            }
+            if fixed { ah + s_row_gap * (p.row_span - 1u64).to_f64() } else { child_avail_h }
+        } else {
+            child_avail_h
+        }
+        let b = layout_element(mut state, mut fonts, p.node_id, span_w, item_avail_h, href, forced_w)
         item_boxes.push(.Some(move b))
     }
 
@@ -12995,11 +13020,31 @@ priv fn layout_grid_box_impl(
         let .Some(b) = std.mem.take(mut item_boxes[i]) else { continue }
         let bm = box_margin(b, state.edges)
         let ps = state.styled.pool.styles[p.style_id.to_u64()]
+        let ps_h_auto = ps.height.is_auto()
+        let ps_w_auto = ps.width.is_auto()
+        let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
+        let eff_align = resolve_grid_item_align(s_align_items, ps.align_self)
         let span_w = item_span_ws[i]
         let last_r = p.row + p.row_span - 1u64
         let span_h = row_off[last_r] + row_h[last_r] - row_off[p.row]
-        let eff_align = resolve_item_align(s_align_items, ps.align_self)
-        if eff_align == AlignItems.Stretch && ps.height.is_auto() {
+        let ratio_item = grid_item_is_ratio_replaced(state, p.node_id)
+        let a_stretch = eff_align == AlignItems.Stretch || (eff_align == AlignItems.Normal && !ratio_item)
+        if a_stretch && ps_h_auto && ratio_item && ps_w_auto
+            && !grid_item_justify_stretches(eff_j, ratio_item) && b.rect.h > 0.001
+        {
+            // A picture stretched only in the block axis: its width follows from the stretched
+            // height and its ratio (Chrome: a 40x20 image in a 45pt row is 90pt wide).
+            let pad = box_padding(b, state.edges)
+            let bdr = box_border(b, state.edges)
+            let v_ch = pad.top + pad.bottom + bdr.top + bdr.bottom
+            let h_ch = pad.left + pad.right + bdr.left + bdr.right
+            let ch0 = b.rect.h - v_ch
+            let target_ch = std.f64.max(0.0, span_h - bm.top - bm.bottom - v_ch)
+            if ch0 > 0.001 && std.f64.abs(target_ch - ch0) > 0.001 {
+                let new_w = (b.rect.w - h_ch) * target_ch / ch0 + h_ch
+                b = layout_element(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, .Some(new_w))
+            }
+        } else if a_stretch && ps_h_auto {
             // Stretched to its grid area; it only keeps its content height
             // when its automatic minimum size is content-based (an item in
             // fixed-size rows shrinks to them and its content overflows).
@@ -13013,7 +13058,6 @@ priv fn layout_grid_box_impl(
             AlignItems.Center => (span_h - b.rect.h) * 0.5
             _ => bm.top
         }
-        let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
         // justify-self start / end are inline-start / inline-end: in RTL measure from the area's right edge
         let (j_ms, j_me) = if s_is_rtl { (bm.right, bm.left) } else { (bm.left, bm.right) }
         let x_off = match eff_j {
@@ -13036,6 +13080,17 @@ priv fn layout_grid_box_impl(
         mut state, mut fonts, BoxKind.Grid, node_id, sid, pad, border, margin,
         box_w, auto_ch, definite_ch, avail_h, v_chrome, is_abs_cb, abs_mark, href, move children_boxes,
     )
+}
+
+// An <img> or <svg> grid item: `normal` self-alignment behaves as start for it, not stretch
+// (CSS Grid §6.2, Box Alignment §6.1: a box with a natural aspect ratio).
+priv fn grid_item_is_ratio_replaced(state: LayoutState, node_id: u32) -> bool {
+    let tag = state.dom.node_tag(node_id)
+    tag == "img" || is_svg_tag(tag, state.dom.nodes[node_id.to_u64()].is_svg)
+}
+
+priv fn grid_item_justify_stretches(eff_j: JustifyItems, ratio_item: bool) -> bool {
+    eff_j == JustifyItems.Stretch || (!ratio_item && (eff_j == JustifyItems.Auto || eff_j == JustifyItems.Normal))
 }
 
 priv fn grid_line_to_index(line: i32, num_tracks: u64) -> i64 {

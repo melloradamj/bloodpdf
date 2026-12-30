@@ -5742,3 +5742,25 @@ test "content after an empty cleared block starts from its top margin edge" {
     let _ = lt_must_id(lo, "c")
     assert lt_approx(lt_must_id(lo, "cp").rect.y - (cw.y + cw.h), 4.5, 0.01)
 }
+
+// CSS Grid §6.2 / Box Alignment §6.1: `normal` self-alignment (the initial value) stretches a
+// grid item, but an image (a box with a natural aspect ratio) behaves as `start` and keeps its
+// natural size, as in Chrome; it used to be stretched to its column and row. An explicit
+// `stretch` still stretches it; stretched in the block axis only, its width follows its ratio.
+test "a grid item image keeps its natural size unless stretch is explicit" {
+    let u = lt_svg_uri("width='40' height='20'")
+    let body = """
+    <div style="display:grid;width:200px;grid-template-columns:100px 100px;grid-template-rows:50px"><img id="a" src="$u"><div id="t1">text</div></div>
+    <div style="display:grid;width:200px;grid-template-columns:100px 100px;grid-template-rows:50px"><img id="b" src="$u" style="justify-self:stretch;align-self:stretch"><div>text</div></div>
+    <div style="display:grid;width:200px;grid-template-columns:100px 100px"><img id="c" src="$u" style="align-self:stretch"><div style="height:60px">tall</div></div>
+    <div style="display:grid;width:200px;grid-template-columns:100px 100px;grid-template-rows:50px"><img id="d" src="$u" style="height:100%"><div>text</div></div>
+    <div style="display:grid;width:200px;grid-template-columns:100px 100px;grid-template-rows:50px"><div id="e">x</div><div>text</div></div>
+    """
+    let lo = lt_run_layout(lt_svg_img_page(body), 500.0, 800.0)
+    assert lt_rect_is(lt_must_id(lo, "a").rect, 30.0, 15.0)
+    assert lt_rect_is(lt_must_id(lo, "b").rect, 75.0, 37.5)
+    assert lt_rect_is(lt_must_id(lo, "c").rect, 90.0, 45.0)
+    assert lt_rect_is(lt_must_id(lo, "d").rect, 75.0, 37.5)
+    // a non-replaced item still stretches
+    assert lt_rect_is(lt_must_id(lo, "e").rect, 75.0, 37.5)
+}

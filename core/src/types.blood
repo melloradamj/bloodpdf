@@ -3433,7 +3433,14 @@ pub struct LayoutExtra {
     // (relative to the container's origin at layout time) so pagination can
     // refragment it when the container does not fit on the page.
     pub mc_flow: Vec<LayoutBox>
-    pub mc_info: Option<MulticolInfo>
+    // The container's column geometry (one entry, or none): a Vec keeps the extra small (an
+    // Option holds the whole MulticolInfo in every extra, one of which every text line has).
+    pub mc_info: Vec<MulticolInfo>
+}
+
+// The column geometry of a multi-column container's extra (see LayoutExtra.mc_info).
+pub fn LayoutExtra.multicol_info(ex: LayoutExtra) -> Option<MulticolInfo> {
+    if ex.mc_info.is_empty() { .None } else { .Some(ex.mc_info[0].clone()) }
 }
 
 // Column geometry of a multi-column container, for refragmenting across pages.
@@ -3468,7 +3475,7 @@ pub fn LayoutExtra.empty() -> LayoutExtra {
         z_index: 0i32
         column_rules: []
         mc_flow: []
-        mc_info: .None
+        mc_info: []
     }
 }
 

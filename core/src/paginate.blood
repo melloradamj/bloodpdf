@@ -2282,7 +2282,7 @@ priv fn mc_has_forced_rows(slot: Option<LayoutBox>, extras: [LayoutExtra]) -> bo
 
 priv fn mc_box_has_forced_rows(box: LayoutBox, extras: [LayoutExtra]) -> bool {
     if box.extra_id != BOX_EXTRA_NONE && box.extra_id.to_u64() < extras.len() {
-        if extras[box.extra_id.to_u64()].mc_info is .Some(info) {
+        if extras[box.extra_id.to_u64()].multicol_info() is .Some(info) {
             return info.forced_rows
         }
     }
@@ -2293,7 +2293,7 @@ priv fn Paginator.multicol_can_refragment(p: Paginator, slot: Option<LayoutBox>)
     if slot is .Some(box) {
         if box.extra_id != BOX_EXTRA_NONE && box.extra_id.to_u64() < p.extras.len() {
             let ex = p.extras[box.extra_id.to_u64()]
-            if ex.mc_info is .Some(info) {
+            if ex.multicol_info() is .Some(info) {
                 return info.fixed_h < 0.0 && !ex.mc_flow.is_empty()
             }
         }
@@ -2307,7 +2307,7 @@ priv fn Paginator.multicol_can_refragment(p: Paginator, slot: Option<LayoutBox>)
 priv fn Paginator.place_multicol_slot(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
     let .Some(box) = std.mem.take(mut slot) else { return }
     let eidx = box.extra_id.to_u64()
-    let .Some(info) = p.extras[eidx].mc_info else {
+    let .Some(info) = p.extras[eidx].multicol_info() else {
         p.place_atomic(move box, x_offset)
         return
     }
@@ -2766,7 +2766,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
             is_empty_kids = box.children.is_empty()
             is_multicol = box.extra_id != BOX_EXTRA_NONE
                 && box.extra_id.to_u64() < p.extras.len()
-                && p.extras[box.extra_id.to_u64()].mc_info.is_some()
+                && !p.extras[box.extra_id.to_u64()].mc_info.is_empty()
             all_text = children_are_lines_and_floats(box, p.style_pool)
             has_own_runs = box.run_len > 0u16
             if has_own_runs && box.children.is_empty() && kind == BoxKind.Block && box.run_len == 1u16 {
@@ -7741,7 +7741,7 @@ priv fn stream_wrapper_leads_to_table(b: LayoutBox, style_pool: StylePool, edge_
     }
     if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len() {
         let ex = extras[b.extra_id.to_u64()]
-        if !ex.mc_flow.is_empty() || ex.mc_info.is_some() || ex.z_index != 0i32 {
+        if !ex.mc_flow.is_empty() || !ex.mc_info.is_empty() || ex.z_index != 0i32 {
             return false
         }
     }
@@ -7901,7 +7901,7 @@ pub fn StreamingPaginatorSession.begin(
     p.stream_active = true
     p.stream_compress = options.compress
     p.lazy_ctx = .Some(move lazy_ctx)
-    p.sw = .Some(StreamingPdfWriter.new(options.compress))
+    p.sw = .Some(StreamingPdfWriter.with_capacity(options.compress, 8192u64))
 
     let root_e = p.edge_pool.edges[root_box.edges_id.to_u64()]
     let root_x = root_e.margin.left

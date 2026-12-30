@@ -4020,7 +4020,13 @@ priv struct PendingStreamedPage {
 }
 
 pub fn StreamingPdfWriter.new(compress: bool) -> StreamingPdfWriter {
-    let out = std.bytes.Bytes.with_capacity(65536u64)
+    StreamingPdfWriter.with_capacity(compress, 65536u64)
+}
+
+// A writer whose output buffer starts with `cap` bytes (a streamed table's pages are written as
+// they are done: its output grows from little).
+pub fn StreamingPdfWriter.with_capacity(compress: bool, cap: u64) -> StreamingPdfWriter {
+    let out = std.bytes.Bytes.with_capacity(cap)
     out.push_str("%PDF-1.7\n%")
     out.push_byte(0xE2u8)
     out.push_byte(0xE3u8)
@@ -4083,7 +4089,7 @@ pub fn StreamingPdfWriter.take_output_chunk(mut sw: StreamingPdfWriter) -> Vec<u
         return []
     }
     sw.flushed_bytes = sw.flushed_bytes + sw.out.len()
-    let taken = std.mem.replace(mut sw.out, std.bytes.Bytes.with_capacity(65536u64))
+    let taken = std.mem.replace(mut sw.out, std.bytes.Bytes.with_capacity(8192u64))
     std.bytes.Bytes.into_vec(move taken)
 }
 

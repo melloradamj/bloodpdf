@@ -6976,7 +6976,7 @@ priv struct McFill {
 }
 
 priv fn mc_box_is_multicol(b: LayoutBox, extras: [LayoutExtra]) -> bool {
-    b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len() && extras[b.extra_id.to_u64()].mc_info.is_some()
+    b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len() && !extras[b.extra_id.to_u64()].mc_info.is_empty()
 }
 
 priv fn mc_box_is_heading(b: LayoutBox, extras: [LayoutExtra]) -> bool {
@@ -8784,7 +8784,9 @@ priv fn layout_block_finalize_push(
         let eidx = box_extra_ensure(mut b, mut state.extras)
         state.extras[eidx].column_rules = move col_rules
         state.extras[eidx].mc_flow = move mc_flow
-        state.extras[eidx].mc_info = mc_info
+        if mc_info is .Some(info) {
+            state.extras[eidx].mc_info = [info]
+        }
     }
     out.push(move b)
 }

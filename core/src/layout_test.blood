@@ -596,6 +596,46 @@ test "layout flexbox directions row row-reverse column column-reverse" {
     assert lt_approx(ca1.rect.y - f_ca.rect.y, 25.0, 0.1)
 }
 
+// Items that cannot shrink (flex-shrink: 0) overflow their line: justify-content places them
+// with the negative free space, as Chrome does (Flexbox §9.5, Box Alignment 3 §4.3).
+test "layout flexbox overflowing line keeps justify-content and main-start side" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; }
+      .f { display: flex; width: 100pt; margin-left: 200pt; height: 30pt; }
+      .item { width: 60pt; height: 25pt; flex-shrink: 0; }
+      .c { flex-direction: column; width: 50pt; height: 40pt; }
+    </style></head><body>
+      <div class="f" style="flex-direction: row-reverse"><div id="a1" class="item"></div><div id="a2" class="item"></div></div>
+      <div class="f" style="justify-content: flex-end"><div id="b1" class="item"></div><div id="b2" class="item"></div></div>
+      <div class="f" style="justify-content: center"><div id="d1" class="item"></div><div id="d2" class="item"></div></div>
+      <div class="f" style="flex-direction: row-reverse; justify-content: space-around"><div id="e1" class="item"></div><div id="e2" class="item"></div></div>
+      <div class="f" style="direction: rtl; justify-content: space-evenly"><div id="g1" class="item"></div><div id="g2" class="item"></div></div>
+      <div id="hc" class="f c" style="justify-content: flex-end"><div id="h1" class="item"></div><div id="h2" class="item"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    // row-reverse: a1 at the right edge (300), a2 before it, past the left edge
+    assert lt_approx(lt_must_id(lo, "a1").rect.x, 240.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "a2").rect.x, 180.0, 0.1)
+    // flex-end overflows at the start
+    assert lt_approx(lt_must_id(lo, "b2").rect.x, 240.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b1").rect.x, 180.0, 0.1)
+    // center overflows on both sides (free space -20)
+    assert lt_approx(lt_must_id(lo, "d1").rect.x, 190.0, 0.1)
+    // space-around falls back to safe center: start (the left edge) even in row-reverse
+    assert lt_approx(lt_must_id(lo, "e2").rect.x, 200.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "e1").rect.x, 260.0, 0.1)
+    // right-to-left: start is the right edge
+    assert lt_approx(lt_must_id(lo, "g1").rect.x, 240.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "g2").rect.x, 180.0, 0.1)
+    // a column of definite height: flex-end overflows at the top (free space 40 - 50)
+    let h1 = lt_must_id(lo, "h1")
+    let h2 = lt_must_id(lo, "h2")
+    assert lt_approx(h1.rect.y - lt_must_id(lo, "hc").rect.y, -10.0, 0.1)
+    assert lt_approx(h2.rect.y - h1.rect.y, 25.0, 0.1)
+}
+
 test "layout flexbox flex-wrap multi-line wrapping with row-gap and column-gap" {
     let html = """
     <html><head><style>

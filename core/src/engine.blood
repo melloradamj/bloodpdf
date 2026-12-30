@@ -306,6 +306,13 @@ priv fn render_dom_with_sheet(
     sheet_inherit_margin_boxes_from_root(mut sheet, dom, styled.pool, styled.node_style.view_of())
     sheet.rules = []
     let meta = build_doc_meta(dom, options)
+    // Chrome decides shrink to fit after laying multi-column content out page by page, which
+    // only the paginator does here: keep what laying the document out again needs (see below).
+    let mc_again: Option<(DomTree, StyledTree, RenderOptions)> = if cq.is_none() && styles_have_multicol(styled.pool) {
+        .Some((dom.clone(), styled.clone(), options.clone()))
+    } else {
+        .None
+    }
 
     let layout_out = layout_document_fit_pages_and_cache(
         move dom,
@@ -349,9 +356,7 @@ priv fn render_dom_with_sheet(
             )
         }
     }
-    for w in move layout_out.warnings {
-        warnings.push(move w)
-    }
+    let layout_warnings = std.mem.take(mut layout_out.warnings)
 
     let compress = options.compress
     let paged = paginate_document_compressed(
@@ -368,7 +373,46 @@ priv fn render_dom_with_sheet(
         layout_out.images.view_of(),
     )
     layout_out.fixed_boxes = []
+    // Multi-column content that passes the page edge once it is laid out page by page, in a
+    // document the layout did not shrink: Chrome measures the document after pagination and
+    // shrinks it to that width, so lay it out again at least that wide and paginate again.
+    if move mc_again is .Some((dom1, styled1, opts1)) {
+        if paged.mc_over > content_w + MC_SHRINK_TOLERANCE_PT && options.content_scale >= opts1.content_scale - 0.000001 {
+            options = opts1
+            options.force_doc_w = paged.mc_over
+            let layout2 = layout_document_fit_pages_and_cache(
+                move dom1,
+                move styled1,
+                mut fonts,
+                mut ext_images,
+                content_w,
+                content_h,
+                content_w,
+                content_h,
+                sheet,
+                mut options,
+            )
+            layout_warnings = std.mem.take(mut layout2.warnings)
+            paged = paginate_document_compressed(
+                move layout2.root,
+                layout2.fixed_boxes.view_of(),
+                move layout2.style_pool,
+                move layout2.edge_pool,
+                move layout2.run_pool,
+                move layout2.extras,
+                sheet,
+                options,
+                meta.title,
+                mut fonts,
+                layout2.images.view_of(),
+            )
+            layout_out.images = move layout2.images
+        }
+    }
     sheet.page_rules = []
+    for w in move layout_warnings {
+        warnings.push(move w)
+    }
     for w in move paged.warnings {
         warnings.push(move w)
     }
@@ -406,6 +450,20 @@ priv fn render_dom_with_sheet(
 
 // Styling and layout passes for container queries after the first.
 const CQ_MAX_PASSES: u32 = 3u32
+
+// How far multi-column content may pass the page edge before the document is laid out again
+// shrunk (as layout_document_fit_impl's tolerance: one CSS px).
+const MC_SHRINK_TOLERANCE_PT: f64 = 0.75
+
+// Whether a style sheet's computed styles make any multi-column container.
+priv fn styles_have_multicol(pool: StylePool) -> bool {
+    for st in pool.styles {
+        if st.column_count > 1u32 || !st.column_width.is_auto() {
+            return true
+        }
+    }
+    false
+}
 
 // Whether two layouts gave the query containers the same sizes (to a hundredth of a pt).
 priv fn cq_sizes_equal(a: Map<u32, ContainerSize>, b: Map<u32, ContainerSize>) -> bool {

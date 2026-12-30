@@ -4251,6 +4251,11 @@ pub struct RenderOptions {
     // width/height media queries). Chrome's shrink to fit lays such a document out again on a
     // wider viewport, which re-evaluates them; bloodpdf keeps them, so the result may differ.
     pub viewport_dependent: bool = false
+    // Set by the engine when it lays the document out again because its multi-column content,
+    // laid out page by page, passes the page edge (PaginationOutput.mc_over): shrink to fit
+    // makes the document at least this wide (layout units), as Chrome measures it after
+    // pagination. 0: not such a layout.
+    pub force_doc_w: f64 = 0.0
 }
 
 pub fn RenderOptions.default() -> RenderOptions {

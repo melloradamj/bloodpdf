@@ -2069,6 +2069,117 @@ test "paginate fixed-height flex row: a stretched item does not grow past the ro
     assert pt_approx(pt_fills_bottom(green1.view_of()), pt_fills_bottom(red1.view_of()), 0.5)
 }
 
+// A set-height wrapping flex container whose lines align-content centres overflow it on both
+// sides: its first line starts above it (over the content before it), it ends where its height
+// does and what follows starts there, while the lines past the break go on to the next page.
+test "paginate overflowing set-height flex lines start above the box and end with its height" {
+    let items = "<div class=\"i\"><p>OV-1</p></div><div class=\"i\"><p>OV-2</p></div><div class=\"i\"><p>OV-3</p></div><div class=\"i\"><p>OV-4</p></div><div class=\"i\"><p>OV-5</p></div><div class=\"i\"><p>OV-6</p></div>"
+    let html = "<html><head><style>body { margin: 0; font-family: Helvetica; } p { margin: 0; font-size: 10pt; line-height: 12pt; } .f { display: flex; flex-wrap: wrap; align-content: center; height: 100pt } .i { flex: 0 0 100%; height: 40pt; background: #0000ff }</style></head><body><div style=\"height: 600pt\"></div><div class=\"f\">$items</div><p>OV-AFTER</p></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let top = 42.52
+    // 240pt of lines in 100pt: they start 70pt above the box (at 530pt)
+    let .Some(first) = pt_page_find_text_run(out.pages[0], "OV-1") else { assert false; return }
+    assert first.y > top + 530.0 && first.y < top + 545.0
+    // The box ends at 700pt, on the first page: the next paragraph starts there
+    let .Some(after) = pt_page_find_text_run(out.pages[0], "OV-AFTER") else { assert false; return }
+    assert after.y > top + 700.0 && after.y < top + 715.0
+    // The last line (730pt to 770pt) crosses the page end: its rest starts the next page
+    let blue1 = pt_page_fills(out.pages[1], 0u8, 0u8, 255u8)
+    assert !blue1.is_empty()
+    assert pt_approx(pt_fills_top(blue1.view_of()), top, 0.5)
+    assert pt_approx(pt_fills_bottom(blue1.view_of()) - top, 770.0 - (out.pages[0].height - 2.0 * top), 1.0)
+    // At the start of the document the lines run up past the page top (cut off there)
+    let html2 = "<html><head><style>body { margin: 0; font-family: Helvetica; } p { margin: 0; font-size: 10pt; line-height: 12pt; } .f { display: flex; flex-wrap: wrap; align-content: center; height: 100pt } .i { flex: 0 0 100%; height: 40pt; background: #0000ff }</style></head><body><div class=\"f\">$items</div></body></html>"
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    let .Some(third) = pt_page_find_text_run(out2.pages[0], "OV-3") else { assert false; return }
+    assert third.y > top + 10.0 && third.y < top + 25.0
+}
+
+// An overflow: hidden box with a set height that breaks: its content past its clip edge (a
+// taller child) is not seen and does not run on, so the box and what follows end with its
+// height on the next page (Chrome).
+test "paginate a clipping box that breaks ends with its height, not its hidden content" {
+    let html = pt_frag_html("<div style=\"height: 720pt\"></div><div style=\"overflow: hidden; height: 75pt; width: 150pt; background: #dddddd\"><div style=\"height: 225pt; width: 225pt; background: #0000ff\"></div></div><p>CLIP-AFTER</p>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let top = 42.52
+    let rest = 795.0 - (out.pages[0].height - 2.0 * top)
+    let blue1 = pt_page_fills(out.pages[1], 0u8, 0u8, 255u8)
+    assert !blue1.is_empty()
+    assert pt_fills_bottom(blue1.view_of()) <= top + rest + 0.5
+    let .Some(after) = pt_page_find_text_run(out.pages[1], "CLIP-AFTER") else { assert false; return }
+    assert after.y > top + rest && after.y < top + rest + 14.0
+}
+
+// A flex item in the overflow of a set-height container that crosses the page end keeps at
+// least `orphans` (2) lines before the break, else it moves whole to the next page (Chrome),
+// whether the container fits on the page (its overflow is held for the next page) or not (its
+// rows are placed in bands).
+test "paginate a flex item in a container's overflow keeps orphans before the page end" {
+    let items = "<div class=\"i\" style=\"height: 40pt\"><p>X1-A</p></div><div class=\"i\" style=\"height: 40pt\"><p>X2-A</p></div><div class=\"i\" style=\"height: 60pt\"><p>X3-A</p></div><div class=\"i\"><p>X4-A<br>X4-B<br>X4-C<br>X4-D</p></div>"
+    let st = "<style>.f { display: flex; flex-wrap: wrap; align-content: flex-start; height: 100pt } .i { flex: 0 0 100% }</style>"
+    let in_section = pt_frag_html("$st<div style=\"height: 600pt\"></div><section><div class=\"f\">$items</div></section>")
+    let bare = pt_frag_html("$st<div style=\"height: 600pt\"></div><div class=\"f\">$items</div>")
+    for html in [in_section, bare] {
+        let out = pt_run_paginate(html, RenderOptions.default())
+        assert out.pages.len() == 2u64
+        assert pt_page_contains_text(out.pages[0], "X3-A")
+        assert pt_page_contains_text(out.pages[0], "X2-A")
+        // Only X4-A (740pt to 752pt) would fit before the page end (756.85pt)
+        assert !pt_page_contains_text(out.pages[0], "X4-A")
+        assert pt_page_contains_text(out.pages[1], "X4-A")
+    }
+}
+
+// A table whose first row does not fit after its top caption: Chrome breaks inside the table
+// after the caption, not before it. The caption stays with the <thead> and the repeated
+// <tfoot> when they fit (no row on the page), or alone when the <thead> does not fit.
+test "paginate a table caption that fits stays on the page with its header and footer" {
+    let rows = "<tr><td>ROW-1</td></tr><tr><td>ROW-2</td></tr><tr><td>ROW-3</td></tr>"
+    let st = "<style>td, th { height: 20pt; padding: 0 } caption { font-size: 10pt; line-height: 12pt }</style>"
+    let html = pt_frag_html("$st<div style=\"height: 690pt\"></div><table><caption>CAP-T</caption><thead><tr><th>HEAD-T</th></tr></thead><tfoot><tr><td>FOOT-T</td></tr></tfoot><tbody>$rows</tbody></table>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "CAP-T")
+    assert pt_page_contains_text(out.pages[0], "HEAD-T")
+    assert pt_page_contains_text(out.pages[0], "FOOT-T")
+    assert !pt_page_contains_text(out.pages[0], "ROW-1")
+    assert pt_page_contains_text(out.pages[1], "ROW-1")
+    assert !pt_page_contains_text(out.pages[1], "CAP-T")
+    // A <thead> too tall for the space left: the caption stays alone
+    let html2 = pt_frag_html("$st<div style=\"height: 690pt\"></div><table><caption>CAP-T</caption><thead><tr><th style=\"height: 60pt\">HEAD-T</th></tr></thead><tbody>$rows</tbody></table>")
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert out2.pages.len() == 2u64
+    assert pt_page_contains_text(out2.pages[0], "CAP-T")
+    assert !pt_page_contains_text(out2.pages[0], "HEAD-T")
+    assert pt_page_contains_text(out2.pages[1], "HEAD-T")
+    assert !pt_page_contains_text(out2.pages[1], "CAP-T")
+}
+
+// A table with collapsed borders and no <thead> that breaks: its first row on the next page
+// draws the top border its cells gave up to the row above, and starts at the page top (no
+// half border above it there), as Chrome draws it.
+test "paginate a collapsed-border table continues with its first row's top border at the page top" {
+    let rows = ""
+    for i in 0..60 {
+        rows.push("<tr><td>ROW</td></tr>")
+    }
+    let html = pt_frag_html("<style>table { border-collapse: collapse; width: 100% } td { border: 1px solid #ff0000; padding: 4px }</style><table>$rows</table>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() >= 2u64
+    let red0 = pt_page_fills(out.pages[0], 255u8, 0u8, 0u8)
+    let red1 = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    assert !red1.is_empty()
+    // The top border at the page top, as on the first page
+    assert pt_approx(pt_fills_top(red1.view_of()), pt_fills_top(red0.view_of()), 0.1)
+    // The first row on the first page is half a border (0.5px) below the table's top; on the
+    // next page it starts at the page top
+    let .Some(r0) = pt_page_find_text_run(out.pages[0], "ROW") else { assert false; return }
+    let .Some(r1) = pt_page_find_text_run(out.pages[1], "ROW") else { assert false; return }
+    assert pt_approx(r1.y, r0.y - 0.375, 0.05)
+}
+
 // A box with nothing to draw that runs past the last page's end still makes the next page, as
 // in Chrome (only a page the flow did not reach, after a margin, is left out).
 test "paginate an invisible box running past the end makes a last page" {

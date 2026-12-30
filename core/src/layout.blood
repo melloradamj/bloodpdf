@@ -14036,39 +14036,60 @@ priv fn layout_flex_box_impl(
         let sum_final_main = line_final_mains[line_i]
         let auto_margin_slots = line_auto_slots[line_i]
 
-        let leftover_main = if is_row || definite_ch.is_some() {
-            std.f64.max(0.0, main_avail - sum_final_main)
+        // The line's free space, negative when its items overflow it (they could not shrink
+        // enough): auto margins take only positive free space, and justify-content then places
+        // the items with what is left, overflowing at the end for flex-start, at the start for
+        // flex-end and on both sides for center (Flexbox §9.5). With no positive free space
+        // space-between falls back to flex-start, and space-around and space-evenly to safe
+        // center (Box Alignment 3 §4.3), which aligns an overflowing line to start: the left edge
+        // (the right one in right-to-left), not the main-start edge (measured in Chrome with
+        // row-reverse).
+        let free_main = if is_row || definite_ch.is_some() { main_avail - sum_final_main } else { 0.0 }
+        let auto_margin_each = if auto_margin_slots > 0u64 && free_main > 0.0 {
+            free_main / auto_margin_slots.to_f64()
         } else {
             0.0
         }
-        let auto_margin_each = if auto_margin_slots > 0u64 {
-            leftover_main / auto_margin_slots.to_f64()
-        } else {
-            0.0
-        }
-        let jc_leftover = if auto_margin_slots > 0u64 { 0.0 } else { leftover_main }
+        let jc_free = if auto_margin_slots > 0u64 && free_main > 0.0 { 0.0 } else { free_main }
 
-        let main_start: f64 = 0.0
+        // Offset of the first item from the main-start edge, and the extra space between items.
+        let fwd_start: f64 = 0.0
         let extra_gap: f64 = 0.0
+        let align_to_start = false
         match s_justify_content {
-            JustifyContent.Normal | JustifyContent.FlexStart => { main_start = if is_reverse { jc_leftover } else { 0.0 } }
-            JustifyContent.FlexEnd => { main_start = if is_reverse { 0.0 } else { jc_leftover } }
-            JustifyContent.Center => { main_start = jc_leftover * 0.5 }
+            JustifyContent.Normal | JustifyContent.FlexStart => {}
+            JustifyContent.FlexEnd => { fwd_start = jc_free }
+            JustifyContent.Center => { fwd_start = jc_free * 0.5 }
             JustifyContent.SpaceBetween => {
-                if count > 1u64 { extra_gap = jc_leftover / (count - 1u64).to_f64() }
+                if count > 1u64 && jc_free > 0.0 { extra_gap = jc_free / (count - 1u64).to_f64() }
             }
             JustifyContent.SpaceAround => {
-                if count > 0u64 {
-                    let per = jc_leftover / count.to_f64()
-                    main_start = per * 0.5
+                if count > 0u64 && jc_free > 0.0 {
+                    let per = jc_free / count.to_f64()
+                    fwd_start = per * 0.5
                     extra_gap = per
+                } else {
+                    align_to_start = true
                 }
             }
             JustifyContent.SpaceEvenly => {
-                let per = jc_leftover / (count + 1u64).to_f64()
-                main_start = per
-                extra_gap = per
+                if jc_free > 0.0 {
+                    let per = jc_free / (count + 1u64).to_f64()
+                    fwd_start = per
+                    extra_gap = per
+                } else {
+                    align_to_start = true
+                }
             }
+        }
+        // Items are placed from the left (top) edge, last item first when reversed: there the
+        // main-start edge is the right (bottom) one, so the mirror of the forward offset.
+        let main_start = if align_to_start {
+            if is_row && is_rtl { jc_free } else { 0.0 }
+        } else if is_reverse && count > 0u64 {
+            jc_free - fwd_start - extra_gap * (count - 1u64).to_f64()
+        } else {
+            fwd_start
         }
 
         let max_baseline = line_max_baselines[line_i]
@@ -19903,7 +19924,19 @@ priv fn layout_document_fit_impl(
     let cache = std.mem.replace(mut ext_images, ImageCache.new())
     let state = layout_state_new(move dom, move styled, move cache, viewport_w, viewport_h, move named_dims, enable_lazy_tables, options.table_col_hints.clone())
     let root_box = layout_state_root(mut state, mut fonts, content_w, content_h)
-    let doc_w = document_overflow_right(root_box, state.styled.pool, state.edges, state.runs)
+    // The content of multi-column containers that pagination lays out again page by page does
+    // not count here: whether it passes the page edge is known once it is on the pages
+    // (PaginationOutput.mc_over), and the engine then lays the document out again at least
+    // that wide (options.force_doc_w). When other content makes the document wider than the
+    // page, the columns count as laid out here.
+    let (doc_w_flow, doc_w_all) = document_overflow_right_split(root_box, state.styled.pool, state.edges, state.runs, state.extras.view_of())
+    let doc_w = if options.force_doc_w > 0.0 {
+        std.f64.max(doc_w_flow, options.force_doc_w)
+    } else if doc_w_flow > content_w + PRINT_SHRINK_TOLERANCE_PT {
+        doc_w_all
+    } else {
+        doc_w_flow
+    }
     if doc_w <= content_w + PRINT_SHRINK_TOLERANCE_PT || content_w <= 0.0 {
         return layout_state_finish(move state, move root_box, mut ext_images, move anon_undo)
     }

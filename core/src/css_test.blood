@@ -1238,22 +1238,22 @@ test "css background shorthand takes position and size and resets the longhands 
     assert a.background_image_url == "bloodpdf://mr-img-0"
     assert a.background_size.kind == BackgroundSizeKind.Cover
     assert css_test_approx(a.background_position.x.pct, 50.0) && css_test_approx(a.background_position.y.pct, 50.0)
-    assert a.background_repeat == BackgroundRepeat.Repeat
+    assert a.background_repeat == BackgroundRepeat.repeat()
     let b = st.style_of(css_find_id(tree, "b"))
     assert b.background_color == Color.rgb(238, 238, 238)
-    assert b.background_repeat == BackgroundRepeat.NoRepeat
+    assert b.background_repeat == BackgroundRepeat.no_repeat()
     assert css_test_approx(b.background_position.x.value, 7.5) && css_test_approx(b.background_position.y.value, 15.0)
     assert b.background_size.kind == BackgroundSizeKind.Explicit
     assert css_test_approx(b.background_size.width.value, 37.5) && b.background_size.height.is_auto()
     let c = st.style_of(css_find_id(tree, "c"))
     assert c.background_size.kind == BackgroundSizeKind.Auto
     assert css_test_approx(c.background_position.x.pct, 0.0) && css_test_approx(c.background_position.y.pct, 0.0)
-    assert c.background_repeat == BackgroundRepeat.Repeat
+    assert c.background_repeat == BackgroundRepeat.repeat()
     assert c.background_color == Color.rgb(255, 255, 255)
     let d = st.style_of(css_find_id(tree, "d"))
     assert css_test_approx(d.background_position.x.pct, 100.0) && css_test_approx(d.background_position.y.pct, 0.0)
     assert d.background_size.kind == BackgroundSizeKind.Explicit && css_test_approx(d.background_size.width.value, 30.0)
-    assert d.background_repeat == BackgroundRepeat.RepeatY
+    assert d.background_repeat == BackgroundRepeat { x: RepeatStyle.NoRepeat, y: RepeatStyle.Repeat }
 }
 
 test "css3 background-image data-uri size position and repeat" {
@@ -1279,11 +1279,11 @@ test "css3 background-image data-uri size position and repeat" {
     assert b1.background_size.kind == BackgroundSizeKind.Cover
     assert css_test_approx(b1.background_position.x.pct, 100.0)
     assert css_test_approx(b1.background_position.y.pct, 100.0)
-    assert b1.background_repeat == BackgroundRepeat.NoRepeat
+    assert b1.background_repeat == BackgroundRepeat.no_repeat()
 
     assert b2.background_color == Color.rgb(248, 250, 252)
     assert b2.background_image_url == "data:image/jpeg;base64,/9j/4AAQ"
-    assert b2.background_repeat == BackgroundRepeat.RepeatX
+    assert b2.background_repeat == BackgroundRepeat { x: RepeatStyle.Repeat, y: RepeatStyle.NoRepeat }
     assert b2.background_size.kind == BackgroundSizeKind.Explicit
     assert css_test_approx(b2.background_size.width.value, 100.0)
     assert css_test_approx(b2.background_size.height.pct, 50.0)
@@ -2538,4 +2538,253 @@ test "css ::first-letter and ::first-line styles, also in the one-colon form, wi
     assert b.text_transform == TextTransform.None
     let c = css_test_sty(st, tree, "c")
     assert c.first_letter_sid == 0u32 && c.first_line_sid == 0u32
+}
+
+// Within 1 of each channel (float rounding differs from Chrome by one at most).
+priv fn css_test_col_near(c: Option<Color>, r: i32, g: i32, b: i32, a: i32) -> bool {
+    let .Some(v) = c else { return false }
+    let ds = [v.r.to_i32() - r, v.g.to_i32() - g, v.b.to_i32() - b, v.a.to_i32() - a]
+    for d in ds {
+        if d > 1 || d < -1 { return false }
+    }
+    true
+}
+
+test "css color 4 functions convert to srgb like chrome prints them" {
+    // Expected values are Chrome's printed pixels (probe 30 Dec 2026).
+    assert css_test_col_near(parse_color("oklch(62.3% 0.214 259.815)"), 43, 127, 255, 255)
+    assert css_test_col_near(parse_color("OKLCH(0.7 0.15 30)"), 237, 118, 101, 255)
+    assert css_test_col_near(parse_color("oklch(97% 0.014 254.604)"), 239, 246, 255, 255)
+    // Out of gamut: each channel clipped.
+    assert css_test_col_near(parse_color("oklch(0.7 0.35 150)"), 0, 209, 0, 255)
+    assert css_test_col_near(parse_color("oklch(0.6 0.3 330)"), 215, 0, 210, 255)
+    assert css_test_col_near(parse_color("oklch(0.8 none 0)"), 190, 190, 190, 255)
+    assert css_test_col_near(parse_color("oklch(0.55 0.2 1rad)"), 194, 67, 0, 255)
+    assert css_test_col_near(parse_color("oklab(0.6 0.1 -0.1)"), 159, 99, 186, 255)
+    assert css_test_col_near(parse_color("oklab(0.5 40% -20%)"), 155, 46, 141, 255)
+    assert css_test_col_near(parse_color("lab(50 40 -20)"), 171, 90, 154, 255)
+    assert css_test_col_near(parse_color("lab(80% 0 60)"), 223, 197, 80, 255)
+    assert css_test_col_near(parse_color("lab(none 30 30)"), 49, 0, 0, 255)
+    assert css_test_col_near(parse_color("lch(50 60 30)"), 202, 73, 72, 255)
+    assert css_test_col_near(parse_color("lch(70% 50% 200)"), 0, 203, 216, 255)
+    assert css_test_col_near(parse_color("hwb(200 20% 30%)"), 51, 136, 178, 255)
+    assert css_test_col_near(parse_color("hwb(120 50% 60%)"), 116, 116, 116, 255)
+    assert css_test_col_near(parse_color("color(srgb 0.2 0.6 0.9)"), 51, 153, 229, 255)
+    assert css_test_col_near(parse_color("color(srgb-linear 0.2 0.5 0.1)"), 124, 188, 89, 255)
+    assert css_test_col_near(parse_color("color(display-p3 0.9 0.2 0.2)"), 250, 5, 37, 255)
+    assert css_test_col_near(parse_color("color(display-p3 0 1 0)"), 0, 255, 0, 255)
+    assert css_test_col_near(parse_color("color(rec2020 0.5 0.3 0.8)"), 154, 81, 218, 255)
+    assert css_test_col_near(parse_color("color(xyz 0.3 0.4 0.2)"), 139, 182, 107, 255)
+    assert css_test_col_near(parse_color("color(xyz-d50 0.3 0.4 0.2)"), 122, 184, 127, 255)
+    assert css_test_col_near(parse_color("color(a98-rgb 0.4 0.7 0.2)"), 14, 180, 26, 255)
+    assert css_test_col_near(parse_color("color(prophoto-rgb 0.5 0.4 0.3)"), 171, 115, 90, 255)
+    // Alpha after the slash.
+    assert css_test_col_near(parse_color("color(srgb 0.2 0.6 0.9 / 30%)"), 51, 153, 230, 77)
+    assert css_test_col_near(parse_color("oklch(62.3% 0.214 259.815 / 0.5)"), 43, 127, 255, 128)
+    assert css_test_col_near(parse_color("hwb(300 10% 10% / none)"), 230, 26, 230, 0)
+    // Relative colours.
+    assert css_test_col_near(parse_color("oklch(from red l c h)"), 255, 0, 0, 255)
+    assert css_test_col_near(parse_color("oklch(from #2b7fff l c h / 50%)"), 43, 127, 255, 128)
+    assert css_test_col_near(parse_color("rgb(from #102030 calc(r * 2) g b)"), 32, 32, 48, 255)
+    assert css_test_col_near(parse_color("hsl(from red calc(h + 120) s l)"), 0, 255, 0, 255)
+    // Not colours.
+    assert parse_color("oklch(0.5 0.1)") == .None
+    assert parse_color("lab(50 40 -20 0.5)") == .None
+    assert parse_color("color(foo 1 0 0)") == .None
+    assert parse_color("none") == .None
+}
+
+test "css color-mix mixes in each interpolation space like chrome" {
+    assert css_test_col_near(parse_color("color-mix(in srgb, red, blue)"), 128, 0, 128, 255)
+    assert css_test_col_near(parse_color("color-mix(in srgb, red 30%, blue)"), 77, 0, 179, 255)
+    assert css_test_col_near(parse_color("color-mix(in srgb-linear, red, blue)"), 188, 0, 188, 255)
+    assert css_test_col_near(parse_color("color-mix(in oklch, red, blue)"), 186, 0, 194, 255)
+    assert css_test_col_near(parse_color("color-mix(in oklch longer hue, red, blue)"), 0, 147, 0, 255)
+    assert css_test_col_near(parse_color("color-mix(in oklab, white 20%, #0a7)"), 89, 187, 145, 255)
+    assert css_test_col_near(parse_color("color-mix(in lab, #f00, #00f 25%)"), 227, 0, 79, 255)
+    assert css_test_col_near(parse_color("color-mix(in hsl, red, lime)"), 255, 255, 0, 255)
+    assert css_test_col_near(parse_color("color-mix(in xyz, red, lime)"), 188, 188, 0, 255)
+    // Tailwind v4 opacity modifier: premultiplied, so the colour stays and only alpha halves.
+    assert css_test_col_near(parse_color("color-mix(in oklab, oklch(62.3% 0.214 259.815) 50%, transparent)"), 43, 127, 255, 128)
+    // Percentages under 100% in all scale alpha.
+    let m = parse_color("color-mix(in srgb, red 20%, blue 20%)")
+    assert css_test_col_near(m, 128, 0, 128, 102)
+    assert parse_color("color-mix(in srgb, red 0%, blue 0%)") == .None
+    assert parse_color("color-mix(in foo, red, blue)") == .None
+    assert parse_color("color-mix(in srgb longer hue, red, blue)") == .None
+
+    // currentcolor in a mix, and the new colours across properties.
+    let html = """
+        <html><body>
+        <div id="a" style="color:#204060;background:color-mix(in srgb, currentcolor 40%, white);border:2px solid lab(50 40 -20);box-shadow:2px 2px 0 oklch(0.7 0.15 30);text-shadow:1px 1px 0 hwb(0 0% 0%);outline:1px solid color(display-p3 0 1 0)">x</div>
+        <div id="g" style="background:linear-gradient(to right in oklab, oklch(62.3% 0.214 259.815), lch(50 60 30))">y</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert css_test_col_near(.Some(a.background_color), 166, 179, 191, 255)
+    assert css_test_col_near(.Some(a.border_top.color), 171, 90, 154, 255)
+    assert a.box_shadows.len() == 1 && css_test_col_near(.Some(a.box_shadows[0].color), 237, 118, 101, 255)
+    assert a.text_shadows.len() == 1 && a.text_shadows[0].color == Color.rgb(255, 0, 0)
+    assert a.outline.color == Color.rgb(0, 255, 0)
+    // `in oklab` is read (and dropped: Chrome prints gradients interpolated in sRGB).
+    let g = css_test_sty(st, tree, "g")
+    assert g.background_gradient is .Some(_)
+    if g.background_gradient is .Some(lg) {
+        assert css_test_approx(lg.angle_deg, 90.0)
+        assert lg.stops.len() == 2
+        assert css_test_col_near(.Some(lg.stops[0].color), 43, 127, 255, 255)
+        assert css_test_col_near(.Some(lg.stops[1].color), 202, 73, 72, 255)
+    }
+}
+
+test "css layered backgrounds keep every layer and the size, position and repeat lists" {
+    let html = """
+        <html><body>
+        <div id="sh" style="background: url(bloodpdf://a) no-repeat right 10px top 5px / 40px, linear-gradient(red, blue) repeat-x, #eee">x</div>
+        <div id="lh" style="background-image: url(bloodpdf://a), radial-gradient(red, blue), none; background-size: 10px 20px, cover; background-position: center, 0 0, 5px 6px; background-repeat: space round, repeat-y">x</div>
+        <div id="bad" style="background-image: linear-gradient(red, blue); background-image: url(bloodpdf://a), foo(1)">x</div>
+        <div id="one" style="background: linear-gradient(red, blue), url(bloodpdf://b); background: url(bloodpdf://c) space">x</div>
+        <div id="ext" style="background-image: url(https://example.com/a.png), linear-gradient(red, blue)">x</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let sh = css_test_sty(st, tree, "sh")
+    assert sh.background_image_url == "bloodpdf://a"
+    assert sh.background_repeat == BackgroundRepeat.no_repeat()
+    assert sh.background_size.kind == BackgroundSizeKind.Explicit && css_test_approx(sh.background_size.width.value, 30.0)
+    // Three layers: the final one holds only the colour.
+    assert sh.bg_more_images.len() == 2 && sh.bg_more_images[0].linear is .Some(_) && sh.bg_more_images[1].url.is_empty()
+    assert sh.bg_more_repeats.len() == 2 && sh.bg_more_repeats[0] == BackgroundRepeat { x: RepeatStyle.Repeat, y: RepeatStyle.NoRepeat }
+    assert sh.bg_more_sizes.len() == 2 && sh.bg_more_sizes[0].kind == BackgroundSizeKind.Auto
+    assert sh.background_color == Color.rgb(238, 238, 238)
+
+    let lh = css_test_sty(st, tree, "lh")
+    assert lh.background_image_url == "bloodpdf://a"
+    assert lh.bg_more_images.len() == 2
+    assert lh.bg_more_images[0].radial is .Some(_)
+    assert lh.bg_more_images[1].url.is_empty() && lh.bg_more_images[1].linear is .None
+    assert lh.bg_more_sizes.len() == 1 && lh.bg_more_sizes[0].kind == BackgroundSizeKind.Cover
+    assert lh.bg_more_positions.len() == 2 && css_test_approx(lh.bg_more_positions[1].x.value, 3.75)
+    assert lh.background_repeat == BackgroundRepeat { x: RepeatStyle.Space, y: RepeatStyle.Round }
+    assert lh.bg_more_repeats.len() == 1 && lh.bg_more_repeats[0] == BackgroundRepeat { x: RepeatStyle.NoRepeat, y: RepeatStyle.Repeat }
+
+    // A list with an image that cannot be read is dropped whole: the earlier value stays.
+    let bad = css_test_sty(st, tree, "bad")
+    assert bad.background_gradient is .Some(_) && bad.background_image_url.is_empty() && bad.bg_more_images.is_empty()
+
+    // A later one-layer shorthand drops the earlier layers.
+    let one = css_test_sty(st, tree, "one")
+    assert one.background_image_url == "bloodpdf://c" && one.background_gradient is .None && one.bg_more_images.is_empty()
+    assert one.background_repeat == BackgroundRepeat { x: RepeatStyle.Space, y: RepeatStyle.Space }
+    // A picture bloodpdf cannot load is an empty layer: the gradient below is still drawn.
+    let ext = css_test_sty(st, tree, "ext")
+    assert ext.background_image_url.is_empty() && ext.bg_more_images.len() == 1 && ext.bg_more_images[0].linear is .Some(_)
+}
+
+test "css -webkit- aliases Chrome still reads are the standard properties" {
+    let html = """
+        <html><head><style>
+        #a { -webkit-transform: rotate(10deg); -webkit-box-shadow: 2px 2px 0 red; -webkit-border-radius: 6px; -webkit-box-sizing: border-box; -webkit-opacity: 0.5 }
+        #b { display: -webkit-flex; -webkit-flex-direction: column; -webkit-justify-content: center; -webkit-flex-wrap: wrap }
+        #c { -webkit-flex: 2; -webkit-order: 3; -webkit-border-top-left-radius: 4px }
+        #d { -webkit-column-count: 3; -webkit-column-gap: 20px; -webkit-column-rule: 2px solid blue }
+        #e { -webkit-text-decoration: underline; -webkit-text-decoration-line: line-through }
+        #f { display: -webkit-inline-flex }
+        @supports (-webkit-transform: none) { #g { color: #00ff00 } }
+        #h { -webkit-transform: rotate(5deg); transform: none }
+        </style></head><body>
+        <div id="a">a</div><div id="b"><div id="c">c</div></div><div id="d">d</div><p id="e">e</p><span id="f">f</span><p id="g">g</p><div id="h">h</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.transforms.len() == 1
+    assert a.box_shadows.len() == 1
+    assert css_test_approx(a.border_radius.tl, 4.5)
+    assert a.box_sizing == BoxSizing.BorderBox
+    assert css_test_approx(a.opacity, 0.5)
+    let b = css_test_sty(st, tree, "b")
+    assert b.display == Display.Flex && b.flex_direction == FlexDirection.Column && b.flex_wrap == FlexWrap.Wrap
+    assert b.justify_content == JustifyContent.Center
+    let c = css_test_sty(st, tree, "c")
+    assert css_test_approx(c.flex_grow, 2.0) && c.order == 3 && css_test_approx(c.border_radius.tl, 3.0)
+    let d = css_test_sty(st, tree, "d")
+    assert d.column_count == 3u32 && css_test_approx(d.column_gap, 15.0) && css_test_approx(d.column_rule.width, 1.5)
+    // Chrome draws no -webkit-text-decoration*: neither does bloodpdf.
+    assert !css_test_sty(st, tree, "e").text_underline
+    assert css_test_sty(st, tree, "f").display == Display.InlineFlex
+    assert css_test_sty(st, tree, "g").color == Color.rgb(0, 255, 0)
+    // The alias and the standard name are one property: the later declaration wins.
+    assert css_test_sty(st, tree, "h").transforms.is_empty()
+}
+
+test "css selectors decode escapes in class and id names (Tailwind w-1/2, sm:p-4)" {
+    let html = """
+        <html><head><style>
+        .w-1\\/2 { width: 50% }
+        .sm\\:p-4 { padding: 4px }
+        .\\31 0 { color: #ff0000 }
+        #a\\.b { color: #00ff00 }
+        .bg-black\\/10 { background-color: #ff0000; @supports (color: red) { color: #0000ff } }
+        .x\\[3px\\] { margin-top: 3px }
+        </style></head><body>
+        <div id="w" class="w-1/2 sm:p-4">a</div><p id="t" class="10">b</p><p id="a.b">c</p><div id="n" class="bg-black/10 x[3px]">d</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let w = css_test_sty(st, tree, "w")
+    assert w.width.kind == LengthKind.Percent && css_test_approx(w.width.pct, 50.0)
+    assert css_test_approx(w.padding_top.resolve(0.0), 3.0)
+    assert css_test_sty(st, tree, "t").color == Color.rgb(255, 0, 0)
+    assert css_test_sty(st, tree, "a.b").color == Color.rgb(0, 255, 0)
+    let n = css_test_sty(st, tree, "n")
+    assert n.background_color == Color.rgb(255, 0, 0) && n.color == Color.rgb(0, 0, 255)
+    assert css_test_approx(n.margin_top.resolve(0.0), 2.25)
+}
+
+test "css custom properties of a ::before do not replace the element's for its descendants" {
+    // Tailwind v4's fallback for @property: `*, :before, :after { --tw-shadow: ... }`.
+    let html = """
+        <html><head><style>
+        :root { --c: #ff0000; --b: 2px; }
+        *, :before, :after { --tw-x: 1px; }
+        .k { color: var(--c); }
+        p::before { content: "x"; --d: var(--b); border-top: var(--d) solid var(--c); }
+        p::after { content: "y"; --c: #0000ff; color: var(--c); }
+        </style></head><body><div><p id="a" class="k">x</p></div></body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let pid = css_find_id(tree, "a")
+    assert st.style_of(pid).color == Color.rgb(255, 0, 0)
+    // The pseudo-element sees the element's (inherited) custom properties and its own.
+    let .Some(bsid) = st.before_style_id(pid) else { assert false; return }
+    let b = st.pool.styles[bsid.to_u64()]
+    assert css_test_approx(b.border_top.width, 1.5) && b.border_top.color == Color.rgb(255, 0, 0)
+    let .Some(asid) = st.after_style_id(pid) else { assert false; return }
+    assert st.pool.styles[asid.to_u64()].color == Color.rgb(0, 0, 255)
+}
+
+test "css custom property keywords: initial makes var() take its fallback, inherit the parent's value" {
+    let html = """
+        <html><head><style>
+        :root { --stops: red, blue; --c: #ff0000; }
+        * { --via: initial; }
+        #g { background-image: linear-gradient(var(--via, to right), var(--stops)); color: var(--via, #00ff00); }
+        #i { --c: #0000ff; }
+        #j { --c: inherit; color: var(--c); }
+        </style></head><body><div id="g">g</div><div id="i"><p id="j">j</p></div></body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let g = css_test_sty(st, tree, "g")
+    assert g.color == Color.rgb(0, 255, 0)
+    assert g.background_gradient is .Some(_)
+    if g.background_gradient is .Some(lg) { assert css_test_approx(lg.angle_deg, 90.0) }
+    assert css_test_sty(st, tree, "j").color == Color.rgb(0, 0, 255)
 }

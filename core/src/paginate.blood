@@ -726,6 +726,7 @@ priv fn is_plain_table_style(st: ComputedStyle) -> bool {
         && st.background_gradient.is_none()
         && st.background_radial_gradient.is_none()
         && st.background_conic_gradient.is_none()
+        && st.bg_more_images.is_empty()
         && st.overflow == Overflow.Visible
         && st.outline.width <= 0.0
 }
@@ -1479,7 +1480,7 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32) 
                 ContentToken.CounterPage => val.push(std.text.show(page_index + 1u32))
                 ContentToken.CounterPages | ContentToken.Counter { .. } | ContentToken.Counters { .. }
                 | ContentToken.OpenQuote | ContentToken.CloseQuote
-                | ContentToken.NoOpenQuote | ContentToken.NoCloseQuote => ()
+                | ContentToken.NoOpenQuote | ContentToken.NoCloseQuote | ContentToken.Image { .. } => ()
             }
         }
         if op.content.is_empty() {
@@ -1865,6 +1866,7 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
         || style_pool.styles[sid].background_gradient.is_some()
         || style_pool.styles[sid].background_radial_gradient.is_some()
         || style_pool.styles[sid].background_conic_gradient.is_some()
+        || !style_pool.styles[sid].bg_more_images.is_empty()
         || extra_chrome
         || !style_pool.styles[sid].box_shadows.is_empty()
         || bdr.top > 0.0
@@ -5623,12 +5625,162 @@ priv fn emit_clip_path(mut cmds: Vec<DrawCommand>, clip: ClipPathSpec, rect: Rec
     }
 }
 
+// The background-size / -position / -repeat of layer `li` (0 = top): the lists repeat to
+// cover all layers (CSS Backgrounds 3 §2.2).
+priv fn bg_layer_props(style: ComputedStyle, li: u64) -> (BackgroundSize, BackgroundPosition, BackgroundRepeat) {
+    let ns = 1u64 + style.bg_more_sizes.len()
+    let np = 1u64 + style.bg_more_positions.len()
+    let nr = 1u64 + style.bg_more_repeats.len()
+    let si = li % ns
+    let pi = li % np
+    let ri = li % nr
+    let size = if si == 0u64 { style.background_size } else { style.bg_more_sizes[si - 1u64] }
+    let pos = if pi == 0u64 { style.background_position } else { style.bg_more_positions[pi - 1u64] }
+    let rep = if ri == 0u64 { style.background_repeat } else { style.bg_more_repeats[ri - 1u64] }
+    (size, pos, rep)
+}
+
+// The padding box: the background positioning area (background-origin: padding-box).
+priv fn bg_positioning_area(border_box: Rect, border: EdgeValues) -> Rect {
+    Rect {
+        x: border_box.x + border.left
+        y: border_box.y + border.top
+        w: std.f64.max(0.0, border_box.w - border.left - border.right)
+        h: std.f64.max(0.0, border_box.h - border.top - border.bottom)
+    }
+}
+
+// Tiles along one axis: (first tile start, distance between tiles, count), for a tile of size
+// `t` placed at `offset` in the positioning area [`pa0`, `pa0 + pa_len`] and repeated over the
+// painting area [`a0`, `a0 + a_len`] (CSS Backgrounds 3 §3.4).
+priv fn bg_axis_tiles(style: RepeatStyle, t: f64, offset: f64, pa0: f64, pa_len: f64, a0: f64, a_len: f64) -> (f64, f64, f64) {
+    let one: f64 = 1.0
+    if style == RepeatStyle.Space {
+        let n = std.f64.floor(pa_len / t + 1.0e-9)
+        if n >= 2.0 {
+            let step = t + (pa_len - n * t) / (n - 1.0)
+            let start = pa0 - std.f64.ceil((pa0 - a0) / step - 1.0e-9) * step
+            return (start, step, std.f64.max(1.0, std.f64.ceil((a0 + a_len - start) / step - 1.0e-9)))
+        }
+        // One tile fits (or none): placed by background-position, not repeated.
+        return (offset, t, one)
+    }
+    if style == RepeatStyle.NoRepeat {
+        return (offset, t, one)
+    }
+    let start = offset - std.f64.ceil((offset - a0) / t - 1.0e-9) * t
+    (start, t, std.f64.max(1.0, std.f64.ceil((a0 + a_len - start) / t - 1.0e-9)))
+}
+
+// The tiles of one background layer (CSS Backgrounds 3 §3.6-3.9), gradients left unset.
+// `natural` is a picture's size; a gradient has none, so an auto size (or cover / contain) is
+// the positioning area's. Tiles repeat over the painting area `area`.
+priv fn bg_layer_tiles(
+    size: BackgroundSize,
+    pos: BackgroundPosition,
+    rep: BackgroundRepeat,
+    natural: Option<(f64, f64)>,
+    pos_area: Rect,
+    area: Rect,
+) -> GradientTiles {
+    let empty = GradientTiles { x0: 0.0, y0: 0.0, w: 0.0, h: 0.0, nx: 0u32, ny: 0u32 }
+    let tw = pos_area.w
+    let th = pos_area.h
+    // Whether each size component was auto (round then keeps the picture's ratio).
+    let auto_w = true
+    let auto_h = true
+    if natural is .Some((nw, nh)) {
+        let ar = nw / std.f64.max(0.001, nh)
+        tw = nw
+        th = nh
+        match size.kind {
+            BackgroundSizeKind.Cover => {
+                let sc = std.f64.max(pos_area.w / nw, pos_area.h / nh)
+                tw = nw * sc
+                th = nh * sc
+                auto_w = false
+                auto_h = false
+            }
+            BackgroundSizeKind.Contain => {
+                let sc = std.f64.min(pos_area.w / nw, pos_area.h / nh)
+                tw = nw * sc
+                th = nh * sc
+                auto_w = false
+                auto_h = false
+            }
+            BackgroundSizeKind.Explicit => {
+                let ew = size.width.resolve_opt(pos_area.w)
+                let eh = size.height.resolve_opt(pos_area.h)
+                if ew is .Some(w) && eh is .Some(h) {
+                    tw = w
+                    th = h
+                    auto_w = false
+                    auto_h = false
+                } else if ew is .Some(w) {
+                    tw = w
+                    th = w / ar
+                    auto_w = false
+                } else if eh is .Some(h) {
+                    th = h
+                    tw = h * ar
+                    auto_h = false
+                }
+            }
+            BackgroundSizeKind.Auto => ()
+        }
+    } else if size.kind == BackgroundSizeKind.Explicit {
+        if size.width.resolve_opt(pos_area.w) is .Some(v) {
+            tw = v
+            auto_w = false
+        }
+        if size.height.resolve_opt(pos_area.h) is .Some(v) {
+            th = v
+            auto_h = false
+        }
+    }
+    if tw <= 0.01 || th <= 0.01 {
+        return empty
+    }
+    // round: the tile is stretched so a whole number of tiles fits the positioning area; with
+    // round on one axis only and an auto size on the other, the other keeps the ratio.
+    let round_x = rep.x == RepeatStyle.Round && pos_area.w > 0.01
+    let round_y = rep.y == RepeatStyle.Round && pos_area.h > 0.01
+    if round_x {
+        let n = std.f64.max(1.0, std.f64.round(pos_area.w / tw))
+        let nt = pos_area.w / n
+        if !round_y && auto_h && natural.is_some() { th = th * nt / tw }
+        tw = nt
+    }
+    if round_y {
+        let n = std.f64.max(1.0, std.f64.round(pos_area.h / th))
+        let nt = pos_area.h / n
+        if !round_x && auto_w && natural.is_some() { tw = tw * nt / th }
+        th = nt
+    }
+    let ox = pos_area.x + bg_position_offset(pos.x, pos_area.w - tw)
+    let oy = pos_area.y + bg_position_offset(pos.y, pos_area.h - th)
+    let (x0, sx, nx) = bg_axis_tiles(rep.x, tw, ox, pos_area.x, pos_area.w, area.x, area.w)
+    let (y0, sy, ny) = bg_axis_tiles(rep.y, th, oy, pos_area.y, pos_area.h, area.y, area.h)
+    // A pathological tile size (a hair-thin tile over a page) is capped, not drawn a million times
+    if nx * ny > 20000.0 {
+        return empty
+    }
+    GradientTiles {
+        x0, y0, w: tw, h: th, nx: nx.to_u32(), ny: ny.to_u32()
+        step_x: if sx != tw { sx } else { 0.0 }
+        step_y: if sy != th { sy } else { 0.0 }
+    }
+}
+
 priv fn paint_background_image(
     mut cmds: Vec<DrawCommand>,
     img_id: u32,
     rect: Rect,
     radii: CornerRadii,
-    style: ComputedStyle,
+    border: EdgeValues,
+    size: BackgroundSize,
+    pos: BackgroundPosition,
+    rep: BackgroundRepeat,
     images: [DecodedImage],
 ) -> () {
     if rect.w <= 0.0 || rect.h <= 0.0 {
@@ -5643,96 +5795,21 @@ priv fn paint_background_image(
             break
         }
     }
-    let ar = nat_w / std.f64.max(0.001, nat_h)
-    let tile_w = nat_w
-    let tile_h = nat_h
-    match style.background_size.kind {
-        BackgroundSizeKind.Cover => {
-            let sx = rect.w / nat_w
-            let sy = rect.h / nat_h
-            let sc = std.f64.max(sx, sy)
-            tile_w = nat_w * sc
-            tile_h = nat_h * sc
-        }
-        BackgroundSizeKind.Contain => {
-            let sx = rect.w / nat_w
-            let sy = rect.h / nat_h
-            let sc = std.f64.min(sx, sy)
-            tile_w = nat_w * sc
-            tile_h = nat_h * sc
-        }
-        BackgroundSizeKind.Explicit => {
-            let ew = style.background_size.width.resolve_opt(rect.w)
-            let eh = style.background_size.height.resolve_opt(rect.h)
-            if ew is .Some(w) && eh is .Some(h) {
-                tile_w = std.f64.max(1.0, w)
-                tile_h = std.f64.max(1.0, h)
-            } else if ew is .Some(w) {
-                tile_w = std.f64.max(1.0, w)
-                tile_h = std.f64.max(1.0, tile_w / ar)
-            } else if eh is .Some(h) {
-                tile_h = std.f64.max(1.0, h)
-                tile_w = std.f64.max(1.0, tile_h * ar)
-            }
-        }
-        BackgroundSizeKind.Auto => ()
+    let tl = bg_layer_tiles(size, pos, rep, .Some((nat_w, nat_h)), bg_positioning_area(rect, border), rect)
+    if tl.nx == 0u32 || tl.ny == 0u32 {
+        return
     }
-
-    let pos_x = if style.background_position.x.kind == LengthKind.Percent {
-        (style.background_position.x.pct / 100.0) * (rect.w - tile_w)
-    } else {
-        style.background_position.x.resolve(rect.w)
-    }
-    let pos_y = if style.background_position.y.kind == LengthKind.Percent {
-        (style.background_position.y.pct / 100.0) * (rect.h - tile_h)
-    } else {
-        style.background_position.y.resolve(rect.h)
-    }
-
+    let sx = if tl.step_x > 0.0 { tl.step_x } else { tl.w }
+    let sy = if tl.step_y > 0.0 { tl.step_y } else { tl.h }
     cmds.push(DrawCommand.SaveState)
     cmds.push(DrawCommand.ClipRect { rect, radii })
-    let ox = rect.x + pos_x
-    let oy = rect.y + pos_y
-    match style.background_repeat {
-        BackgroundRepeat.NoRepeat => {
-            cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: Rect { x: ox, y: oy, w: tile_w, h: tile_h } })
-        }
-        BackgroundRepeat.RepeatX => {
-            let x = ox
-            while x > rect.x { x = x - tile_w }
-            let guard: u32 = 0u32
-            while x < rect.x + rect.w && guard < 128u32 {
-                cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: Rect { x, y: oy, w: tile_w, h: tile_h } })
-                x = x + tile_w
-                guard = guard + 1u32
-            }
-        }
-        BackgroundRepeat.RepeatY => {
-            let y = oy
-            while y > rect.y { y = y - tile_h }
-            let guard: u32 = 0u32
-            while y < rect.y + rect.h && guard < 128u32 {
-                cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: Rect { x: ox, y, w: tile_w, h: tile_h } })
-                y = y + tile_h
-                guard = guard + 1u32
-            }
-        }
-        BackgroundRepeat.Repeat => {
-            let start_x = ox
-            while start_x > rect.x { start_x = start_x - tile_w }
-            let start_y = oy
-            while start_y > rect.y { start_y = start_y - tile_h }
-            let y = start_y
-            let guard: u32 = 0u32
-            while y < rect.y + rect.h && guard < 256u32 {
-                let x = start_x
-                while x < rect.x + rect.w && guard < 256u32 {
-                    cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: Rect { x, y, w: tile_w, h: tile_h } })
-                    x = x + tile_w
-                    guard = guard + 1u32
-                }
-                y = y + tile_h
-            }
+    for j in 0u32..tl.ny {
+        let y = tl.y0 + j.to_f64() * sy
+        if y >= rect.y + rect.h || y + tl.h <= rect.y { continue }
+        for i in 0u32..tl.nx {
+            let x = tl.x0 + i.to_f64() * sx
+            if x >= rect.x + rect.w || x + tl.w <= rect.x { continue }
+            cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: Rect { x, y, w: tl.w, h: tl.h } })
         }
     }
     cmds.push(DrawCommand.RestoreState)
@@ -5740,11 +5817,10 @@ priv fn paint_background_image(
 
 // Whether a gradient background is drawn as tiles: a background-size, or a background-position
 // that is not 0 0 (with neither, the one tile is the whole box, drawn as before).
-priv fn gradient_background_is_tiled(style: ComputedStyle) -> bool {
-    let p = style.background_position
+priv fn gradient_background_is_tiled(size: BackgroundSize, p: BackgroundPosition) -> bool {
     let zero_x = (p.x.kind == LengthKind.Pt || p.x.kind == LengthKind.Percent) && p.x.value == 0.0 && p.x.pct == 0.0
     let zero_y = (p.y.kind == LengthKind.Pt || p.y.kind == LengthKind.Percent) && p.y.value == 0.0 && p.y.pct == 0.0
-    style.background_size.kind != BackgroundSizeKind.Auto || !zero_x || !zero_y
+    size.kind != BackgroundSizeKind.Auto || !zero_x || !zero_y
 }
 
 // The offset of a background-position component: a length, or a percentage of the free room
@@ -5758,52 +5834,56 @@ priv fn bg_position_offset(l: Length, room: f64) -> f64 {
     }
 }
 
-// The tiles of a gradient background layer (CSS Backgrounds 3 §3.6-3.9). A gradient has no
-// natural size or ratio: an auto size (or cover / contain) is the positioning area's, which is
-// the padding box (background-origin: padding-box); tiles repeat over the painting area `area`.
-priv fn gradient_background_tiles(style: ComputedStyle, border_box: Rect, border: EdgeValues, area: Rect) -> GradientTiles {
-    let pos_area = Rect {
-        x: border_box.x + border.left
-        y: border_box.y + border.top
-        w: std.f64.max(0.0, border_box.w - border.left - border.right)
-        h: std.f64.max(0.0, border_box.h - border.top - border.bottom)
-    }
-    let tw = pos_area.w
-    let th = pos_area.h
-    if style.background_size.kind == BackgroundSizeKind.Explicit {
-        if style.background_size.width.resolve_opt(pos_area.w) is .Some(v) {
-            tw = v
+// One background layer: a gradient (one of the three) or a picture, with its size, position
+// and repeat. `bg_r` / `bg_rad` is the painting area (the border box, or inset on rounded
+// boxes with a solid border).
+priv fn paint_bg_layer(
+    mut cmds: Vec<DrawCommand>,
+    linear: Option<LinearGradient>,
+    radial: Option<RadialGradient>,
+    conic: Option<ConicGradient>,
+    img_id: Option<u32>,
+    props: (BackgroundSize, BackgroundPosition, BackgroundRepeat),
+    paint_r: Rect,
+    radii: CornerRadii,
+    bg_r: Rect,
+    bg_rad: CornerRadii,
+    bdr: EdgeValues,
+    images: [DecodedImage],
+) -> () {
+    let (size, pos, rep) = props
+    let tiled = gradient_background_is_tiled(size, pos)
+        || rep.x == RepeatStyle.Space || rep.y == RepeatStyle.Space || rep.x == RepeatStyle.Round || rep.y == RepeatStyle.Round
+    if linear is .Some(grad) {
+        if tiled && grad.stops.len() >= 2u64 {
+            let tl = bg_layer_tiles(size, pos, rep, .None, bg_positioning_area(paint_r, bdr), bg_r)
+            tl.linear = .Some(grad.clone())
+            cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
+        } else {
+            cmds.push(DrawCommand.FillLinearGradient { rect: bg_r, radii: bg_rad, gradient: grad.clone() })
         }
-        if style.background_size.height.resolve_opt(pos_area.h) is .Some(v) {
-            th = v
+    }
+    if radial is .Some(rgrad) {
+        if tiled && rgrad.stops.len() >= 2u64 {
+            let tl = bg_layer_tiles(size, pos, rep, .None, bg_positioning_area(paint_r, bdr), bg_r)
+            tl.radial = .Some(rgrad.clone())
+            cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
+        } else {
+            cmds.push(DrawCommand.FillRadialGradient { rect: bg_r, radii: bg_rad, gradient: rgrad.clone() })
         }
     }
-    let empty = GradientTiles { x0: 0.0, y0: 0.0, w: 0.0, h: 0.0, nx: 0u32, ny: 0u32 }
-    if tw <= 0.01 || th <= 0.01 {
-        return empty
+    if conic is .Some(cgrad) {
+        if tiled && cgrad.stops.len() >= 2u64 {
+            let tl = bg_layer_tiles(size, pos, rep, .None, bg_positioning_area(paint_r, bdr), bg_r)
+            tl.conic = .Some(cgrad.clone())
+            cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
+        } else {
+            cmds.push(DrawCommand.FillConicGradient { rect: bg_r, radii: bg_rad, gradient: cgrad.clone() })
+        }
     }
-    let ox = pos_area.x + bg_position_offset(style.background_position.x, pos_area.w - tw)
-    let oy = pos_area.y + bg_position_offset(style.background_position.y, pos_area.h - th)
-    let rep_x = style.background_repeat == BackgroundRepeat.Repeat || style.background_repeat == BackgroundRepeat.RepeatX
-    let rep_y = style.background_repeat == BackgroundRepeat.Repeat || style.background_repeat == BackgroundRepeat.RepeatY
-    let one: f64 = 1.0
-    let (x0, nx) = if rep_x {
-        let x0 = ox - std.f64.ceil((ox - area.x) / tw - 1.0e-9) * tw
-        (x0, std.f64.max(1.0, std.f64.ceil((area.x + area.w - x0) / tw - 1.0e-9)))
-    } else {
-        (ox, one)
+    if img_id is .Some(id) {
+        paint_background_image(mut cmds, id, paint_r, radii, bdr, size, pos, rep, images)
     }
-    let (y0, ny) = if rep_y {
-        let y0 = oy - std.f64.ceil((oy - area.y) / th - 1.0e-9) * th
-        (y0, std.f64.max(1.0, std.f64.ceil((area.y + area.h - y0) / th - 1.0e-9)))
-    } else {
-        (oy, one)
-    }
-    // A pathological tile size (a hair-thin tile over a page) is capped, not drawn a million times
-    if nx * ny > 20000.0 {
-        return empty
-    }
-    GradientTiles { x0, y0, w: tw, h: th, nx: nx.to_u32(), ny: ny.to_u32() }
 }
 
 priv fn expand_radii(r: CornerRadii, delta: f64) -> CornerRadii {
@@ -6498,52 +6578,28 @@ priv fn run_paint_stack(
                             color: style_pool.styles[sid].background_color
                         })
                     }
-                    let bg_tiled = gradient_background_is_tiled(style_pool.styles[sid])
+                    // Background layers, the bottom one first (CSS Backgrounds 3 §2.2).
                     let bg_bdr = edge_pool.edges[b.edges_id.to_u64()].border
-                    if style_pool.styles[sid].background_gradient is .Some(grad) {
-                        if bg_tiled && grad.stops.len() >= 2u64 {
-                            let tl = gradient_background_tiles(style_pool.styles[sid], paint_r, bg_bdr, bg_r)
-                            tl.linear = .Some(grad.clone())
-                            cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
-                        } else {
-                            cmds.push(DrawCommand.FillLinearGradient {
-                                rect: bg_r
-                                radii: bg_rad
-                                gradient: grad.clone()
-                            })
-                        }
+                    let n_more = style_pool.styles[sid].bg_more_images.len()
+                    let li = n_more
+                    while li > 0u64 {
+                        let layer = style_pool.styles[sid].bg_more_images[li - 1u64]
+                        let more_id: Option<u32> = if layer.img_id != 0u32 { .Some(layer.img_id) } else { .None }
+                        paint_bg_layer(
+                            mut cmds, layer.linear, layer.radial, layer.conic, more_id,
+                            bg_layer_props(style_pool.styles[sid], li), paint_r, radii, bg_r, bg_rad, bg_bdr, images,
+                        )
+                        li -= 1u64
                     }
-                    if style_pool.styles[sid].background_radial_gradient is .Some(rgrad) {
-                        if bg_tiled && rgrad.stops.len() >= 2u64 {
-                            let tl = gradient_background_tiles(style_pool.styles[sid], paint_r, bg_bdr, bg_r)
-                            tl.radial = .Some(rgrad.clone())
-                            cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
-                        } else {
-                            cmds.push(DrawCommand.FillRadialGradient {
-                                rect: bg_r
-                                radii: bg_rad
-                                gradient: rgrad.clone()
-                            })
-                        }
-                    }
-                    if style_pool.styles[sid].background_conic_gradient is .Some(cgrad) {
-                        if bg_tiled && cgrad.stops.len() >= 2u64 {
-                            let tl = gradient_background_tiles(style_pool.styles[sid], paint_r, bg_bdr, bg_r)
-                            tl.conic = .Some(cgrad.clone())
-                            cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
-                        } else {
-                            cmds.push(DrawCommand.FillConicGradient {
-                                rect: bg_r
-                                radii: bg_rad
-                                gradient: cgrad.clone()
-                            })
-                        }
-                    }
-                    if has_extra {
-                        if extras[b.extra_id.to_u64()].background_image_id is .Some(bg_img_id) {
-                            paint_background_image(mut cmds, bg_img_id, paint_r, radii, style_pool.styles[sid], images)
-                        }
-                    }
+                    let first_id: Option<u32> = if has_extra { extras[b.extra_id.to_u64()].background_image_id } else { .None }
+                    paint_bg_layer(
+                        mut cmds,
+                        style_pool.styles[sid].background_gradient,
+                        style_pool.styles[sid].background_radial_gradient,
+                        style_pool.styles[sid].background_conic_gradient,
+                        first_id,
+                        bg_layer_props(style_pool.styles[sid], 0u64), paint_r, radii, bg_r, bg_rad, bg_bdr, images,
+                    )
                     if !style_pool.styles[sid].box_shadows.is_empty() {
                         paint_inset_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of())
                     }
@@ -6904,7 +6960,7 @@ priv fn evaluate_content_tokens(
                 }
             }
             ContentToken.OpenQuote | ContentToken.CloseQuote
-            | ContentToken.NoOpenQuote | ContentToken.NoCloseQuote => ()
+            | ContentToken.NoOpenQuote | ContentToken.NoCloseQuote | ContentToken.Image { .. } => ()
         }
     }
     out
@@ -7556,6 +7612,7 @@ priv fn box_tree_needs_writer_objects(
             || style_pool.styles[sid].background_gradient.is_some()
             || style_pool.styles[sid].background_radial_gradient.is_some()
             || style_pool.styles[sid].background_conic_gradient.is_some()
+            || !style_pool.styles[sid].bg_more_images.is_empty()
         {
             return true
         }

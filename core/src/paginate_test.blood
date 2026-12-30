@@ -2264,3 +2264,119 @@ test "paginate the last flex row keeps the container's block-end padding on its 
     assert !pt_page_contains_text(out.pages[0], "FX-LAST")
     assert pt_page_contains_text(out.pages[1], "FX-LAST")
 }
+
+// DrawImage rects of a page, in paint order.
+priv fn pt_page_images(page: PageDisplayList) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for cmd in page.commands {
+        if cmd is DrawCommand.DrawImage { rect, .. } {
+            out.push(rect)
+        }
+    }
+    out
+}
+
+// Index of the first command of a kind: 0 FillRect of red, 1 FillLinearGradient, 2 DrawImage,
+// 3 FillGradientTiles; -1 if none.
+priv fn pt_first_cmd(page: PageDisplayList, kind: u32) -> i64 {
+    for i in 0..page.commands.len() {
+        let hit = match page.commands[i] {
+            DrawCommand.FillRect { color, .. } => kind == 0u32 && color == Color.rgb(255, 0, 0)
+            DrawCommand.FillLinearGradient { .. } => kind == 1u32
+            DrawCommand.DrawImage { .. } => kind == 2u32
+            DrawCommand.FillGradientTiles { .. } => kind == 3u32
+            _ => false
+        }
+        if hit { return i.to_i64() }
+    }
+    -1
+}
+
+test "paint layered backgrounds bottom layer first, each with its own size, position and repeat" {
+    let pic = lt_make_rgb_png_data_uri(40u32, 30u32)
+    let opts = RenderOptions.default()
+    opts.margin_left = 0.0
+    opts.margin_top = 0.0
+    // The colour, then the gradient (layer 2), then the picture (layer 1, on top) at 10px 10px.
+    let html_a = "<html><head><style>body{margin:0}div{width:300pt;height:75pt}</style></head><body><div style=\"background: url($pic) no-repeat 10px 10px, linear-gradient(#00ff00, #0000ff), #ff0000\"></div></body></html>"
+    let out_a = pt_run_paginate(html_a, opts)
+    let pa = out_a.pages[0]
+    let i_col = pt_first_cmd(pa, 0u32)
+    let i_grad = pt_first_cmd(pa, 1u32)
+    let i_img = pt_first_cmd(pa, 2u32)
+    assert i_col >= 0 && i_grad > i_col && i_img > i_grad
+    let imgs = pt_page_images(pa)
+    assert imgs.len() == 1
+    assert pt_approx(imgs[0].x, 7.5, 0.01) && pt_approx(imgs[0].y, 7.5, 0.01)
+    assert pt_approx(imgs[0].w, 30.0, 0.01) && pt_approx(imgs[0].h, 22.5, 0.01)
+
+    // background-size has one item for two layers: it repeats, both gradients are 15pt tiles.
+    let html_b = "<html><head><style>body{margin:0}div{width:300pt;height:75pt}</style></head><body><div style=\"background-image: linear-gradient(90deg, #000 50%, transparent 50%), linear-gradient(#000 50%, transparent 50%); background-size: 20px 20px\"></div></body></html>"
+    let out_b = pt_run_paginate(html_b, opts)
+    let tiles: u32 = 0
+    for cmd in out_b.pages[0].commands {
+        if cmd is DrawCommand.FillGradientTiles { tiles: t, .. } {
+            assert pt_approx(t.w, 15.0, 0.01) && pt_approx(t.h, 15.0, 0.01)
+            tiles += 1u32
+        }
+    }
+    assert tiles == 2u32
+
+    // The same picture in two layers (no-repeat on top, repeat-x below) is decoded once.
+    let html_c = "<html><head><style>body{margin:0}div{width:300pt;height:75pt}</style></head><body><div style=\"background-image: url($pic), url($pic); background-repeat: no-repeat, repeat-x; background-position: right bottom, 0 0\"></div></body></html>"
+    let out_c = pt_run_paginate(html_c, opts)
+    let ic = pt_page_images(out_c.pages[0])
+    // 10 tiles of 30pt across 300pt, then the bottom-right one last.
+    assert ic.len() == 11
+    assert pt_approx(ic[0].x, 0.0, 0.01) && pt_approx(ic[0].y, 0.0, 0.01)
+    assert pt_approx(ic[10].x, 270.0, 0.01) && pt_approx(ic[10].y, 52.5, 0.01)
+    let ids: Vec<u32> = []
+    for cmd in out_c.pages[0].commands {
+        if cmd is DrawCommand.DrawImage { image_id, .. } {
+            if !ids.contains(image_id) { ids.push(image_id) }
+        }
+    }
+    assert ids.len() == 1
+}
+
+test "paint background-repeat space and round like Chrome" {
+    let pic = lt_make_rgb_png_data_uri(40u32, 30u32)
+    let opts = RenderOptions.default()
+    opts.margin_left = 0.0
+    opts.margin_top = 0.0
+    let box_css = "body{margin:0}div{width:230px;height:110px}"
+    // space: 5 x 3 tiles of 30 x 22.5pt in 172.5 x 82.5pt, the gaps share the room left.
+    let html_s = "<html><head><style>$box_css</style></head><body><div style=\"background: url($pic) space\"></div></body></html>"
+    let s = pt_page_images(pt_run_paginate(html_s, opts).pages[0])
+    assert s.len() == 15
+    assert pt_approx(s[0].x, 0.0, 0.01) && pt_approx(s[1].x, 35.625, 0.01) && pt_approx(s[4].x, 142.5, 0.01)
+    assert pt_approx(s[5].y, 30.0, 0.01) && pt_approx(s[10].y, 60.0, 0.01)
+    assert pt_approx(s[0].w, 30.0, 0.01)
+    // round: 6 x 4 tiles stretched to 28.75 x 20.625pt.
+    let html_r = "<html><head><style>$box_css</style></head><body><div style=\"background: url($pic) round\"></div></body></html>"
+    let r = pt_page_images(pt_run_paginate(html_r, opts).pages[0])
+    assert r.len() == 24
+    assert pt_approx(r[0].w, 28.75, 0.01) && pt_approx(r[0].h, 20.625, 0.01)
+    assert pt_approx(r[5].x, 143.75, 0.01)
+    // round on x only with an auto height keeps the picture's ratio; no-repeat on y.
+    let html_rx = "<html><head><style>$box_css</style></head><body><div style=\"background: url($pic) round no-repeat\"></div></body></html>"
+    let rx = pt_page_images(pt_run_paginate(html_rx, opts).pages[0])
+    assert rx.len() == 6
+    assert pt_approx(rx[0].w, 28.75, 0.01) && pt_approx(rx[0].h, 21.5625, 0.01)
+    // space where only one tile fits: placed by background-position.
+    let html_one = "<html><head><style>body{margin:0}div{width:50px;height:110px}</style></head><body><div style=\"background: url($pic) space center\"></div></body></html>"
+    let one = pt_page_images(pt_run_paginate(html_one, opts).pages[0])
+    assert one.len() == 3
+    assert pt_approx(one[0].x, 3.75, 0.01)
+    // A gradient tile with space gets a step wider than the tile.
+    let html_g = "<html><head><style>$box_css</style></head><body><div style=\"background: radial-gradient(#000 40%, transparent 42%) 0 0 / 40px 30px space\"></div></body></html>"
+    let found = false
+    for cmd in pt_run_paginate(html_g, opts).pages[0].commands {
+        if cmd is DrawCommand.FillGradientTiles { tiles: t, .. } {
+            assert t.nx == 5u32 && t.ny == 3u32
+            assert pt_approx(t.step_x, 35.625, 0.01) && pt_approx(t.step_y, 30.0, 0.01)
+            found = true
+        }
+    }
+    assert found
+}

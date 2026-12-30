@@ -11683,6 +11683,33 @@ priv fn css_note_unsupported(prop: str, svg: bool, mut checked: Vec<str>, mut wa
     warnings.push(move msg)
 }
 
+// Elements bloodpdf does not draw like Chrome: <marquee> (Chrome prints its text where its
+// scrolling has moved it a few milliseconds after the page loads, mostly off its box) and an
+// open <dialog> (Chrome's is an absolute box centred at its static position, sized to its
+// content; a closed one is display: none, which bloodpdf draws).
+priv fn css_warn_unsupported_elements(dom: DomTree, from_node: u64, mut warnings: Vec<str>) {
+    let marquee_id = for k in 0..dom.tag_pool.len() { if std.text.eq_ignore_ascii_case(dom.tag_pool[k], "marquee") { break k } } else { dom.tag_pool.len() }
+    let dialog_id = for k in 0..dom.tag_pool.len() { if std.text.eq_ignore_ascii_case(dom.tag_pool[k], "dialog") { break k } } else { dom.tag_pool.len() }
+    if marquee_id >= dom.tag_pool.len() && dialog_id >= dom.tag_pool.len() {
+        return
+    }
+    for i in from_node..dom.nodes.len() {
+        if dom.nodes[i].kind != NodeKind.Element { continue }
+        let t = dom.nodes[i].tag_id.to_u64()
+        let name = if t == marquee_id {
+            "marquee"
+        } else if t == dialog_id && dom.node_has_attr(i.to_u32(), "open") {
+            "dialog"
+        } else {
+            continue
+        }
+        let msg = "unsupported HTML element: $name"
+        if !(for w in warnings { if w == msg { break true } } else { false }) {
+            warnings.push(msg)
+        }
+    }
+}
+
 // Values bloodpdf cannot draw like Chrome: cross-fade() (Chrome blends the two images).
 priv fn css_note_unsupported_values(v: str, mut warnings: Vec<str>) {
     if v.contains("cross-fade(") || v.contains("Cross-fade(") {
@@ -11773,6 +11800,7 @@ pub fn CssStyleSession.warn_unsupported_props(mut s: CssStyleSession, mut warnin
 // engine does not read in the style="" attributes of the nodes from `from_node` on. SVG
 // elements' style="" may also hold SVG properties.
 pub fn css_warn_unsupported_inline_props(dom: DomTree, from_node: u64, mut warnings: Vec<str>) {
+    css_warn_unsupported_elements(dom, from_node, mut warnings)
     let checked: Vec<str> = []
     let checked_svg: Vec<str> = []
     let seen_texts: Vec<str> = []

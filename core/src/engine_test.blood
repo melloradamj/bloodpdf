@@ -3353,3 +3353,14 @@ test "animations bloodpdf cannot print like Chrome warn" {
     let c = render_html_to_pdf("<html><head><style>@keyframes f { from { opacity: 0 } } p { animation: f 1s infinite }</style></head><body><p>x</p></body></html>", opts)
     assert !engine_test_warning_prefix(c.warnings.view_of(), "unsupported CSS")
 }
+
+test "an open dialog and a marquee warn; a closed dialog is not drawn" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let a = render_html_to_pdf("<html><body><p>a</p><dialog>closed</dialog><p>b</p></body></html>", opts)
+    assert !engine_test_warning_prefix(a.warnings.view_of(), "unsupported HTML element")
+    let b = render_html_to_pdf("<html><body><dialog open>open</dialog></body></html>", opts)
+    assert engine_test_warning_prefix(b.warnings.view_of(), "unsupported HTML element: dialog")
+    let c = render_html_to_pdf("<html><body><marquee>scroll</marquee></body></html>", opts)
+    assert engine_test_warning_prefix(c.warnings.view_of(), "unsupported HTML element: marquee")
+}

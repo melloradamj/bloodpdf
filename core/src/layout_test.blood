@@ -5055,3 +5055,92 @@ test "layout justified line with space kerning ends at the right edge" {
     }
     assert lt_approx(right, 28.8, 0.01)
 }
+
+priv fn lt_pool_run(text: str, x: f64, gids: Vec<u16>, kerned: bool, y_offs: Vec<f32>) -> TextRun {
+    let kerns: Vec<f64> = []
+    if kerned {
+        for i in 0..gids.len() {
+            kerns.push(i.to_f64() * 0.5)
+        }
+    }
+    TextRun {
+        x
+        y: 10.0
+        font_id: 3u32
+        font_size: 12.0
+        color: Color.black()
+        text: text.clone()
+        gids: gids.clone()
+        letter_spacing: 0.0
+        word_spacing: 0.0
+        width: 30.0
+        kerns: move kerns
+        y_offsets: y_offs.clone()
+    }
+}
+
+test "compacting the layout pools keeps the runs and extras boxes use and drops the rest" {
+    // A streamed table drops the runs and extras of finished pages by rewinding the pools to a
+    // mark; the boxes still on the current page (the last part of a split row) keep theirs,
+    // moved down to the mark with their glyphs, kerns, text and mark offsets.
+    let runs = TextRunPool.new()
+    runs.retain_all_text = true
+    let extras: Vec<LayoutExtra> = [LayoutExtra.empty()]
+    let head_run = runs.push_text_run(lt_pool_run("HEAD", 1.0, [1u16, 2u16], false, []))
+    let rm = runs.mark()
+    let em = extras.len()
+    // Rows of finished pages: dropped.
+    for i in 0..20u64 {
+        let _ = runs.push_text_run(lt_pool_run("OLD", i.to_f64(), [9u16, 9u16, 9u16], true, []))
+        extras.push(LayoutExtra.empty())
+    }
+    // A header clone (shares the glyphs of the run before the mark) and a split row's cell.
+    let clone_idx = runs.clone_run(head_run.to_u64())
+    let a = runs.push_text_run(lt_pool_run("KEEPA", 5.0, [4u16, 5u16, 6u16], true, []))
+    let b = runs.push_text_run(lt_pool_run("KEEPB", 6.0, [7u16], false, [1.5f32]))
+    let _ = runs.push_text_run(lt_pool_run("OLD2", 7.0, [9u16], false, []))
+    let ex_cell = extras.len().to_u32()
+    let cell_extra = LayoutExtra.empty()
+    cell_extra.link_href = "https://x.test/"
+    extras.push(move cell_extra)
+    extras.push(LayoutExtra.empty())
+    assert b == a + 1u32
+    let line = make_layout_box(BoxKind.TextLine, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 0u32, 0u32, a, 2u16, [])
+    let cell = make_layout_box(BoxKind.TableCell, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 0u32, 0u32, 0u32, 0u16, [move line])
+    cell.extra_id = ex_cell
+    let hdr = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 0u32, 0u32, clone_idx, 1u16, [])
+    let pre = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 0u32, 0u32, head_run, 1u16, [])
+    let boxes: Vec<LayoutBox> = [move hdr, move cell, move pre]
+    assert compact_box_pools_to_marks(mut boxes, rm, em, mut runs, mut extras)
+    assert runs.len() == rm.run_count + 3u64
+    assert extras.len() == em + 1u64
+    // The header clone first (lowest index), then the cell's two runs.
+    assert boxes[0].run_start.to_u64() == rm.run_count
+    assert boxes[2].run_start == head_run
+    let ka = boxes[1].children[0].run_start.to_u64()
+    assert ka == rm.run_count + 1u64
+    assert boxes[1].extra_id.to_u64() == em
+    assert extras[em].link_href == "https://x.test/"
+    let ra = runs.materialize(ka)
+    assert ra.text == "KEEPA"
+    assert ra.gids.len() == 3u64
+    assert ra.gids[2] == 6u16
+    assert ra.kerns.len() == 3u64
+    assert ra.kerns[2] == 1.0
+    assert lt_approx(ra.x, 5.0, 1.0e-6)
+    let rb = runs.materialize(ka + 1u64)
+    assert rb.text == "KEEPB"
+    assert rb.gids[0] == 7u16
+    assert rb.y_offsets.len() == 1u64
+    assert rb.y_offsets[0] == 1.5f32
+    let rh = runs.materialize(rm.run_count)
+    assert rh.text == "HEAD"
+    assert rh.gids[1] == 2u16
+    // Glyphs of the old rows are gone: only the kept runs' own glyphs follow the mark.
+    assert runs.gid_count == rm.gid_count + 4u64
+    // A box using runs on both sides of the mark cannot be moved: nothing changes.
+    let n_before = runs.len()
+    let bad: Vec<LayoutBox> = [make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, 0u32, 0u32, head_run, 2u16, [])]
+    assert !compact_box_pools_to_marks(mut bad, rm, em, mut runs, mut extras)
+    assert runs.len() == n_before
+}

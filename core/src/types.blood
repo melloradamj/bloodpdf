@@ -3046,6 +3046,123 @@ pub fn TextRunPool.rewind(mut pool: TextRunPool, m: TextRunPoolMark) {
     }
 }
 
+// A run kept across TextRunPool.rewind_keeping. Its glyphs, kerns, text and mark offsets are
+// copied only when they lie past the mark (a cloned run shares its source's, which stay).
+struct KeptTextRun {
+    run: CompactTextRun
+    gids: Vec<u16>
+    copy_gids: bool
+    kerns: Vec<f32>
+    copy_kerns: bool
+    text_span: Option<(u32, u16)>
+    text: Vec<u8>
+    y_span: Option<(u32, u16)>
+    y_offs: Vec<f32>
+}
+
+// Rewinds the pool to `m` but keeps the runs `keep` (sorted, unique, each at or past the mark):
+// they become runs m.run_count, m.run_count + 1, ... in that order.
+pub fn TextRunPool.rewind_keeping(mut pool: TextRunPool, m: TextRunPoolMark, keep: [u32]) {
+    let kept: Vec<KeptTextRun> = Vec.with_capacity<KeptTextRun>(keep.len())
+    for ki in 0..keep.len() {
+        let idx = keep[ki]
+        let r = pool.get(idx.to_u64())
+        let gl = r.gid_len.to_u64()
+        let copy_gids = gl > 0 && r.gid_start.to_u64() + gl > m.gid_count
+        let gids: Vec<u16> = []
+        if copy_gids {
+            gids.reserve(gl)
+            for i in 0..gl {
+                gids.push(pool.gid_at(r.gid_start.to_u64() + i))
+            }
+        }
+        let copy_kerns = gl > 0 && r.kern_start != TEXT_KERN_NONE && r.kern_start.to_u64() + gl > m.kern_count
+        let kerns: Vec<f32> = []
+        if copy_kerns {
+            kerns.reserve(gl)
+            for i in 0..gl {
+                kerns.push(pool.kern_at(r.kern_start.to_u64() + i))
+            }
+        }
+        let text_span: Option<(u32, u16)> = span_table_lookup(pool.text_spans.view_of(), idx)
+        let text: Vec<u8> = []
+        if text_span is .Some((ts, tl)) {
+            let s = ts.to_u64()
+            let e = s + tl.to_u64()
+            if e > m.text_bytes_len && e <= pool.text_bytes.len() {
+                for i in s..e {
+                    text.push(pool.text_bytes[i])
+                }
+            }
+        }
+        let y_span: Option<(u32, u16)> = span_table_lookup(pool.mark_y_spans.view_of(), idx)
+        let y_offs: Vec<f32> = []
+        if y_span is .Some((ys, yl)) {
+            let s = ys.to_u64()
+            let e = s + yl.to_u64()
+            if e > m.mark_y_offsets_len && e <= pool.mark_y_offsets.len() {
+                for i in s..e {
+                    y_offs.push(pool.mark_y_offsets[i])
+                }
+            }
+        }
+        kept.push(KeptTextRun { run: r, gids: move gids, copy_gids, kerns: move kerns, copy_kerns, text_span, text: move text, y_span, y_offs: move y_offs })
+    }
+    pool.rewind(m)
+    for k in move kept {
+        let r = k.run
+        let gid_start = if k.copy_gids {
+            let gs = pool.gid_count.to_u32()
+            for i in 0..k.gids.len() {
+                pool.push_gid(k.gids[i])
+            }
+            gs
+        } else {
+            r.gid_start
+        }
+        let kern_start = if k.copy_kerns {
+            let ks = pool.kern_count.to_u32()
+            for i in 0..k.kerns.len() {
+                pool.push_kern(k.kerns[i])
+            }
+            ks
+        } else {
+            r.kern_start
+        }
+        let nidx = pool.push_compact(CompactTextRun {
+            y: r.y
+            x: r.x
+            width: r.width
+            gid_start
+            kern_start
+            gid_len: r.gid_len
+            run_style_idx: r.run_style_idx
+        })
+        if k.text_span is .Some((ts, tl)) {
+            if k.text.is_empty() {
+                pool.text_spans.push((nidx, ts, tl))
+            } else {
+                let start = pool.text_bytes.len().to_u32()
+                for i in 0..k.text.len() {
+                    pool.text_bytes.push(k.text[i])
+                }
+                pool.text_spans.push((nidx, start, tl))
+            }
+        }
+        if k.y_span is .Some((ys, yl)) {
+            if k.y_offs.is_empty() {
+                pool.mark_y_spans.push((nidx, ys, yl))
+            } else {
+                let start = pool.mark_y_offsets.len().to_u32()
+                for i in 0..k.y_offs.len() {
+                    pool.mark_y_offsets.push(k.y_offs[i])
+                }
+                pool.mark_y_spans.push((nidx, start, yl))
+            }
+        }
+    }
+}
+
 pub fn TextRunPool.shift_run(mut pool: TextRunPool, idx: u64, dx: f64, dy: f64) {
     if idx < pool.run_count {
         let ci = idx >> TEXT_RUN_CHUNK_SHIFT
@@ -3316,7 +3433,14 @@ pub struct LayoutExtra {
     // (relative to the container's origin at layout time) so pagination can
     // refragment it when the container does not fit on the page.
     pub mc_flow: Vec<LayoutBox>
-    pub mc_info: Option<MulticolInfo>
+    // The container's column geometry (one entry, or none): a Vec keeps the extra small (an
+    // Option holds the whole MulticolInfo in every extra, one of which every text line has).
+    pub mc_info: Vec<MulticolInfo>
+}
+
+// The column geometry of a multi-column container's extra (see LayoutExtra.mc_info).
+pub fn LayoutExtra.multicol_info(ex: LayoutExtra) -> Option<MulticolInfo> {
+    if ex.mc_info.is_empty() { .None } else { .Some(ex.mc_info[0].clone()) }
 }
 
 // Column geometry of a multi-column container, for refragmenting across pages.
@@ -3351,7 +3475,7 @@ pub fn LayoutExtra.empty() -> LayoutExtra {
         z_index: 0i32
         column_rules: []
         mc_flow: []
-        mc_info: .None
+        mc_info: []
     }
 }
 

@@ -8,6 +8,44 @@
  */
 
 const textEncoder = new TextEncoder();
+
+// Size of the scratch block a document is copied into the engine through (see _writeParts).
+const INPUT_PART_BYTES = 1 << 16;
+// Documents longer than this (UTF-16 units) are given to the engine in parts (see renderDetailed).
+const INPUT_PARTED_MIN = 1 << 20;
+
+/**
+ * Characters of base64 payloads (`base64,...`, as in data: URIs) in a document.
+ * @param {string} s
+ * @returns {number}
+ */
+function base64Chars(s) {
+  let n = 0;
+  for (const m of s.matchAll(/base64,[A-Za-z0-9+/=]*/g)) n += m[0].length;
+  return n;
+}
+
+/**
+ * UTF-8 length of a JS string, as TextEncoder encodes it (a lone surrogate becomes U+FFFD).
+ * @param {string} s
+ * @returns {number}
+ */
+function utf8ByteLength(s) {
+  let n = s.length;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) continue;
+    if (c < 0x800) {
+      n += 1;
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      n += 2;
+      i++;
+    } else {
+      n += 2;
+    }
+  }
+  return n;
+}
 const textDecoder = new TextDecoder();
 
 /** Standard page sizes in PDF points (1 in = 72 pt, 1 mm = 72 / 25.4 pt). */
@@ -722,6 +760,49 @@ export class BloodPdfEngine {
   }
 
   /**
+   * Give the engine `html` in parts (`bloodpdf_input_begin` / `bloodpdf_input_append`), encoded
+   * into one small scratch block of linear memory, with the extra CSS slice.
+   * @param {bigint} handle
+   * @param {string} html
+   * @param {{ ptr: number, len: number }} cssSlice
+   */
+  _writeParts(handle, html, cssSlice) {
+    const total = utf8ByteLength(html);
+    const beginRc = Number(this._e.bloodpdf_input_begin(handle, total, cssSlice.ptr, cssSlice.len));
+    if (beginRc < 0) {
+      throw new BloodPdfError(`bloodpdf_input_begin failed (${beginRc})`, { code: beginRc });
+    }
+    if (html.length === 0) {
+      return;
+    }
+    const scratchLen = Math.min(INPUT_PART_BYTES, Math.max(16, total));
+    const ptr = this._e.blood_alloc(scratchLen, 16) >>> 0;
+    if (ptr === 0) {
+      throw new BloodPdfError(`Wasm blood_alloc(${scratchLen}) failed`);
+    }
+    try {
+      let i = 0;
+      while (i < html.length) {
+        // encodeInto stops before a character that does not fit, never inside a surrogate pair.
+        const { read, written } = textEncoder.encodeInto(
+          i === 0 ? html : html.slice(i),
+          new Uint8Array(this._e.memory.buffer, ptr, scratchLen)
+        );
+        if (read === 0) {
+          throw new BloodPdfError('could not encode the document into the input buffer');
+        }
+        const rc = Number(this._e.bloodpdf_input_append(handle, ptr, written));
+        if (rc < 0) {
+          throw new BloodPdfError(`bloodpdf_input_append failed (${rc})`, { code: rc });
+        }
+        i += read;
+      }
+    } finally {
+      this._e.blood_free(ptr, scratchLen);
+    }
+  }
+
+  /**
    * Normalize and validate a font registration descriptor.
    * @param {{ family: string, weight?: number | string, style?: string | boolean, italic?: boolean, data: Uint8Array | ArrayBuffer | ArrayBufferView }} font
    * @returns {{ family: string, weight: number, style: 'normal' | 'italic', data: Uint8Array }}
@@ -1070,18 +1151,50 @@ export class BloodPdfEngine {
         }
       }
 
+      // A large document is given in parts, so it is held once in linear memory instead of twice
+      // when the render starts (a long table's rows are mostly the document). One that is mostly
+      // data: URIs keeps the staged copy: the parser copies a data: URI once more, into the space
+      // the freed staged copy leaves (given in parts, it would need that space on top). Below
+      // 1 MiB the copy costs less than the render itself.
+      const partedInput =
+        preparedHtml.length > INPUT_PARTED_MIN &&
+        typeof this._e.bloodpdf_input_begin === 'function' &&
+        typeof this._e.bloodpdf_input_append === 'function' &&
+        typeof this._e.bloodpdf_render_input === 'function' &&
+        base64Chars(preparedHtml) * 2 < preparedHtml.length;
       const stagedInput =
+        !partedInput &&
         typeof this._e.bloodpdf_set_input === 'function' &&
         typeof this._e.bloodpdf_render_input === 'function';
       // With staged input this copy is freed before the render. A little room past the end
       // makes the free space it leaves large enough for the parser's copy of a large data: URI
       // even after the engine's first small allocations, instead of one more block on top.
       const pad = stagedInput && preparedHtml.length > 1 << 20 ? (1 << 20) + (preparedHtml.length >> 5) : 0;
-      htmlSlice = this._writeString(preparedHtml, pad);
+      if (!partedInput) {
+        htmlSlice = this._writeString(preparedHtml, pad);
+      }
       cssSlice = this._writeString(extraCss);
 
       let rc;
-      if (stagedInput) {
+      if (partedInput) {
+        // The engine reserves the document's size and it is copied in through a small scratch
+        // block: linear memory holds it once, not this copy and the engine's at the same time.
+        this._writeParts(handle, preparedHtml, cssSlice);
+        this._freeSlice(cssSlice);
+        cssSlice = { ptr: 0, len: 0, allocLen: 0 };
+        rc = Number(
+          this._e.bloodpdf_render_input(
+            handle,
+            pageW,
+            pageH,
+            margin.top,
+            margin.right,
+            margin.bottom,
+            margin.left,
+            renderFlags
+          )
+        );
+      } else if (stagedInput) {
         // Hand the document to the engine and free this copy before rendering, so a document
         // with large data: URIs is not held twice in linear memory during the render.
         const setRc = Number(

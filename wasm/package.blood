@@ -24,6 +24,8 @@ Package {
             "bloodpdf_set_input"
             "bloodpdf_render_input"
             "bloodpdf_copy_output_range"
+            "bloodpdf_input_begin"
+            "bloodpdf_input_append"
         ]
     }
     deps: [

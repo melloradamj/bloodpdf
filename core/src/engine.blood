@@ -765,7 +765,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     true,
                 )
                 let later = sess.later_bodies(r.tbody_id)
-                let (extra_footers, trailing_body, _) = sess.layout_eof_tail(
+                let (extra_footers, trailing, _) = sess.layout_eof_tail(
                     r.tbody_id,
                     min_nid,
                     r.content_w,
@@ -780,7 +780,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     last_bot = sr_load_later_body(mut sess, later[bi], move last_bot)
                     sess.stream_loaded_rows(mut fonts, mut r.images)
                 }
-                sess.close_table_and_body(move extra_footers, move trailing_body, mut fonts, mut r.images)
+                sess.close_table_and_body(move extra_footers, move trailing, mut fonts, mut r.images)
                 for w in move sess.take_warnings() {
                     r.warnings.push(move w)
                 }
@@ -890,6 +890,12 @@ pub fn StreamingRenderer.page_count(r: StreamingRenderer) -> u32 {
 
 pub fn StreamingRenderer.warnings(r: StreamingRenderer) -> [str] {
     r.warnings.view_of()
+}
+
+// The text runs and layout extras the streamed table's session holds (see
+// StreamingPaginatorSession.pool_sizes); zeros when no table streams.
+pub fn StreamingRenderer.layout_pool_sizes(r: StreamingRenderer) -> (u64, u64) {
+    if r.sess is .Some(sess) { sess.pool_sizes() } else { (0u64, 0u64) }
 }
 
 // Whether the document has at least one streaming batch of table rows (`<tr` start tags,

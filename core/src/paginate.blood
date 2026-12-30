@@ -2290,7 +2290,7 @@ priv fn mc_has_forced_rows(slot: Option<LayoutBox>, extras: [LayoutExtra]) -> bo
 
 priv fn mc_box_has_forced_rows(box: LayoutBox, extras: [LayoutExtra]) -> bool {
     if box.extra_id != BOX_EXTRA_NONE && box.extra_id.to_u64() < extras.len() {
-        if extras[box.extra_id.to_u64()].mc_info is .Some(info) {
+        if extras[box.extra_id.to_u64()].multicol_info() is .Some(info) {
             return info.forced_rows
         }
     }
@@ -2301,7 +2301,7 @@ priv fn Paginator.multicol_can_refragment(p: Paginator, slot: Option<LayoutBox>)
     if slot is .Some(box) {
         if box.extra_id != BOX_EXTRA_NONE && box.extra_id.to_u64() < p.extras.len() {
             let ex = p.extras[box.extra_id.to_u64()]
-            if ex.mc_info is .Some(info) {
+            if ex.multicol_info() is .Some(info) {
                 return info.fixed_h < 0.0 && !ex.mc_flow.is_empty()
             }
         }
@@ -2315,7 +2315,7 @@ priv fn Paginator.multicol_can_refragment(p: Paginator, slot: Option<LayoutBox>)
 priv fn Paginator.place_multicol_slot(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
     let .Some(box) = std.mem.take(mut slot) else { return }
     let eidx = box.extra_id.to_u64()
-    let .Some(info) = p.extras[eidx].mc_info else {
+    let .Some(info) = p.extras[eidx].multicol_info() else {
         p.place_atomic(move box, x_offset)
         return
     }
@@ -2774,7 +2774,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
             is_empty_kids = box.children.is_empty()
             is_multicol = box.extra_id != BOX_EXTRA_NONE
                 && box.extra_id.to_u64() < p.extras.len()
-                && p.extras[box.extra_id.to_u64()].mc_info.is_some()
+                && !p.extras[box.extra_id.to_u64()].mc_info.is_empty()
             all_text = children_are_lines_and_floats(box, p.style_pool)
             has_own_runs = box.run_len > 0u16
             if has_own_runs && box.children.is_empty() && kind == BoxKind.Block && box.run_len == 1u16 {
@@ -7746,6 +7746,9 @@ pub struct StreamingPaginatorSession {
     // and placed in it.
     priv body_cx: f64
     priv body_cw: f64
+    // The blocks between the body and the table, outermost first: the content after the table
+    // in each goes in its content box, then its bottom padding and margin.
+    priv wrappers: Vec<StreamWrapper> = []
     priv spacing_v: f64
     priv thead_h: f64
     priv tfoot_h: f64
@@ -7769,6 +7772,47 @@ pub struct StreamingPaginatorSession {
     priv last_bg_out: u32
     priv overlay_cursor: u64
     priv running_strings: Vec<(str, str)>
+}
+
+// A block between the body and a streamed table (see stream_wrapper_ok), in layout coordinates.
+@derive(Copy)
+struct StreamWrapper {
+    content_x: f64
+    content_w: f64
+    pad_bottom: f64
+    margin_bottom: f64
+}
+
+// Whether `b` is a block the streamed table sits in, which lets the table stream as if it were the
+// body's child: a plain block that draws nothing itself and has no absolutely positioned child,
+// holding the table or another such block (at most STREAM_WRAPPER_MAX_DEPTH of them). Its
+// margins, padding and width only move the content (the layout placed it already).
+priv fn stream_wrapper_leads_to_table(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, extras: [LayoutExtra], depth: u64) -> bool {
+    if depth >= STREAM_WRAPPER_MAX_DEPTH || b.kind != BoxKind.Block || b.run_len > 0u16 {
+        return false
+    }
+    let st = style_pool.styles[b.style_id.to_u64()]
+    if st.position != Position.Static || st.float != FloatKind.None || has_visible_chrome(b, style_pool, edge_pool, extras) {
+        return false
+    }
+    if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len() {
+        let ex = extras[b.extra_id.to_u64()]
+        if !ex.mc_flow.is_empty() || !ex.mc_info.is_empty() || ex.z_index != 0i32 {
+            return false
+        }
+    }
+    let found = false
+    for ci in 0..b.children.len() {
+        if style_pool.styles[b.children[ci].style_id.to_u64()].position == Position.Absolute {
+            return false
+        }
+        if !found && (table_has_lazy_section(b.children[ci])
+            || stream_wrapper_leads_to_table(b.children[ci], style_pool, edge_pool, extras, depth + 1u64))
+        {
+            found = true
+        }
+    }
+    found
 }
 
 // Whether a streamed table can start on this layout (begin returns .None otherwise), and the
@@ -7796,11 +7840,88 @@ pub fn StreamingPaginatorSession.prepare_root(
         if style_pool.styles[root_box.children[ci].style_id.to_u64()].position == Position.Absolute {
             return .None
         }
-        if table_has_lazy_section(root_box.children[ci]) {
+        if table_has_lazy_section(root_box.children[ci])
+            || stream_wrapper_leads_to_table(root_box.children[ci], style_pool, edge_pool, extras, 0u64)
+        {
             has_table = true
         }
     }
     if has_table { .Some(canvas_bg) } else { .None }
+}
+
+// Places the content of the blocks around a streamed table up to the table (see
+// stream_wrapper_leads_to_table), as `begin` does the body's, and returns the table. `w` is the
+// body's child that holds it; each block entered adds its top padding and goes in `wrappers`.
+priv fn sess_enter_wrappers(
+    mut p: Paginator,
+    move w: LayoutBox,
+    body_cw: f64,
+    root_x: f64,
+    mut wrappers: Vec<StreamWrapper>,
+    fixed_boxes: [LayoutBox],
+    fonts: FontRegistry,
+    mut images: Vec<DecodedImage>,
+) -> Option<LayoutBox> {
+    let keep_cap = p.page_content_h() * 0.45
+    let cur: Option<LayoutBox> = .Some(move w)
+    while move std.mem.take(mut cur) is .Some(wb) {
+        // Into the block: its top padding, then its children from its content top (it draws
+        // nothing). Its own bottom margin comes from its style: the layout collapsed the margin
+        // of its last child into it (the table or a block holding it, the rows after the first
+        // batch not parsed yet).
+        record_box_own_metadata(mut p, wb, p.cur_page, p.page_origin_y() + p.cursor_y)
+        let we = p.edge_pool.edges[wb.edges_id.to_u64()]
+        let wc = box_content_rect(wb, p.edge_pool, p.extras.view_of())
+        let top_inset = we.border.top + we.padding.top
+        if top_inset > 0.0 {
+            p.cursor_y = p.cursor_y + top_inset
+            p.page_is_empty = false
+        }
+        let parent_w = if wrappers.is_empty() { body_cw } else { wrappers[wrappers.len() - 1u64].content_w }
+        wrappers.push(StreamWrapper {
+            content_x: wc.x
+            content_w: wc.w
+            pad_bottom: we.padding.bottom + we.border.bottom
+            margin_bottom: p.style_pool.styles[wb.style_id.to_u64()].margin_bottom.resolve(parent_w)
+        })
+        let prev_end_y = wb.rect.y + top_inset
+        let kids = std.mem.take(mut wb.children)
+        let n = kids.len()
+        let start_ys: Vec<f64> = Vec.with_capacity<f64>(n)
+        let keep_hs: Vec<f64> = Vec.with_capacity<f64>(n)
+        for ci in 0..n {
+            start_ys.push(kids[ci].rect.y)
+            keep_hs.push(min_keep_height_for_next(kids[ci], p.style_pool, p.edge_pool, keep_cap))
+        }
+        let i: u64 = 0
+        for child in move kids {
+            let csid = child.style_id.to_u64()
+            let c_pos = p.style_pool.styles[csid].position
+            if c_pos != Position.Absolute && c_pos != Position.Fixed {
+                let tm = if p.after_forced_break { collapsed_top_margin(child, p.style_pool, p.edge_pool) } else { 0.0 }
+                p.apply_flow_gap(child.rect.y - prev_end_y, child.rect.h, tm)
+                prev_end_y = child.rect.y + child.rect.h
+            }
+            if table_has_lazy_section(child) {
+                return .Some(move child)
+            }
+            if stream_wrapper_leads_to_table(child, p.style_pool, p.edge_pool, p.extras.view_of(), wrappers.len()) {
+                cur = .Some(move child)
+                break
+            }
+            if p.style_pool.styles[csid].break_after == BreakValue.Avoid && i + 1u64 < n && !p.page_is_empty {
+                let next_gap = std.f64.max(0.0, start_ys[i + 1u64] - (child.rect.y + child.rect.h))
+                let keep_h = child.rect.h + next_gap + keep_hs[i + 1u64]
+                if keep_h > p.remaining_h() + 0.5 && keep_h <= p.page_content_h() + 0.5 {
+                    p.advance_page()
+                }
+            }
+            p.place_box(move child, root_x, fixed_boxes, fonts, images.view_of())
+            flush_ready_pages(mut p, fixed_boxes, fonts, images.view_of(), p.cur_page.to_u64())
+            i = i + 1u64
+        }
+    }
+    .None
 }
 
 pub fn StreamingPaginatorSession.begin(
@@ -7836,7 +7957,7 @@ pub fn StreamingPaginatorSession.begin(
     p.stream_active = true
     p.stream_compress = options.compress
     p.lazy_ctx = .Some(move lazy_ctx)
-    p.sw = .Some(StreamingPdfWriter.new(options.compress))
+    p.sw = .Some(StreamingPdfWriter.with_capacity(options.compress, 8192u64))
 
     let root_e = p.edge_pool.edges[root_box.edges_id.to_u64()]
     let root_x = root_e.margin.left
@@ -7860,6 +7981,7 @@ pub fn StreamingPaginatorSession.begin(
     }
 
     let lazy_tbl_opt: Option<LayoutBox> = .None
+    let wrapper_opt: Option<LayoutBox> = .None
     let applied_root_mt = false
     let i: u64 = 0
     for child in move top_children {
@@ -7884,6 +8006,10 @@ pub fn StreamingPaginatorSession.begin(
             lazy_tbl_opt = .Some(move child)
             break
         }
+        if stream_wrapper_leads_to_table(child, p.style_pool, p.edge_pool, p.extras.view_of(), 0u64) {
+            wrapper_opt = .Some(move child)
+            break
+        }
         if c_brk_after == BreakValue.Avoid && i + 1u64 < child_count && !p.page_is_empty {
             let next_gap = std.f64.max(0.0, child_start_ys[i + 1u64] - (child.rect.y + child.rect.h))
             let keep_h = child.rect.h + next_gap + child_keep_hs[i + 1u64]
@@ -7896,6 +8022,10 @@ pub fn StreamingPaginatorSession.begin(
         i = i + 1u64
     }
 
+    let wrappers: Vec<StreamWrapper> = []
+    if move wrapper_opt is .Some(w) {
+        lazy_tbl_opt = sess_enter_wrappers(mut p, move w, root_content.w, root_x, mut wrappers, fixed_boxes.view_of(), fonts, mut images)
+    }
     let .Some(table) = move lazy_tbl_opt else {
         return .None
     }
@@ -8001,6 +8131,7 @@ pub fn StreamingPaginatorSession.begin(
         row_dx
         body_cx: root_content.x
         body_cw: root_content.w
+        wrappers: move wrappers
         spacing_v
         thead_h
         tfoot_h
@@ -8060,6 +8191,25 @@ priv fn sess_advance_table_page(
         mut sess.is_first_table_page, mut sess.rows_on_page,
     )
     did_rewind
+}
+
+// After a row split across pages the current page holds its last part (and a repeated header):
+// keep the text runs and extras of the page's boxes and drop the rest, as a page break between
+// two rows does (sess_advance_table_page). Without this, a table whose page breaks all fall
+// inside rows (rows of wrapped cells) keeps every row's runs until the end of the document.
+priv fn sess_compact_pools(mut sess: StreamingPaginatorSession) -> () {
+    if !sess.p.stream_active
+        || sess.p.stream_defer_depth != 0u32
+        || sess.p.stream_flushed_up_to != sess.p.cur_page.to_u64()
+        || !sess.p.abs_pending.is_empty()
+        || !sess.p.overflow_pending.is_empty()
+    {
+        return
+    }
+    let pg = sess.p.cur_page.to_u64()
+    let boxes = std.mem.take(mut sess.p.pages[pg].boxes)
+    let _ = compact_box_pools_to_marks(mut boxes, sess.table_run_mark, sess.table_extras_mark, mut sess.p.run_pool, mut sess.p.extras)
+    sess.p.pages[pg].boxes = move boxes
 }
 
 priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
@@ -8152,6 +8302,8 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
                     let _ = sess_advance_table_page(
                         mut sess, row_brk_after, sess.repeat_tfoot && sess.rows_on_page > 0u64, true, fonts, images.view_of(),
                     )
+                } else if bi + 1u64 == batch_n {
+                    sess_compact_pools(mut sess)
                 }
                 continue
             }
@@ -8330,14 +8482,22 @@ pub fn StreamingPaginatorSession.layout_eof_tail(
     content_h: f64,
     mut images: Vec<DecodedImage>,
     mut fonts: FontRegistry,
-) -> (Vec<LayoutBox>, Vec<LayoutBox>, Vec<BorderSide>) {
+) -> (Vec<LayoutBox>, Vec<Vec<LayoutBox>>, Vec<BorderSide>) {
     if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+        // The content after the table in its parent, then after each block around it (see
+        // StreamWrapper), then in the body.
+        let nw = sess.wrappers.len()
+        let level_ws: Vec<f64> = Vec.with_capacity<f64>(nw + 1u64)
+        for li in 0..nw {
+            level_ws.push(sess.wrappers[nw - 1u64 - li].content_w)
+        }
+        level_ws.push(if sess.body_cw > 0.0 { sess.body_cw } else { content_w })
         let res = lazy_table_layout_eof_tail(
             mut lazy,
             sess.sec_idx,
             tbody_id,
             min_node_id,
-            if sess.body_cw > 0.0 { sess.body_cw } else { content_w },
+            level_ws.view_of(),
             content_h,
             mut sess.p.style_pool,
             mut sess.p.edge_pool,
@@ -8349,11 +8509,15 @@ pub fn StreamingPaginatorSession.layout_eof_tail(
         sess.p.lazy_ctx = .Some(move lazy)
         // The page was shrunk (or not) from the document before the rows streamed: content after
         // the table wider than that page area would have made Chrome shrink it (more).
-        let tail_wide = for tb in res.1.view_of() {
-            let (_, _, x1, _) = box_scrollable_overflow(tb, sess.p.style_pool, sess.p.run_pool, 0u32)
-            if sess.root_x + sess.body_cx + x1 > content_w + 0.75 { break true }
-        } else {
-            false
+        let tail_wide = false
+        for li in 0..res.1.len() {
+            let cx = sess_level_content_x(sess, li)
+            for tb in res.1[li].view_of() {
+                let (_, _, x1, _) = box_scrollable_overflow(tb, sess.p.style_pool, sess.p.run_pool, 0u32)
+                if sess.root_x + cx + x1 > content_w + 0.75 {
+                    tail_wide = true
+                }
+            }
         }
         if tail_wide {
             sess.p.warnings.push("content wider than page: content after a long table passes the page edge (Chrome would shrink the page)")
@@ -8362,6 +8526,12 @@ pub fn StreamingPaginatorSession.layout_eof_tail(
     } else {
         ([], [], [])
     }
+}
+
+// The content box x of the table's ancestor `level` (0: its parent; past the wrappers: the body).
+priv fn sess_level_content_x(sess: StreamingPaginatorSession, level: u64) -> f64 {
+    let nw = sess.wrappers.len()
+    if level < nw { sess.wrappers[nw - 1u64 - level].content_x } else { sess.body_cx }
 }
 
 // Warnings of the streamed pages (taken once the table is closed).
@@ -8382,7 +8552,7 @@ pub fn StreamingPaginatorSession.protect_eof_tail(mut sess: StreamingPaginatorSe
 pub fn StreamingPaginatorSession.close_table_and_body(
     mut sess: StreamingPaginatorSession,
     move extra_footers: Vec<LayoutBox>,
-    move trailing_body: Vec<LayoutBox>,
+    move trailing: Vec<Vec<LayoutBox>>,
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> () {
@@ -8410,22 +8580,32 @@ pub fn StreamingPaginatorSession.close_table_and_body(
     place_table_emit_captions(mut sess.p, move b_caps, sess.table_x_offset, true)
     sess.p.lazy_ctx = .None
 
-    // The body's blocks after the table were laid out one by one: put the collapsed vertical margin
-    // between neighbours back (CSS 2.1 §8.3.1), starting from the table's bottom margin.
+    // The blocks after the table were laid out one by one: put the collapsed vertical margin
+    // between neighbours back (CSS 2.1 §8.3.1), starting from the table's bottom margin. Each
+    // block around the table ends after its own: its bottom padding, or its bottom margin
+    // collapsed with the last one when there is none.
     let prev_mb = box_margin(sess.table, sess.p.edge_pool).bottom
-    for tb in move trailing_body {
-        let m = box_margin(tb, sess.p.edge_pool)
-        let gap = if prev_mb >= 0.0 && m.top >= 0.0 {
-            std.f64.max(prev_mb, m.top)
-        } else if prev_mb <= 0.0 && m.top <= 0.0 {
-            std.f64.min(prev_mb, m.top)
-        } else {
-            prev_mb + m.top
+    let nw = sess.wrappers.len()
+    let li: u64 = 0u64
+    for level in move trailing {
+        let cx = sess_level_content_x(sess, li)
+        for tb in move level {
+            let m = box_margin(tb, sess.p.edge_pool)
+            sess.p.apply_flow_gap(collapse_margins(prev_mb, m.top), tb.rect.h, m.top)
+            prev_mb = m.bottom
+            sess.p.place_box(move tb, sess.root_x + cx, sess.fixed_boxes.view_of(), fonts, images.view_of())
+            flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), fonts, images.view_of(), sess.p.cur_page.to_u64())
         }
-        sess.p.apply_flow_gap(gap, tb.rect.h, m.top)
-        prev_mb = m.bottom
-        sess.p.place_box(move tb, sess.root_x + sess.body_cx, sess.fixed_boxes.view_of(), fonts, images.view_of())
-        flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), fonts, images.view_of(), sess.p.cur_page.to_u64())
+        if li < nw {
+            let w = sess.wrappers[nw - 1u64 - li]
+            if w.pad_bottom > 0.0 {
+                sess.p.apply_flow_gap(prev_mb + w.pad_bottom, 0.0, 0.0)
+                prev_mb = w.margin_bottom
+            } else {
+                prev_mb = collapse_margins(prev_mb, w.margin_bottom)
+            }
+        }
+        li += 1u64
     }
 
     sess.p.drain_overflow_pending()
@@ -8567,4 +8747,9 @@ pub fn StreamingPaginatorSession.into_bytes(move sess: StreamingPaginatorSession
 
 pub fn StreamingPaginatorSession.page_count(sess: StreamingPaginatorSession) -> u32 {
     if sess.p.sw is .Some(sw) { sw.page_count() } else { 0u32 }
+}
+
+// The text runs and layout extras the session holds (they stay bounded along a long table).
+pub fn StreamingPaginatorSession.pool_sizes(sess: StreamingPaginatorSession) -> (u64, u64) {
+    (sess.p.run_pool.len(), sess.p.extras.len())
 }

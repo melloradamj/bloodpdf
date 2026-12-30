@@ -2531,3 +2531,185 @@ test "a streamed row taller than the space left is split across pages like on th
         }
     }
 }
+
+test "a streamed table whose page breaks all split rows keeps its layout pools bounded" {
+    // Rows of wrapped cells are split at every page break. The text runs and layout extras of
+    // the rows were dropped only at a page break between two rows, so such a table kept every
+    // row's runs to the end of the document (26 MB for 2,600 rows of 6 columns).
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<!DOCTYPE html><html><head><style>@page{margin:28pt}</style></head><body><table style=\"width:100%\"><tbody>")
+    for i in 1..401u64 {
+        sb.push_str("<tr>")
+        for k in 0..6u64 {
+            sb.push_str("<td>R")
+            sb.push_u64(i)
+            sb.push_str("C")
+            sb.push_u64(k)
+            sb.push_str(" value ")
+            sb.push_u64(i * 7u64 + k)
+            sb.push_str(" lorem ipsum dolor</td>")
+        }
+        sb.push_str("</tr>")
+    }
+    sb.push_str("</tbody></table><p>TAILP</p></body></html>")
+    let html = sb.into_str_lossy()
+    // Fed in chunks (as the CLI does), the session is looked at after each.
+    let sr = StreamingRenderer.new(opts.clone())
+    let raw = std.bytes.of_str(html)
+    let max_runs: u64 = 0u64
+    let max_extras: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let end = std.num.min(raw.len(), pos + 4096u64)
+        sr.push_html_chunk(raw.view_of()[pos..end])
+        let _ = sr.take_output_chunk()
+        let (runs, extras) = sr.layout_pool_sizes()
+        max_runs = std.num.max(max_runs, runs)
+        max_extras = std.num.max(max_extras, extras)
+        pos = end
+    }
+    assert sr.streamed_table()
+    while sr.finish_step() {
+        let _ = sr.take_output_chunk()
+    }
+    // The 400 rows lay out about 7,000 runs (and as many extras, one per line); a page's worth
+    // is under 300.
+    assert max_runs > 0u64
+    assert max_runs < 2000u64
+    assert max_extras < 2000u64
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "R400C5") == 1u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "TAILP") == 1u32
+}
+
+priv fn engine_test_wrapped_table(n_rows: u64, css: str, open: str, close: str) -> str {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<!DOCTYPE html><html><head><style>x-div,x-main,x-section{display:block}")
+    sb.push_str(css)
+    sb.push_str("</style></head><body>")
+    sb.push_str(open)
+    sb.push_str("<table><thead><tr><th>HEAD</th><th>V</th></tr></thead><tbody>")
+    for i in 1..(n_rows + 1u64) {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("X</td><td>V</td></tr>")
+    }
+    sb.push_str("</tbody></table>")
+    sb.push_str(close)
+    sb.push_str("<p>AFTERP</p></body></html>")
+    sb.into_str_lossy()
+}
+
+test "a long table inside plain blocks streams and sits where the whole-document path puts it" {
+    // Only a table that was the body's child streamed: one in a <div> (or <main>, <section>)
+    // was laid out whole, which takes several times the memory (13.6 MB for 10,000 rows, and
+    // 2,600 rows of 12 wrapped columns passed the 80 MB cap). The blocks' margins and padding,
+    // the content after the table in each of them and the margins between are kept. The same
+    // document with custom elements (which the parser never streams) is the whole-document
+    // rendering to compare with.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let cases = [
+        ("", "<div>", "</div>"),
+        (".w{padding:20px 30px}", "<div class=\"w\"><p>LEADP</p>", "<p>INAFTER</p></div>"),
+        (".w{margin:24px 40px 30px;max-width:400px}", "<p>LEADP</p><div class=\"w\">", "</div>"),
+        (".s{margin:30px 0} .m{padding:0 10px 12px}", "<main class=\"m\"><section class=\"s\"><p>LEADP</p>", "<p>INAFTER</p></section><p>MAINAFTER</p></main>"),
+        (".a{padding:8px}.b{margin:12px 6px}", "<div class=\"a\"><div class=\"b\"><div><p>LEADP</p>", "INLINETAIL</div><p>INAFTER</p></div></div>"),
+    ]
+    for case in cases {
+        let html = engine_test_wrapped_table(300u64, case.0, case.1, case.2)
+        let (_, _, did_stream) = engine_test_stream_whole(html, 65536u64)
+        assert did_stream
+        let streamed = render_html_to_pdf(html, opts)
+        let custom = html.replace("<div", "<x-div").replace("</div", "</x-div").replace("<main", "<x-main").replace("</main", "</x-main").replace("<section", "<x-section").replace("</section", "</x-section")
+        let (_, _, custom_streamed) = engine_test_stream_whole(custom, 65536u64)
+        assert !custom_streamed
+        let whole = render_html_to_pdf(custom, opts)
+        assert streamed.page_count == whole.page_count
+        for m in ["HEAD", "R1X", "R2X", "R300X", "LEADP", "INAFTER", "MAINAFTER", "INLINETAIL", "AFTERP"] {
+            let a = engine_test_text_xy(whole.pdf_bytes.view_of(), m)
+            let b = engine_test_text_xy(streamed.pdf_bytes.view_of(), m)
+            assert a.is_some() == b.is_some()
+            if a is .Some(pa) {
+                if b is .Some(pb) {
+                    assert std.f64.abs(pa.0 - pb.0) < 0.01
+                    assert std.f64.abs(pa.1 - pb.1) < 0.01
+                }
+            }
+        }
+        assert engine_test_count_ascii(streamed.pdf_bytes.view_of(), "R300X") == 1u32
+        assert engine_test_count_ascii(streamed.pdf_bytes.view_of(), "AFTERP") == 1u32
+    }
+}
+
+test "a long table in a block that draws itself or is not plain is rendered whole" {
+    // A block around the table with a background, a border, a set height or a float before
+    // the table cannot stream yet (the streamed pages would have to draw it in slices): the
+    // document is rendered whole, as before.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let cases = [
+        (".w{background:#eef}", "<div class=\"w\">", "</div>"),
+        (".w{border:1px solid #000}", "<div class=\"w\">", "</div>"),
+        (".w{height:300px}", "<div class=\"w\">", "</div>"),
+        (".w{break-before:page}", "<p>P</p><div class=\"w\">", "</div>"),
+        (".f{float:left;width:20px;height:20px}", "<div><div class=\"f\">F</div>", "</div>"),
+        ("", "<div><div><div><div><div>", "</div></div></div></div></div>"),
+        ("", "<span style=\"display:block\">", "</span>"),
+    ]
+    for case in cases {
+        let html = engine_test_wrapped_table(300u64, case.0, case.1, case.2)
+        let (pdf, pages, did_stream) = engine_test_stream_whole(html, 65536u64)
+        assert !did_stream
+        let res = render_html_to_pdf(html, opts)
+        assert pages == res.page_count
+        assert engine_test_count_ascii(pdf.view_of(), "R300X") == 1u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "R300X") == 1u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "AFTERP") == 1u32
+    }
+}
+
+test "a long table in a document without a body tag streams" {
+    // With no <body> (or no <html> either) the root is laid out as the body; the parser only
+    // streamed a table under a <body> element (10,000 rows: 13.6 MB instead of 2.7 MB).
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for pre in ["<!DOCTYPE html><style>table{margin:6px 12px}</style><p>LEADP</p>", "<html><head><title>T</title></head><p>LEADP</p>", "<p>LEADP</p>"] {
+        let sb = std.bytes.Bytes.new()
+        sb.push_str(pre)
+        sb.push_str("<table><thead><tr><th>HEAD</th><th>V</th></tr></thead><tbody>")
+        let head_len = sb.len()
+        for i in 1..301u64 {
+            sb.push_str("<tr><td>R")
+            sb.push_u64(i)
+            sb.push_str("X</td><td>V</td></tr>")
+        }
+        sb.push_str("</tbody></table><p>AFTERP</p>")
+        let html = sb.into_str_lossy()
+        let (_, _, did_stream) = engine_test_stream_whole(html, 65536u64)
+        assert did_stream
+        let streamed = render_html_to_pdf(html, opts)
+        assert engine_test_count_ascii(streamed.pdf_bytes.view_of(), "R300X") == 1u32
+        assert engine_test_count_ascii(streamed.pdf_bytes.view_of(), "AFTERP") == 1u32
+        // 127 rows are laid out whole: the first page is the same.
+        let cut = html.find("<tr><td>R128X") ?? head_len
+        let short = "${html[0..cut]}</tbody></table><p>AFTERP</p>"
+        let (_, _, short_streamed) = engine_test_stream_whole(short, 65536u64)
+        assert !short_streamed
+        let whole = render_html_to_pdf(short, opts)
+        for m in ["LEADP", "HEAD", "R1X", "R2X"] {
+            let a = engine_test_text_xy(whole.pdf_bytes.view_of(), m)
+            let b = engine_test_text_xy(streamed.pdf_bytes.view_of(), m)
+            assert a is .Some(_)
+            assert b is .Some(_)
+            if a is .Some(pa) {
+                if b is .Some(pb) {
+                    assert std.f64.abs(pa.0 - pb.0) < 0.01
+                    assert std.f64.abs(pa.1 - pb.1) < 0.01
+                }
+            }
+        }
+    }
+}

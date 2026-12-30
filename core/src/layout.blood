@@ -168,6 +168,9 @@ priv struct LayoutState {
     warnings: Vec<str>
     lazy_tables_enabled: bool
     allow_lazy_table_here: bool
+    // The blocks between the root's frame and the current one may hold a table whose rows stream
+    // (see lazy_wrapper_chain_ok).
+    lazy_wrappers_ok: bool = false
     // Width of an inside list marker (CSS Lists 3 §3.1: an inline box at the start of the item's first
     // line), reserved by the next inline formatting context like a first-line indent
     pending_marker_indent: f64
@@ -462,6 +465,140 @@ pub fn clone_box_tree_pools(
     mut extras: Vec<LayoutExtra>,
 ) -> LayoutBox {
     clone_box_tree_pools_depth(b, mut runs, mut extras, 0u32)
+}
+
+// The text runs and extras at or past the marks that a box tree uses. False if the tree cannot
+// be moved (a box uses runs on both sides of the mark, a multicolumn flow holds boxes of its
+// own, or the tree is deeper than its walk).
+priv fn collect_box_pool_refs(
+    b: LayoutBox,
+    run_mark: u64,
+    extras_mark: u64,
+    extras: [LayoutExtra],
+    mut runs_out: Vec<u32>,
+    mut extras_out: Vec<u32>,
+    depth: u32,
+) -> bool {
+    if b.run_len > 0u16 {
+        let s = b.run_start.to_u64()
+        let e = s + b.run_len.to_u64()
+        if s >= run_mark {
+            for ri in s..e {
+                runs_out.push(ri.to_u32())
+            }
+        } else if e > run_mark {
+            return false
+        }
+    }
+    if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() >= extras_mark {
+        let eidx = b.extra_id.to_u64()
+        if eidx >= extras.len() || !extras[eidx].mc_flow.is_empty() {
+            return false
+        }
+        extras_out.push(b.extra_id)
+    }
+    if b.children.is_empty() {
+        return true
+    }
+    if depth >= MAX_LAYOUT_DEPTH {
+        return false
+    }
+    for i in 0..b.children.len() {
+        if !collect_box_pool_refs(b.children[i], run_mark, extras_mark, extras, mut runs_out, mut extras_out, depth + 1u32) {
+            return false
+        }
+    }
+    true
+}
+
+// Sorts `v` and drops repeated values.
+priv fn sort_dedup_u32(mut v: Vec<u32>) -> () {
+    v.sort()
+    let n = v.len()
+    if n < 2u64 {
+        return
+    }
+    let w: u64 = 1u64
+    for i in 1u64..n {
+        if v[i] != v[w - 1u64] {
+            v[w] = v[i]
+            w += 1u64
+        }
+    }
+    v.truncate(w)
+}
+
+// Index of `x` in the sorted `v` (present).
+priv fn sorted_u32_index(v: [u32], x: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if v[mid] < x {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn remap_box_pool_refs(
+    mut b: LayoutBox,
+    run_mark: u64,
+    kept_runs: [u32],
+    extras_mark: u64,
+    kept_extras: [u32],
+    depth: u32,
+) -> () {
+    if b.run_len > 0u16 && b.run_start.to_u64() >= run_mark {
+        b.run_start = (run_mark + sorted_u32_index(kept_runs, b.run_start)).to_u32()
+    }
+    if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() >= extras_mark {
+        b.extra_id = (extras_mark + sorted_u32_index(kept_extras, b.extra_id)).to_u32()
+    }
+    if depth < MAX_LAYOUT_DEPTH {
+        for child in mut b.children {
+            remap_box_pool_refs(mut child, run_mark, kept_runs, extras_mark, kept_extras, depth + 1u32)
+        }
+    }
+}
+
+// Rewinds the text run pool and the extras to the marks, keeping what `boxes` use past them:
+// that moves down to the marks and the boxes are updated. Returns false, and changes nothing,
+// when the boxes cannot be moved (see collect_box_pool_refs). Every other box that uses runs or
+// extras past the marks must be gone (painted) already.
+pub fn compact_box_pools_to_marks(
+    mut boxes: Vec<LayoutBox>,
+    run_mark: TextRunPoolMark,
+    extras_mark: u64,
+    mut runs: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+) -> bool {
+    let kept_runs: Vec<u32> = []
+    let kept_extras: Vec<u32> = []
+    for i in 0..boxes.len() {
+        if !collect_box_pool_refs(boxes[i], run_mark.run_count, extras_mark, extras.view_of(), mut kept_runs, mut kept_extras, 0u32) {
+            return false
+        }
+    }
+    sort_dedup_u32(mut kept_runs)
+    sort_dedup_u32(mut kept_extras)
+    if extras.len() > extras_mark {
+        let moved: Vec<LayoutExtra> = Vec.with_capacity<LayoutExtra>(kept_extras.len())
+        for i in 0..kept_extras.len() {
+            moved.push(std.mem.replace(mut extras[kept_extras[i].to_u64()], LayoutExtra.empty()))
+        }
+        extras.truncate(extras_mark)
+        for x in move moved {
+            extras.push(move x)
+        }
+    }
+    runs.rewind_keeping(run_mark, kept_runs.view_of())
+    for b in mut boxes {
+        remap_box_pool_refs(mut b, run_mark.run_count, kept_runs.view_of(), extras_mark, kept_extras.view_of(), 0u32)
+    }
+    true
 }
 
 // ============================================================================
@@ -6839,7 +6976,7 @@ priv struct McFill {
 }
 
 priv fn mc_box_is_multicol(b: LayoutBox, extras: [LayoutExtra]) -> bool {
-    b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len() && extras[b.extra_id.to_u64()].mc_info.is_some()
+    b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len() && !extras[b.extra_id.to_u64()].mc_info.is_empty()
 }
 
 priv fn mc_box_is_heading(b: LayoutBox, extras: [LayoutExtra]) -> bool {
@@ -8647,7 +8784,9 @@ priv fn layout_block_finalize_push(
         let eidx = box_extra_ensure(mut b, mut state.extras)
         state.extras[eidx].column_rules = move col_rules
         state.extras[eidx].mc_flow = move mc_flow
-        state.extras[eidx].mc_info = mc_info
+        if mc_info is .Some(info) {
+            state.extras[eidx].mc_info = [info]
+        }
     }
     out.push(move b)
 }
@@ -8689,6 +8828,42 @@ priv struct BlockFrame {
     float_boxes: u64
     // Floats met after inline content still in pending_inline
     inline_floats: Vec<InlineFloat> = []
+}
+
+// Whether the blocks from the root's frame (frames[0]) down to `cur` may hold a table whose
+// rows stream: plain blocks in normal flow with no floats beside them, no columns, no set height
+// and no forced or avoided breaks. Whether they draw anything is checked when the rows stream
+// (StreamingPaginatorSession.prepare_root renders the document whole otherwise).
+priv fn lazy_wrapper_chain_ok(state: LayoutState, frames: [BlockFrame], cur: BlockFrame) -> bool {
+    if frames.is_empty() || frames.len() > STREAM_WRAPPER_MAX_DEPTH {
+        return false
+    }
+    for fi in 0..frames.len() {
+        if frames[fi].setup.mc_cols != 1u64 || !frames[fi].active_floats.is_empty() {
+            return false
+        }
+        if fi > 0u64 && !lazy_wrapper_style_ok(state, frames[fi].node_id) {
+            return false
+        }
+    }
+    lazy_wrapper_style_ok(state, cur.node_id)
+}
+
+priv fn lazy_wrapper_style_ok(state: LayoutState, node_id: u32) -> bool {
+    let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    s.display == Display.Block
+        && !s.display_contents
+        && s.position == Position.Static
+        && s.float == FloatKind.None
+        && s.overflow == Overflow.Visible
+        && s.visibility == Visibility.Visible
+        && s.column_count <= 1u32
+        && s.column_width.is_auto()
+        && s.height.is_auto()
+        && (s.min_height.is_auto() || (s.min_height.kind == LengthKind.Pt && s.min_height.value == 0.0))
+        && s.break_before == BreakValue.Auto
+        && s.break_after == BreakValue.Auto
+        && s.break_inside == BreakValue.Auto
 }
 
 priv fn is_plain_block_element(state: LayoutState, node_id: u32) -> bool {
@@ -9730,7 +9905,7 @@ priv fn layout_block_step_children(
             let saved_lazy = state.allow_lazy_table_here
             state.allow_lazy_table_here = state.lazy_tables_enabled
                 && saved_d == 0u32
-                && cur_depth == 1u32
+                && (cur_depth == 1u32 || state.lazy_wrappers_ok)
                 && frame.setup.mc_cols == 1u64
                 && frame.active_floats.is_empty()
             layout_element_push_non_block(
@@ -9796,6 +9971,9 @@ priv fn layout_block_push_into(
         }
 
         let f_sid = state.styled.node_style_id(frame.node_id)
+        if state.lazy_tables_enabled && cur_depth > 1u32 && state.layout_depth == 0u32 {
+            state.lazy_wrappers_ok = lazy_wrapper_chain_ok(state, frames.view_of(), frame)
+        }
         if layout_block_step_children(mut state, mut fonts, mut frame, f_sid, cur_depth) is .Some(sub) {
             frames.push(move frame)
             push_block_frame_or_leaf(
@@ -14284,12 +14462,14 @@ priv fn tail_wrap_inline_runs(mut dom: DomTree, mut styled: StyledTree, table_id
 
 // At EOF of a streaming table, check for any trailing <tfoot> inside <table> (after <tbody>)
 // and any trailing <body> sibling elements (after <table>) whose node_id >= min_node_id!
+// `level_ws` are the content widths of the table's ancestors up to the body (the table's parent
+// first); the content after the table in each is laid out at its width, one list per ancestor.
 pub fn lazy_table_layout_eof_tail(
     mut lazy: LazyTableContext,
     sec_idx: u64,
     tbody_id: u32,
     min_node_id: u32,
-    content_w: f64,
+    level_ws: [f64],
     content_h: f64,
     mut style_pool: StylePool,
     mut edge_pool: EdgePool,
@@ -14297,12 +14477,12 @@ pub fn lazy_table_layout_eof_tail(
     mut extras: Vec<LayoutExtra>,
     mut images: Vec<DecodedImage>,
     mut fonts: FontRegistry,
-) -> (Vec<LayoutBox>, Vec<LayoutBox>, Vec<BorderSide>) {
+) -> (Vec<LayoutBox>, Vec<Vec<LayoutBox>>, Vec<BorderSide>) {
     let extra_footers: Vec<LayoutBox> = []
-    let trailing_body: Vec<LayoutBox> = []
+    let trailing: Vec<Vec<LayoutBox>> = []
     let tfoot_top: Vec<BorderSide> = []
     if sec_idx >= lazy.sections.len() {
-        return (move extra_footers, move trailing_body, move tfoot_top)
+        return (move extra_footers, move trailing, move tfoot_top)
     }
 
     let state = lazy_ctx_into_layout_state(
@@ -14316,7 +14496,6 @@ pub fn lazy_table_layout_eof_tail(
     let num_cols = lazy.sections[sec_idx].col_w.len()
     let table_id = state.dom.node_parent(tbody_id) ?? DOM_NONE
     if table_id != DOM_NONE {
-        tail_wrap_inline_runs(mut state.dom, mut state.styled, table_id, min_node_id)
         // A footer group after the <tbody> parsed before the rows was put there by the parser
         // (StreamingHtmlParser.inject_footer_group) and is the table's footer already: its copy
         // in the document (the first footer group parsed at the end) is left out.
@@ -14381,26 +14560,36 @@ pub fn lazy_table_layout_eof_tail(
             }
             sib = state.dom.next_sibling(sib)
         }
-        // Lay out any trailing <body> siblings after <table> (content_w is the body's content
-        // width; the paginator places them at its content edge). Each box goes after its own
-        // left margin there, as the body's block layout puts it (auto margins too: a
-        // `margin-left: auto` totals block stays at the right).
-        let bsib = state.dom.next_sibling(table_id)
-        while bsib != DOM_NONE {
-            if bsib >= min_node_id && state.dom.nodes[bsib.to_u64()].kind == NodeKind.Element {
-                let bsid = state.styled.node_style_id(bsib)
-                if state.styled.pool.styles[bsid.to_u64()].display != Display.None {
-                    let first_new = trailing_body.len()
-                    layout_element_into(mut state, mut fonts, bsib, content_w, content_h, "", .None, mut trailing_body)
-                    for ti in first_new..trailing_body.len() {
-                        let dx = box_margin(trailing_body[ti], state.edges).left - trailing_body[ti].rect.x
-                        if std.f64.abs(dx) > 0.0001 {
-                            shift_box_tree(mut state, mut trailing_body[ti], dx, 0.0)
+        // Lay out the siblings after the table, then after each wrapper around it, up to the
+        // body's (level_ws[li] is that parent's content width; the paginator places them at its
+        // content edge). Each box goes after its own left margin there, as the parent's block
+        // layout puts it (auto margins too: a `margin-left: auto` totals block stays at the right).
+        let cur = table_id
+        for li in 0..level_ws.len() {
+            if cur == DOM_NONE {
+                break
+            }
+            tail_wrap_inline_runs(mut state.dom, mut state.styled, cur, min_node_id)
+            let level: Vec<LayoutBox> = []
+            let bsib = state.dom.next_sibling(cur)
+            while bsib != DOM_NONE {
+                if bsib >= min_node_id && state.dom.nodes[bsib.to_u64()].kind == NodeKind.Element {
+                    let bsid = state.styled.node_style_id(bsib)
+                    if state.styled.pool.styles[bsid.to_u64()].display != Display.None {
+                        let first_new = level.len()
+                        layout_element_into(mut state, mut fonts, bsib, level_ws[li], content_h, "", .None, mut level)
+                        for ti in first_new..level.len() {
+                            let dx = box_margin(level[ti], state.edges).left - level[ti].rect.x
+                            if std.f64.abs(dx) > 0.0001 {
+                                shift_box_tree(mut state, mut level[ti], dx, 0.0)
+                            }
                         }
                     }
                 }
+                bsib = state.dom.next_sibling(bsib)
             }
-            bsib = state.dom.next_sibling(bsib)
+            trailing.push(move level)
+            cur = state.dom.node_parent(cur) ?? DOM_NONE
         }
     }
 
@@ -14411,7 +14600,7 @@ pub fn lazy_table_layout_eof_tail(
         lazy.sections[sec_idx].has_next_sec = true
         lazy.sections[sec_idx].next_sec_top = move tfoot_top
     }
-    (move extra_footers, move trailing_body, [])
+    (move extra_footers, move trailing, [])
 }
 
 priv fn empty_dom_tree() -> DomTree {

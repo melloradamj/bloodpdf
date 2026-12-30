@@ -2515,7 +2515,11 @@ priv fn emit_text_run(
     // -webkit-text-stroke: the outline stroked over the fill (render mode 2), or alone when the
     // fill is transparent (mode 1)
     let has_stroke = run.stroke_w > 0.0 && !run.stroke_color.is_transparent()
-    if run.color.is_transparent() && !has_stroke {
+    // `color: transparent` text: drawn invisible (text rendering mode 3) so it stays in the text
+    // layer, as in Chrome; hidden text (Color.transparent) is left out. A stroked run is already
+    // in the text layer (mode 1).
+    let invisible = run.color.is_invisible_text() && !has_stroke
+    if run.color.is_transparent() && !has_stroke && !invisible {
         return
     }
     if run.text.is_empty() && run.gids.is_empty() {
@@ -2524,12 +2528,12 @@ priv fn emit_text_run(
     if !run.shadows.is_empty() {
         emit_text_shadows(mut w, mut tr, mut s, mut st, run, page_h, fonts, tt_end_id)
     }
-    let has_alpha = run.color.a < 255 || (has_stroke && run.stroke_color.a < 255)
+    let has_alpha = (run.color.a < 255 && !invisible) || (has_stroke && run.stroke_color.a < 255)
     let has_actual_text = run.actual_text && !run.text.is_empty()
-    let isolated = has_alpha || has_actual_text || has_stroke
+    let isolated = has_alpha || has_actual_text || has_stroke || invisible
     if isolated {
         end_text_if_open(mut st, mut s)
-        if has_alpha || has_stroke {
+        if has_alpha || has_stroke || invisible {
             s.push_str("q ")
         }
         if has_alpha {
@@ -2554,6 +2558,9 @@ priv fn emit_text_run(
         s.push_byte(32u8)
         push_num(mut s, run.font_size)
         s.push_str(" Tf\n")
+        if invisible {
+            s.push_str("3 Tr\n")
+        }
     } else {
         set_fill_rgb_tracked(mut st, mut s, run.color)
         ensure_text_font(mut st, mut s, run.font_id, run.font_size)
@@ -2710,7 +2717,7 @@ priv fn emit_text_run(
         if has_actual_text {
             s.push_str("EMC\n")
         }
-        if has_alpha || has_stroke {
+        if has_alpha || has_stroke || invisible {
             s.push_str("Q\n")
         } else {
             st.has_fill = true
@@ -3341,14 +3348,15 @@ priv fn emit_draw_commands_range(
                     s.push_str("0 0 0 0 re W n\n")
                 } else {
                     // One text object: its glyphs (render mode 7) make the clip at ET. A run whose
-                    // own fill is visible is drawn again on top: its clip copy is an artifact, so
-                    // text extraction sees the text once.
+                    // own fill is visible is drawn again on top, and one whose fill has no alpha
+                    // is drawn again invisibly (render mode 3, the text layer copy): either way
+                    // its clip copy is an artifact, so text extraction sees the text once.
                     s.push_str("BT\n7 Tr\n")
                     st.in_text = true
                     st.has_pos = false
                     for run in runs {
                         let r = run.clone()
-                        let visible = !r.color.is_transparent()
+                        let visible = !r.color.is_transparent() || r.color.is_invisible_text()
                         r.color = Color.rgb(0u8, 0u8, 0u8)
                         r.shadows = []
                         r.actual_text = false
@@ -3682,7 +3690,7 @@ pub fn PageStreamEncoder.emit_pool_run_fast(
     if rs.stroke_idx != 0u16 {
         return false
     }
-    if rs.color.is_transparent() {
+    if rs.color.is_transparent() && !rs.color.is_invisible_text() {
         return true
     }
     let fid = rs.font_id.to_u32()

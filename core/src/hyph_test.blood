@@ -1,0 +1,77 @@
+namespace bloodpdf
+
+// ============================================================================
+// Unit Tests for core/src/hyph.blood (expected points: Chrome 152 with its hyphen-data)
+// ============================================================================
+
+priv fn hyph_test_points(lang: str, word: str) -> Vec<u64> {
+    let d = HyphDicts.new()
+    let id = hyph_dict_id(lang)
+    d.load(id)
+    d.points(id, word, 0u32)
+}
+
+priv fn hyph_test_eq(got: Vec<u64>, want: [u64]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+test "hyph dict id follows Blink locale fallback" {
+    assert hyph_dict_id("en") == HYPH_EN_US_ID
+    assert hyph_dict_id("EN-us") == HYPH_EN_US_ID
+    assert hyph_dict_id("en-PR") == HYPH_EN_US_ID
+    assert hyph_dict_id("en-GB") == HYPH_EN_GB_ID
+    assert hyph_dict_id("en-AU") == HYPH_EN_GB_ID
+    assert hyph_dict_id("en-Latn-US") == HYPH_EN_GB_ID
+    assert hyph_dict_id("de") == HYPH_DE_ID
+    assert hyph_dict_id("de-AT") == HYPH_DE_ID
+    assert hyph_dict_id("de-1901") == 0u8
+    assert hyph_dict_id("fr-CA") == HYPH_FR_ID
+    assert hyph_dict_id("es-419") == HYPH_ES_ID
+    assert hyph_dict_id("pt-BR") == HYPH_PT_ID
+    assert hyph_dict_id("nl") == 0u8
+    assert hyph_dict_id("en_US") == 0u8
+    assert hyph_dict_id("") == 0u8
+}
+
+test "hyph points match Chrome per language" {
+    let a: [u64; 4] = [3, 4, 7, 9]
+    assert hyph_test_eq(hyph_test_points("en", "documentation"), a)
+    let b: [u64; 4] = [3, 4, 8, 9]
+    assert hyph_test_eq(hyph_test_points("en-GB", "documentation"), b)
+    let c: [u64; 7] = [2, 5, 10, 16, 22, 24, 28]
+    assert hyph_test_eq(hyph_test_points("de", "Donaudampfschifffahrtsgesellschaft"), c)
+    let f: [u64; 8] = [2, 4, 8, 10, 12, 16, 19, 21]
+    assert hyph_test_eq(hyph_test_points("fr", "anticonstitutionnellement"), f)
+    // byte offsets: "ó" is two bytes, after the last point
+    let e: [u64; 7] = [2, 5, 7, 10, 12, 14, 16]
+    assert hyph_test_eq(hyph_test_points("es", "internacionalización"), e)
+    let p: [u64; 5] = [3, 6, 8, 10, 12]
+    assert hyph_test_eq(hyph_test_points("pt", "responsabilidade"), p)
+}
+
+test "hyph points skip edge punctuation capitals and short words like Blink" {
+    // leading quotes / opening brackets and trailing punctuation are not part of the word
+    let a: [u64; 4] = [4, 5, 8, 10]
+    assert hyph_test_eq(hyph_test_points("en", "(documentation),"), a)
+    let q: [u64; 4] = [6, 7, 10, 12]
+    assert hyph_test_eq(hyph_test_points("en", "\u{201C}documentation\u{201D}"), q)
+    // other leading characters, or one the alphabet lacks inside, leave it whole
+    assert hyph_test_points("en", "$$documentation").is_empty()
+    assert hyph_test_points("en", "documentation's").is_empty()
+    // capitalized English words stay whole (German ones do not)
+    assert hyph_test_points("en", "Documentation").is_empty()
+    assert !hyph_test_points("de", "Geschwindigkeitsbegrenzung").is_empty()
+    assert hyph_test_points("en", "tab").is_empty()
+    // hyphenate-limit-chars: 10 4 4 drops the point after "doc"
+    let d = HyphDicts.new()
+    d.load(HYPH_EN_US_ID)
+    let lim: [u64; 3] = [4, 7, 9]
+    assert hyph_test_eq(d.points(HYPH_EN_US_ID, "documentation", 10u32 | (4u32 << 8u32) | (4u32 << 16u32)), lim)
+    assert d.points(HYPH_EN_US_ID, "documentation", 14u32).is_empty()
+}

@@ -2206,47 +2206,48 @@ pub fn build_text_decoration_commands_geom(
     }
     let upem = if metrics.units_per_em > 0 { metrics.units_per_em.to_f64() } else { 1000.0 }
     let fs_px = font_size * (96.0 / 72.0)
-    // Exact Blink FontMetrics integer CSS-px ascent & TextDecorationInfo thickness (verified 6/6 vs Chrome 159)
+    // Blink FontMetrics' integer CSS-px ascent
     let asc_fixed = std.f64.floor((metrics.ascent.to_f64() * 65536.0) / upem) / 65536.0
     let asc_px = std.f64.floor(fs_px * asc_fixed + 0.5)
-    let h_px = if style.text_decoration_thickness > 0.0 {
-        style.text_decoration_thickness * (96.0 / 72.0)
+    // Blink TextDecorationInfo::ComputeThickness: auto is a tenth of the font size, a length is
+    // rounded to whole px, at least 1px; GraphicsContext::DrawLineForText paints whole px of it
+    let thick_px = std.f64.max(1.0, if style.text_decoration_thickness > 0.0 {
+        std.f64.floor(style.text_decoration_thickness * (96.0 / 72.0) + 0.5)
     } else {
-        std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5))
-    }
-    let thickness = if style.text_decoration_thickness > 0.0 {
-        style.text_decoration_thickness
-    } else {
-        h_px * 0.75
-    }
+        fs_px / 10.0
+    })
+    let h_px = std.f64.max(1.0, std.f64.floor(thick_px))
+    let thickness = h_px * 0.75
     let dec_style = style.text_decoration_style
     let x1 = x
     let x2 = x + width
+    // The lines sit on the device pixels of the text's top, which Blink paints at a whole px:
+    // the alphabetic baseline floored (the ascent is whole px)
+    let base_px = std.f64.floor(y * (96.0 / 72.0) + 1.0e-6)
+    let base_pt = base_px * 0.75
 
     if style.text_underline {
-        let up_units = if metrics.underline_position < 0 {
-            -metrics.underline_position.to_f64()
-        } else {
-            upem * 0.095
-        }
-        // With a text-underline-offset length, Chrome puts the underline's top that many px
-        // (rounded) below the alphabetic baseline, whatever its thickness.
+        // TextDecorationOffset::ComputeUnderlineOffsetAuto (text-underline-position: auto): a gap
+        // of half the thickness (at least 1px) below the baseline, whatever the font's underline
+        // position; with a text-underline-offset length, that many px (rounded) and no gap.
         let u_top_px = if style.text_underline_offset != UNDERLINE_OFFSET_AUTO {
             std.f64.floor(underline_offset_px(style.text_underline_offset) + 0.5)
         } else {
-            std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
+            std.f64.max(1.0, std.f64.ceil(thick_px / 2.0))
         }
-        let uy = y + (u_top_px + h_px * 0.5) * 0.75
+        let uy = base_pt + (u_top_px + h_px * 0.5) * 0.75
         text_push_decoration_cmd(mut cmds, x1, uy, x2, dec_color, thickness, dec_style)
     }
     if style.text_line_through {
-        let lt_top_px = -std.f64.floor(asc_px * 0.38 + 0.5)
-        let ly = y + (lt_top_px + h_px * 0.5) * 0.75
+        // ComputeLineThroughLineData: two thirds of the ascent down from the text's top, centred
+        let lt_top_px = -asc_px + std.f64.floor(2.0 * asc_px / 3.0 - thick_px / 2.0 + 0.5)
+        let ly = base_pt + (lt_top_px + h_px * 0.5) * 0.75
         text_push_decoration_cmd(mut cmds, x1, ly, x2, dec_color, thickness, dec_style)
     }
     if style.text_overline {
+        // ComputeUnderlineOffsetForUnder(TextTop): right above the text's top
         let ol_top_px = -(asc_px + h_px)
-        let oy = y + (ol_top_px + h_px * 0.5) * 0.75
+        let oy = base_pt + (ol_top_px + h_px * 0.5) * 0.75
         text_push_decoration_cmd(mut cmds, x1, oy, x2, dec_color, thickness, dec_style)
     }
     cmds

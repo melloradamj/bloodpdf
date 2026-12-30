@@ -3570,3 +3570,66 @@ test "engine fx: a value bloodpdf cannot draw warns" {
     let found = for w in res.warnings { if w == "unsupported CSS value: mask-image: url(#id)" { break true } } else { false }
     assert found
 }
+
+test "engine hyphens auto warns only for a lang it has no dictionary for" {
+    let page = """
+    <html lang="en"><body><p style="hyphens: auto; width: 50pt">documentation</p>
+    <p lang="de" style="hyphens: auto">Rechtsschutzversicherungsgesellschaften</p>
+    <p lang="fr-CA" style="hyphens: auto">responsabilit&eacute;s</p><p style="-webkit-hyphens: auto">x</p></body></html>
+    """
+    let r0 = render_html_to_pdf(page, RenderOptions.default())
+    assert engine_test_count_prefix(r0, "unsupported CSS value: ") == 0u64
+    assert engine_test_unsupported(r0).is_empty()
+    let nl = "<html lang=\"nl\"><body><p style=\"hyphens: auto\">verantwoordelijkheidsgevoel</p></body></html>"
+    let r1 = render_html_to_pdf(nl, RenderOptions.default())
+    assert engine_test_count_prefix(r1, "unsupported CSS value: hyphens auto for nl") == 1u64
+}
+
+test "engine transparent text stays in the text layer drawn invisible, hidden text does not" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let page = """
+    <html><body style="font-family: Helvetica; font-size: 10pt">
+    <p>seenword</p>
+    <p style="color: transparent">clearword</p>
+    <p><span style="color: rgba(255, 0, 0, 0)">spanword</span> tail</p>
+    <p style="visibility: hidden">hiddenword</p>
+    </body></html>
+    """
+    let r = render_html_to_pdf(page, opts)
+    let b = r.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "(seenword)")
+    assert engine_test_bytes_contains_ascii(b, "(clearword)")
+    assert engine_test_bytes_contains_ascii(b, "(spanword)")
+    assert engine_test_bytes_contains_ascii(b, "3 Tr")
+    assert !engine_test_bytes_contains_ascii(b, "(hiddenword)")
+}
+
+test "engine ruby warns instead of laying the annotation out inline" {
+    let r = render_html_to_pdf("<html><body><p>Kanji <ruby>base<rp>(</rp><rt>top</rt><rp>)</rp></ruby></p></body></html>", RenderOptions.default())
+    assert engine_test_count_prefix(r, "unsupported HTML element: ruby") == 1u64
+    let r2 = render_html_to_pdf("<html><body><p>no annotation</p></body></html>", RenderOptions.default())
+    assert engine_test_count_prefix(r2, "unsupported HTML element: ") == 0u64
+}
+
+test "engine background-clip text with a transparent fill: one copy in the text layer" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let page = """
+    <html><body style="font-family: Helvetica; font-size: 20pt">
+    <p style="background: linear-gradient(90deg, red, blue); background-clip: text; color: transparent">gradword</p>
+    <p style="background: linear-gradient(90deg, red, blue); background-clip: text; -webkit-text-fill-color: transparent">fillword</p>
+    <p style="background: #00ff00; background-clip: text; color: #000000">solidword</p>
+    </body></html>
+    """
+    let r = render_html_to_pdf(page, opts)
+    let b = r.pdf_bytes.view_of()
+    // Each word is written twice, the clip copy (render mode 7) and the drawn copy: invisible
+    // (mode 3) for a transparent fill, filled for the solid one. Every clip copy is an artifact,
+    // so text extraction sees each word once.
+    assert engine_test_count_ascii(b, "(gradword)") == 2u32
+    assert engine_test_count_ascii(b, "(fillword)") == 2u32
+    assert engine_test_count_ascii(b, "(solidword)") == 2u32
+    assert engine_test_count_ascii(b, "3 Tr") == 2u32
+    assert engine_test_count_ascii(b, "/Artifact BMC") == 3u32
+}

@@ -211,6 +211,52 @@ priv struct LayoutState {
     edge_mru_b_id: u32
     // The query containers' content box sizes (pt), by node (container queries)
     cq_sizes: Map<u32, ContainerSize> = Map.new()
+    // hyphens: auto: the dictionaries the styles need (hyph_prepare) and how many styles of the
+    // pool have been looked at
+    hyph: HyphDicts = HyphDicts.new()
+    hyph_scanned: u64 = 0
+}
+
+// Loads the hyphenation dictionaries of the styles with hyphens: auto that the pool has gained
+// since the last call. A lang bloodpdf has no dictionary for warns (Chrome may hyphenate it);
+// with no lang at all Chrome hyphenates nothing, and neither does this.
+priv fn hyph_prepare(mut state: LayoutState) -> () {
+    let n = state.styled.pool.styles.len()
+    let i = state.hyph_scanned
+    while i < n {
+        if state.styled.pool.styles[i].hyphens_auto {
+            let lang = state.styled.pool.styles[i].lang.clone()
+            let id = hyph_dict_id(lang)
+            if id != 0u8 {
+                state.hyph.load(id)
+            } else if !lang.trim().is_empty() {
+                let t = lang.trim()
+                push_warning_once(mut state, "unsupported CSS value: hyphens auto for $t")
+            }
+        }
+        i += 1u64
+    }
+    state.hyph_scanned = n
+}
+
+// <ruby> annotations are drawn above (or below) their base by Chrome, with their own line-box
+// rules (RubyBlockPositionCalculator); bloodpdf would lay the <rt> out inline after the base, so
+// the render warns instead.
+priv fn warn_ruby(mut state: LayoutState) -> () {
+    for i in 0..state.dom.nodes.len() {
+        let nd = state.dom.nodes[i]
+        if nd.kind != NodeKind.Element || nd.is_svg {
+            continue
+        }
+        let tag = state.dom.tag_pool[nd.tag_id.to_u64()]
+        if tag == "ruby" || tag == "rt" || tag == "rtc" || tag == "rb" {
+            let sid = state.styled.node_style_id(i.to_u32())
+            if state.styled.pool.styles[sid.to_u64()].display != Display.None {
+                push_warning_once(mut state, "unsupported HTML element: ruby")
+                return
+            }
+        }
+    }
 }
 
 priv struct SvgNaturalEntry {
@@ -1969,6 +2015,7 @@ priv fn measure_text_intrinsic(
     fonts: FontRegistry,
     text_raw: str,
     s: ComputedStyle,
+    hyph: HyphDicts,
 ) -> IntrinsicWidths {
     let transformed = transform_text(text_raw, s.text_transform)
     let collapsed = collapse_whitespace_tab(transformed, s.white_space, s.tab_size)
@@ -1994,6 +2041,12 @@ priv fn measure_text_intrinsic(
     let max_line = 0.0
     let max_word = 0.0
     let hyph_w: f64 = -1.0
+    // hyphens: auto: Blink's min-content breaks a word at all its hyphenation points (the line
+    // breaker hyphenates the rest of a word again after each break, its min-content does not)
+    let hyph_id = if s.hyphens_auto { hyph_dict_id(s.lang) } else { 0u8 }
+    let hyph_on = hyph_id != 0u8 && hyph.has(hyph_id)
+    let lim = s.text_bits & TB_LIMITS
+    let hyph_limits = ((lim >> TB_LIMIT_WORD_SHIFT) & 15u32) | (((lim >> TB_LIMIT_BEFORE_SHIFT) & 15u32) << 8u32) | (((lim >> TB_LIMIT_AFTER_SHIFT) & 15u32) << 16u32)
     let lines = collapsed.split("\n")
     for li in 0..lines.len() {
         let line = lines[li]
@@ -2022,13 +2075,18 @@ priv fn measure_text_intrinsic(
                     seg_e = seg_e + 1u64
                 }
                 if seg_e > seg_s {
-                    let add_h = if at_shy {
-                        if hyph_w < 0.0 {
-                            hyph_w = fonts.measure_text(font_id, "-", s.font_size, s.letter_spacing)
-                        }
-                        hyph_w
-                    } else { 0.0 }
-                    max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, word[seg_s..seg_e]) + add_h)
+                    if hyph_w < 0.0 && (at_shy || hyph_on) {
+                        let (htext, hfid) = hyphen_glyph(fonts, s)
+                        hyph_w = fonts.measure_text(hfid, htext, s.font_size, s.letter_spacing)
+                    }
+                    let add_h = if at_shy { hyph_w } else { 0.0 }
+                    let pts: Vec<u64> = if hyph_on && !at_shy { hyph.points(hyph_id, word[seg_s..seg_e], hyph_limits) } else { [] }
+                    let piece_s = seg_s
+                    for p in pts {
+                        max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, word[piece_s..(seg_s + p)]) + hyph_w)
+                        piece_s = seg_s + p
+                    }
+                    max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, word[piece_s..seg_e]) + add_h)
                 }
                 seg_s = if at_shy { seg_e + 2u64 } else { seg_e }
             }
@@ -2041,9 +2099,9 @@ priv fn measure_text_node_intrinsic(state: LayoutState, fonts: FontRegistry, nod
     let txt = state.dom.node_text(node_id)
     if state.dom.node_parent(node_id) is .Some(pid) {
         let psid = state.styled.node_style_id(pid)
-        return measure_text_intrinsic(fonts, txt, state.styled.pool.styles[psid.to_u64()])
+        return measure_text_intrinsic(fonts, txt, state.styled.pool.styles[psid.to_u64()], state.hyph)
     }
-    measure_text_intrinsic(fonts, txt, state.styled.pool.styles[0])
+    measure_text_intrinsic(fonts, txt, state.styled.pool.styles[0], state.hyph)
 }
 
 @derive(Copy)
@@ -2070,7 +2128,7 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
             let core = trim_collapsible_edges(txt, ps.white_space)
             let lead_ws = core.len() < txt.len() && !core.is_empty() && !txt.starts_with(core)
             let trail_ws = core.len() < txt.len() && !core.is_empty() && !txt.ends_with(core)
-            let iw = measure_text_intrinsic(fonts, core, ps)
+            let iw = measure_text_intrinsic(fonts, core, ps, state.hyph)
             // Its own horizontal padding, border and margins: around the text of an inline one,
             // around the set width of an empty box (content: "" with a width, as laid out by
             // build_empty_pseudo_box).
@@ -2393,7 +2451,7 @@ priv fn measure_node_intrinsic(
             let raw_t = if !preserve_ws && !has_inline_content { ctxt.trim_start() } else { ctxt }
             let trimmed_t = if !preserve_ws { raw_t.trim_end() } else { raw_t }
             let had_trail_ws = !preserve_ws && trimmed_t.len() < raw_t.len()
-            let iw = measure_text_intrinsic(fonts, trimmed_t, s)
+            let iw = measure_text_intrinsic(fonts, trimmed_t, s, state.hyph)
             if iw.max_w > 0.0 || iw.min_w > 0.0 {
                 if has_inline_content && pending_space_w > 0.0 {
                     cur_inline_max = cur_inline_max + pending_space_w
@@ -3532,6 +3590,21 @@ priv fn style_numeric_set(s: ComputedStyle) -> u8 {
     (s.font_numeric & (s.font_feat_off ^ 0xFFu8)) | s.font_feat_on
 }
 
+// The colour text of style `s` is drawn in: none for `visibility: hidden` (Chrome emits no glyphs
+// for it; runs live on line boxes, which the painter's per-box visibility check cannot see), else
+// its fill (-webkit-text-fill-color or color), the invisible-text colour for a fill with no alpha
+// (kept in the PDF text layer, as in Chrome).
+priv fn text_run_color(s: ComputedStyle) -> Color {
+    let fill = s.text_paint_color()
+    if s.visibility == Visibility.Hidden {
+        Color.transparent()
+    } else if fill.a == 0 {
+        Color.invisible_text()
+    } else {
+        fill
+    }
+}
+
 priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
     InlineTextProps {
         font_size: s.font_size
@@ -3539,7 +3612,7 @@ priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
         // emits no glyphs for it. Runs live on line boxes (not on the hidden element's own
         // box), so the painter's per-box visibility check cannot see them: give hidden text
         // a fully transparent colour, which every text emitter already skips.
-        color: if s.visibility == Visibility.Hidden { Color.transparent() } else { s.text_paint_color() }
+        color: text_run_color(s)
         letter_spacing: s.letter_spacing
         word_spacing: s.word_spacing
         white_space: s.white_space
@@ -3600,6 +3673,9 @@ priv struct InlineAtom {
     // (summed): drawn there, laid out where it was (CSS 2.1 §9.4.3). Tailwind's preflight
     // places <sub> and <sup> this way.
     rel_dy: f64 = 0.0
+    // The first atom of a text item (push_text_atoms): Blink's line breaker treats a word there as
+    // the start of a line for hyphenation (ShapingLineBreaker::ShouldHyphenate)
+    item_start: bool = false
 }
 
 // opacity, a blend mode, isolation or a filter: the inline box is drawn as a group of its own
@@ -4157,8 +4233,9 @@ priv fn push_text_atoms_impl(
                 while i + 1u64 < n && text.byte(i) == 0xC2u8 && text.byte(i + 1u64) == 0xADu8 {
                     i = i + 2u64
                 }
-                sb_fid = fonts.resolve_for_codepoint_with_primary(font_id, s.font_family, s.font_weight, s.font_style, 45u32)
-                hw = fonts.measure_text(sb_fid, "-", s.font_size, s.letter_spacing)
+                let (htext, hfid) = hyphen_glyph(fonts, s)
+                sb_fid = hfid
+                hw = fonts.measure_text(sb_fid, htext, s.font_size, s.letter_spacing)
             } else if emit_zwsp_break {
                 while i + 2u64 < n && text.byte(i) == 0xE2u8 && text.byte(i + 1u64) == 0x80u8 && text.byte(i + 2u64) == 0x8Bu8 {
                     i = i + 3u64
@@ -4177,6 +4254,9 @@ priv fn push_text_atoms_impl(
     for ai in start_atom_idx..atoms.len() {
         atoms[ai].root_text = reset_vertical_align
         atoms[ai].src_sid = style_id
+    }
+    if start_atom_idx < atoms.len() {
+        atoms[start_atom_idx].item_start = true
     }
     if span_chrome && atoms.len() > start_atom_idx {
         atoms[start_atom_idx].span_pad_left = pad_l
@@ -4719,6 +4799,105 @@ priv fn add_inline_box_margins(mut atoms: Vec<InlineAtom>, first_atom: u64, s: C
     atoms[last].span_margin_right = atoms[last].span_margin_right + mr
 }
 
+// The hyphen Chrome draws where it hyphenates text of style `s` (ComputedStyle::HyphenString:
+// hyphenate-character, auto being U+2010 when the first font has it, else "-") and its font.
+priv fn hyphen_glyph(fonts: FontRegistry, s: ComputedStyle) -> (str, u32) {
+    let primary = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+    let c = s.text_bits & TB_HYPH_CHAR
+    let cp = if c != 0u32 { c } else if fonts.has_glyph(primary, 0x2010u32) { 0x2010u32 } else { 45u32 }
+    let fid = fonts.resolve_for_codepoint_with_primary(primary, s.font_family, s.font_weight, s.font_style, cp)
+    let cps: Vec<u32> = [cp]
+    (encode_utf8_codepoints(cps), fid)
+}
+
+// Whether atoms[from..] hold nothing but spaces, soft breaks and empty inline boxes.
+priv fn atoms_rest_blank(atoms: [InlineAtom], from: u64) -> bool {
+    for i in from..atoms.len() {
+        match atoms[i].kind {
+            InlineAtomKind.Space { .. } | InlineAtomKind.SoftBreak | InlineAtomKind.Strut { .. } => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+// hyphens: auto, as Blink's line breaker (ShapingLineBreaker::Hyphenate): a word that overflows
+// the line breaks at its last hyphenation point where the part before it and the hyphen fit in
+// `avail_w`; alone on its line with none that fits, at its first one. Returns the part before,
+// the hyphen and the rest (which the next line hyphenates again as a word of its own, as Blink).
+priv fn hyph_split_atom(
+    state: LayoutState,
+    mut fonts: FontRegistry,
+    atom: InlineAtom,
+    avail_w: f64,
+    alone: bool,
+) -> Option<(InlineAtom, InlineAtom, InlineAtom)> {
+    let InlineAtomKind.Word { text } = atom.kind else {
+        return .None
+    }
+    let sid = atom.src_sid.to_u64()
+    if sid >= state.styled.pool.styles.len() || !atom.actual_text.is_empty() {
+        return .None
+    }
+    let s = state.styled.pool.styles[sid]
+    if !s.hyphens_auto {
+        return .None
+    }
+    let id = hyph_dict_id(s.lang)
+    if !state.hyph.has(id) {
+        return .None
+    }
+    let lim = s.text_bits & TB_LIMITS
+    let limits = ((lim >> TB_LIMIT_WORD_SHIFT) & 15u32) | (((lim >> TB_LIMIT_BEFORE_SHIFT) & 15u32) << 8u32) | (((lim >> TB_LIMIT_AFTER_SHIFT) & 15u32) << 16u32)
+    let pts = state.hyph.points(id, text, limits)
+    if pts.is_empty() {
+        return .None
+    }
+    let (htext, hfid) = hyphen_glyph(fonts, s)
+    let hw = fonts.measure_text_mut(hfid, htext, atom.props.font_size, atom.props.letter_spacing)
+    let budget = avail_w - (if atom.has_span_chrome { atom.span_pad_left } else { 0.0 }) - atom.span_margin_left
+    let pick = pts.len()
+    let k = pts.len()
+    while k > 0u64 {
+        k -= 1u64
+        let lw = fonts.measure_text_mut(atom.font_id, text[0..pts[k]], atom.props.font_size, atom.props.letter_spacing)
+        if text_line_fits(lw + hw, budget) {
+            pick = k
+            break
+        }
+    }
+    if pick == pts.len() {
+        if !alone {
+            return .None
+        }
+        pick = 0u64
+    }
+    let at = pts[pick]
+    let left_text = text[0..at].clone()
+    let right_text = text[at..text.len()].clone()
+    let lw = fonts.measure_text_mut(atom.font_id, left_text, atom.props.font_size, atom.props.letter_spacing)
+    let rw = fonts.measure_text_mut(atom.font_id, right_text, atom.props.font_size, atom.props.letter_spacing)
+    let left_atom = atom.clone()
+    left_atom.kind = InlineAtomKind.Word { text: left_text }
+    left_atom.width = lw
+    left_atom.span_pad_right = 0.0
+    left_atom.span_margin_right = 0.0
+    let hy_atom = atom.clone()
+    hy_atom.kind = InlineAtomKind.Word { text: htext }
+    hy_atom.font_id = hfid
+    hy_atom.width = hw
+    hy_atom.span_pad_left = 0.0
+    hy_atom.span_pad_right = 0.0
+    hy_atom.span_margin_left = 0.0
+    hy_atom.span_margin_right = 0.0
+    let right_atom = atom.clone()
+    right_atom.kind = InlineAtomKind.Word { text: right_text }
+    right_atom.width = rw
+    right_atom.span_pad_left = 0.0
+    right_atom.span_margin_left = 0.0
+    .Some((move left_atom, move hy_atom, move right_atom))
+}
+
 priv fn split_word_atom_at_width(
     mut fonts: FontRegistry,
     atom: InlineAtom,
@@ -5060,7 +5239,7 @@ priv fn first_line_restyle_atom(mut state: LayoutState, mut fonts: FontRegistry,
     a.descent = descent
     a.line_height = lh
     a.props.font_size = s.font_size
-    a.props.color = if s.visibility == Visibility.Hidden { Color.transparent() } else { s.text_paint_color() }
+    a.props.color = text_run_color(s)
     a.props.letter_spacing = s.letter_spacing
     a.props.word_spacing = s.word_spacing
     a.props.text_underline = s.text_underline
@@ -5172,6 +5351,212 @@ priv fn place_inline_floats_below(
 // layout_inline_atoms_with_floats, also placing `in_floats` (floats met among the atoms) as the line
 // breaker reaches them: on the current line when they fit beside its content so far (the line then
 // narrows), else below it. Their positions come back in `in_floats` (`placed`, `x`, `y`).
+@derive(Copy)
+// A break opportunity for text-wrap: balance / pretty (Blink LineBreakCandidate), in px from the
+// start of the window: where the next line starts (after the spaces), where this one ends if it
+// breaks here (before the spaces, after the hyphen), its penalty and whether it hyphenates.
+priv struct WrapCand {
+    no_break: f64
+    if_break: f64
+    penalty: f64
+    hyph: bool
+}
+
+// The hyphen penalty of Blink ScoreLineBreaker::SetupParameters (Minikin's): the available width
+// times the font size, in px, times 2 (a half for justified text).
+priv fn wrap_hyphen_penalty(avail_pt: f64, font_size_pt: f64, justified: bool) -> f64 {
+    let wf = (avail_pt * 4.0 / 3.0) * (font_size_pt * 4.0 / 3.0)
+    if justified { wf / 2.0 } else { wf * 2.0 }
+}
+
+// The break opportunities of `items` (one window of lines, the last ending the paragraph), as
+// Blink's LineBreakCandidateContext: a sentinel at the start, one at the end of each word (with its
+// spaces), each hyphenation point (soft hyphens, hyphens: auto) and around atomic inlines; the last
+// one is the end of the paragraph. Penalties are the hyphen penalty divided later.
+priv fn wrap_candidates(state: LayoutState, mut fonts: FontRegistry, items: [InlineAtom], ends_hyph: [bool], mut out: Vec<WrapCand>) {
+    out.push(WrapCand { no_break: 0.0, if_break: 0.0, penalty: 0.0, hyph: false })
+    let x = 0.0
+    let word_end = 0.0
+    // the last candidate is a run of spaces that more spaces extend
+    let in_space = false
+    // a break opportunity before the next item (after a hyphen or an atomic inline)
+    let break_next = false
+    let n = items.len()
+    for i in 0..n {
+        let a = items[i]
+        let w = (a.width + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 }) + a.span_margin_left + a.span_margin_right) * (4.0 / 3.0)
+        let wraps = a.props.white_space != WhiteSpace.Nowrap && a.props.white_space != WhiteSpace.Pre
+        match a.kind {
+            InlineAtomKind.Space { .. } => {
+                if in_space {
+                    out[out.len() - 1u64].no_break = x + w
+                } else if wraps && x > 0.0 {
+                    out.push(WrapCand { no_break: x + w, if_break: word_end, penalty: 0.0, hyph: false })
+                    in_space = true
+                }
+                break_next = false
+                x = x + w
+            }
+            InlineAtomKind.SoftBreak => {
+                if wraps && x > 0.0 && !in_space {
+                    out.push(WrapCand { no_break: x, if_break: x + w, penalty: (if a.width > 0.0 { 1.0 } else { 0.0 }), hyph: a.width > 0.0 })
+                }
+                break_next = false
+            }
+            InlineAtomKind.Word { text } => {
+                if break_next && wraps && x > 0.0 && !in_space {
+                    out.push(WrapCand { no_break: x, if_break: x, penalty: 0.0, hyph: false })
+                }
+                in_space = false
+                // hyphens: auto points (not in a word that ends at a soft hyphen or U+200B)
+                let sid = a.src_sid.to_u64()
+                let next_soft = i + 1u64 < n && (items[i + 1u64].kind is InlineAtomKind.SoftBreak)
+                if wraps && !next_soft && sid < state.styled.pool.styles.len() && a.actual_text.is_empty() {
+                    let st = state.styled.pool.styles[sid]
+                    let id = if st.hyphens_auto { hyph_dict_id(st.lang) } else { 0u8 }
+                    if id != 0u8 && state.hyph.has(id) {
+                        let lim = st.text_bits & TB_LIMITS
+                        let limits = ((lim >> TB_LIMIT_WORD_SHIFT) & 15u32) | (((lim >> TB_LIMIT_BEFORE_SHIFT) & 15u32) << 8u32) | (((lim >> TB_LIMIT_AFTER_SHIFT) & 15u32) << 16u32)
+                        let pts = state.hyph.points(id, text, limits)
+                        if !pts.is_empty() {
+                            let (htext, hfid) = hyphen_glyph(fonts, st)
+                            let hw = fonts.measure_text_mut(hfid, htext, a.props.font_size, a.props.letter_spacing) * (4.0 / 3.0)
+                            let pad = (if a.has_span_chrome { a.span_pad_left } else { 0.0 }) + a.span_margin_left
+                            for p in pts {
+                                let pos = x + (pad + fonts.measure_text_mut(a.font_id, text[0..p], a.props.font_size, a.props.letter_spacing)) * (4.0 / 3.0)
+                                out.push(WrapCand { no_break: pos, if_break: pos + hw, penalty: 1.0, hyph: true })
+                            }
+                        }
+                    }
+                }
+                x = x + w
+                word_end = x
+                break_next = wraps && !text.is_empty() && text.byte(text.len() - 1u64) == 45u8
+                if i < ends_hyph.len() && ends_hyph[i] && sid < state.styled.pool.styles.len() {
+                    let (htext, hfid) = hyphen_glyph(fonts, state.styled.pool.styles[sid])
+                    let hw = fonts.measure_text_mut(hfid, htext, a.props.font_size, a.props.letter_spacing) * (4.0 / 3.0)
+                    out.push(WrapCand { no_break: x, if_break: x + hw, penalty: 1.0, hyph: true })
+                    break_next = false
+                }
+            }
+            InlineAtomKind.AtomicBox { .. } => {
+                if wraps && x > 0.0 && !in_space {
+                    out.push(WrapCand { no_break: x, if_break: x, penalty: 0.0, hyph: false })
+                }
+                in_space = false
+                x = x + w
+                word_end = x
+                break_next = wraps
+            }
+            _ => {
+                x = x + w
+            }
+        }
+    }
+    // the end of the paragraph
+    if in_space {
+        out[out.len() - 1u64].no_break = x
+    } else {
+        out.push(WrapCand { no_break: x, if_break: word_end, penalty: 0.0, hyph: false })
+    }
+}
+
+// Blink ScoreLineBreaker::Optimize over `c` (from wrap_candidates): the candidates that end each
+// line of the best breaking, or nothing when there are fewer than 3 break opportunities. Widths
+// and scores in px; the first line is `indent` narrower.
+priv fn wrap_score(c0: [WrapCand], avail_pt: f64, indent_pt: f64, font_size_pt: f64, balanced: bool, justified: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let nc = c0.len()
+    if nc < 5u64 {
+        return out
+    }
+    let hp = wrap_hyphen_penalty(avail_pt, font_size_pt, justified)
+    let line_penalty = if justified { 0.0 } else { hp * 2.0 }
+    let c: Vec<WrapCand> = []
+    for k in 0..nc {
+        let cc = c0[k]
+        c.push(WrapCand { no_break: cc.no_break, if_break: cc.if_break, penalty: cc.penalty * hp, hyph: cc.hyph })
+    }
+    // typographic orphans: the last break opportunity (and the hyphenated ones before it)
+    let k = nc - 1u64
+    while k > 0u64 {
+        k -= 1u64
+        if k == 0u64 { break }
+        c[k].penalty = c[k].penalty + 10000.0
+        if !c[k].hyph { break }
+    }
+    // AvailableWidthToFit: the LayoutUnit width plus one LayoutUnit
+    let lu = 1.0 / 64.0
+    let avail = std.f64.floor(avail_pt * (4.0 / 3.0) * 64.0 + 0.5) * lu
+    let avail0 = std.f64.max(0.0, avail - std.f64.floor(indent_pt * (4.0 / 3.0) * 64.0 + 0.5) * lu)
+    let inf = 3.4028234663852886e38
+    let sc: Vec<f64> = [0.0]
+    let prev_ix: Vec<u64> = [0]
+    let line_ix: Vec<u64> = [0]
+    let active: u64 = 0
+    for end in 1..nc {
+        let is_last = end == nc - 1u64
+        let best: f64 = inf
+        let best_prev: u64 = 0
+        let last_line = line_ix[active]
+        let aw = (if last_line == 0u64 { avail0 } else { avail }) + lu
+        let start_edge = c[end].if_break - aw
+        let best_hope: f64 = 0.0
+        for start in active..end {
+            let li = line_ix[start]
+            if li != last_line {
+                last_line = li
+                let naw = (if li == 0u64 { avail0 } else { avail }) + lu
+                if naw != aw {
+                    aw = naw
+                    start_edge = c[end].if_break - aw
+                    best_hope = 0.0
+                }
+            }
+            if sc[start] + best_hope >= best {
+                continue
+            }
+            let delta = c[start].no_break - start_edge
+            let width_score: f64 = 0.0
+            let extra: f64 = 0.0
+            if (is_last || !justified) && delta < 0.0 {
+                width_score = 1.0e12
+            } else if is_last && !balanced {
+                extra = 4.0 * c[start].penalty
+            } else if delta < 0.0 {
+                width_score = 1.0e12
+            } else {
+                width_score = delta * delta
+            }
+            if delta < 0.0 {
+                active = start + 1u64
+            } else {
+                best_hope = width_score
+            }
+            let score = sc[start] + width_score + extra
+            if score <= best {
+                best = score
+                best_prev = start
+            }
+        }
+        sc.push(std.f64.min(inf, best + c[end].penalty + line_penalty))
+        prev_ix.push(best_prev)
+        line_ix.push(line_ix[best_prev] + 1u64)
+    }
+    let rev: Vec<u64> = []
+    let i = nc - 1u64
+    while i > 0u64 {
+        rev.push(i)
+        i = prev_ix[i]
+    }
+    let j = rev.len()
+    while j > 0u64 {
+        j -= 1u64
+        out.push(rev[j])
+    }
+    out
+}
+
 priv fn layout_inline_atoms_floats_ex(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -5195,6 +5580,7 @@ priv fn layout_inline_atoms_floats_ex(
     for fe in floats_in { fl_all.push(fe) }
     let n_in_floats = in_floats.len()
 
+    hyph_prepare(mut state)
     let block_style = state.styled.pool.styles[block_sid.to_u64()]
     let allow_wrap = block_style.white_space != WhiteSpace.Nowrap && block_style.white_space != WhiteSpace.Pre
     let src_atoms = atoms_in
@@ -5249,6 +5635,47 @@ priv fn layout_inline_atoms_floats_ex(
     let line_idx: u64 = 0
     let probe_y = start_y
 
+    // text-wrap: balance / pretty, as Blink. Balance (ScoreLineBreaker::BalanceBreakPoints): a
+    // paragraph (up to its first forced break) of 2 to 6 lines is broken again where the sum of the
+    // squared slack of all its lines, plus penalties, is least, keeping its number of lines; when
+    // that cannot be done (fewer than 3 break opportunities), a paragraph with no forced break is
+    // broken again at the narrowest width that keeps its number of lines, found by bisection
+    // (ParagraphLineBreaker::AttemptParagraphBalancing). Pretty (OptimalBreakPoints): the last 4
+    // lines of each paragraph are scored the same way (the last line without its slack) when the
+    // last line is short (under a third) and one word, or the two lines before it are hyphenated.
+    // The lines are still aligned in the full width. bal_stage: 0 the normal breaking, 1
+    // bisecting, 2 the final breaking; wrap_caps: the width of each line the scoring chose.
+    let wrap_on = (block_style.text_wrap_style == TEXT_WRAP_BALANCE || block_style.text_wrap_style == TEXT_WRAP_PRETTY)
+        && allow_wrap && n_in_floats == 0 && fl_all.is_empty() && !has_fl
+    let wrap_balance = block_style.text_wrap_style == TEXT_WRAP_BALANCE
+    let has_forced = for k in 0..n { if src_atoms[k].kind is InlineAtomKind.HardBreak { break true } } else { false }
+    let bal_src: Vec<InlineAtom> = if wrap_on { src_atoms.clone() } else { [] }
+    let bal_cap = max_width + 1.0e6
+    let bal_stage: u32 = 0
+    let bal_lines: u64 = 0
+    let bal_lo = 0.0
+    let bal_hi = 0.0
+    let wrap_caps: Vec<f64> = []
+    // per line: the source position (and split remainder) it starts at, where it ends, whether it
+    // ends with an inserted hyphen
+    let wl_src: Vec<u64> = []
+    let wl_rem: Vec<Option<InlineAtom>> = []
+    let wl_end: Vec<u64> = []
+    let wl_hyph: Vec<bool> = []
+    for bal_pass in 0..64u32 {
+    if bal_pass > 0u32 {
+        src_atoms = bal_src.clone()
+        atoms.clear()
+        line_ranges.clear()
+        wl_src.clear()
+        wl_rem.clear()
+        wl_end.clear()
+        wl_hyph.clear()
+        src_pos = 0u64
+        pending_rem = .None
+        line_idx = 0u64
+        probe_y = start_y
+    }
     while pending_rem.is_some() || src_pos < n {
         // Skip leading collapsible spaces & soft breaks (only when no split remainder is pending)
         if pending_rem.is_none() {
@@ -5326,7 +5753,11 @@ priv fn layout_inline_atoms_floats_ex(
 
         let line_start = atoms.len()
         let indent = if line_idx == 0u64 { resolved_indent } else { 0.0 }
-        let line_limit = std.f64.max(1.0, band_w - indent)
+        let line_capped = line_idx < wrap_caps.len() && wrap_caps[line_idx] > 0.0
+        let line_limit = std.f64.max(1.0, std.f64.min(std.f64.min(band_w, bal_cap) - indent, if line_capped { wrap_caps[line_idx] } else { 1.0e9 }))
+        let ln_src = src_pos
+        let ln_rem: Option<InlineAtom> = if wrap_on { pending_rem.clone() } else { .None }
+        let ln_hyph = false
         let cur_w = 0.0
         let hard_brk = false
         let hard_brk_lh = 0.0
@@ -5498,6 +5929,28 @@ priv fn layout_inline_atoms_floats_ex(
                         break
                     }
                 }
+                // Blink ShouldHyphenate: the first word of a line (or of a text item: Blink shapes
+                // an item from its start) may be hyphenated; another one not when it is the last
+                // word of the paragraph (only spaces after it).
+                // A word that ends at a soft hyphen or U+200B is not hyphenated either (in Blink the
+                // character is part of it, and minikin hyphenates no word with one it does not know).
+                let next_i = src_pos + (if from_rem { 0u64 } else { 1u64 })
+                let hyph_ok = a.kind is InlineAtomKind.Word { .. }
+                    && !(next_i < n && (src_atoms[next_i].kind is InlineAtomKind.SoftBreak))
+                    && (cur_len == line_start || line_capped || (a.item_start && !from_rem) || !atoms_rest_blank(src_atoms.view_of(), next_i))
+                if hyph_ok {
+                    if hyph_split_atom(state, mut fonts, a, line_limit - cur_w - boundary_kern, cur_len == line_start) is .Some(trip) {
+                        let (left_atom, hy_atom, right_atom) = move trip
+                        atoms.push(move left_atom)
+                        atoms.push(move hy_atom)
+                        ln_hyph = true
+                        if !from_rem {
+                            src_pos = src_pos + 1u64
+                        }
+                        pending_rem = .Some(move right_atom)
+                        break
+                    }
+                }
                 if cur_len > line_start && break_allowed_before {
                     break
                 }
@@ -5509,13 +5962,16 @@ priv fn layout_inline_atoms_floats_ex(
                     pending_rem = .None
                     if last_break_hyphen_idx != 0xFFFF_FFFF_FFFF_FFFFu64 {
                         let ha = src_atoms[last_break_hyphen_idx].clone()
-                        ha.kind = InlineAtomKind.Word { text: "-" }
+                        let hsid = ha.src_sid.to_u64()
+                        let htext = if hsid < state.styled.pool.styles.len() { hyphen_glyph(fonts, state.styled.pool.styles[hsid]).0 } else { "-" }
+                        ha.kind = InlineAtomKind.Word { text: htext }
                         let prev_i = atoms.len() - 1u64
                         if atoms[prev_i].has_span_chrome && atoms[prev_i].span_style_id == ha.span_style_id {
                             ha.span_pad_right = atoms[prev_i].span_pad_right
                             atoms[prev_i].span_pad_right = 0.0
                         }
                         atoms.push(move ha)
+                        ln_hyph = true
                     }
                     break
                 }
@@ -5608,6 +6064,12 @@ priv fn layout_inline_atoms_floats_ex(
                 max_lh_est = std.f64.max(max_lh_est, atoms[k].line_height)
             }
             line_ranges.push((line_start, line_end, hard_brk, band_l, band_w, probe_y, hard_brk_lh))
+            if wrap_on {
+                wl_src.push(ln_src)
+                wl_rem.push(ln_rem.clone())
+                wl_end.push(if hard_brk && src_pos > 0u64 { src_pos - 1u64 } else { src_pos })
+                wl_hyph.push(ln_hyph)
+            }
             probe_y = probe_y + max_lh_est
             line_idx = line_idx + 1u64
             if line_idx == 1u64 && has_fl {
@@ -5624,6 +6086,171 @@ priv fn layout_inline_atoms_floats_ex(
         if line_float_wait {
             place_inline_floats_below(mut in_floats, mut fl_all, line_wait_upto, probe_y, container_x, max_width)
         }
+    }
+    if !wrap_on || bal_stage == 2u32 {
+        break
+    }
+    let nl = line_ranges.len()
+    // the width of each line as broken (Blink LineInfo::Width: with the text-indent)
+    let line_ws: Vec<f64> = []
+    for li in 0..nl {
+        let (ls, le, _, _, _, _, _) = line_ranges[li]
+        let w = if li == 0u64 { resolved_indent } else { 0.0 }
+        for k in ls..le { w = w + atoms[k].width + (if atoms[k].has_span_chrome { atoms[k].span_pad_left + atoms[k].span_pad_right } else { 0.0 }) + atoms[k].span_margin_left + atoms[k].span_margin_right }
+        line_ws.push(w)
+    }
+    if bal_stage == 0u32 {
+        // the paragraphs: lines up to and with each forced break
+        let segs: Vec<(u64, u64)> = []
+        let seg_s: u64 = 0
+        for li in 0..nl {
+            let (_, _, hb, _, _, _, _) = line_ranges[li]
+            if hb || li + 1u64 == nl {
+                segs.push((seg_s, li + 1u64))
+                seg_s = li + 1u64
+            }
+        }
+        let any_caps = false
+        for si in 0..segs.len() {
+            let (s0, s1) = segs[si]
+            let w0 = if wrap_balance { s0 } else { std.num.max(s0, s1 - std.num.min(4u64, s1 - s0)) }
+            if wrap_balance && (si > 0u64 || s1 - s0 > 6u64) {
+                break
+            }
+            if s1 - s0 < 2u64 || s1 - w0 < 2u64 {
+                continue
+            }
+            if !wrap_balance {
+                // ShouldOptimize: a short one-word last line, or the two lines before it hyphenated
+                let (lls, lle, _, _, _, _, _) = line_ranges[s1 - 1u64]
+                let can_break_inside = for k in lls..lle {
+                    let breaks = match atoms[k].kind {
+                        InlineAtomKind.Space { .. } => k > lls && k + 1u64 < lle
+                        InlineAtomKind.Word { text } => k + 1u64 < lle && !text.is_empty() && text.byte(text.len() - 1u64) == 45u8
+                        InlineAtomKind.AtomicBox { .. } => lle - lls > 1u64
+                        _ => false
+                    }
+                    if breaks { break true }
+                } else { false }
+                let short_last = line_ws[s1 - 1u64] < max_width / 3.0 && !can_break_inside
+                let two_hyph = s1 - w0 >= 3u64 && wl_hyph[s1 - 2u64] && wl_hyph[s1 - 3u64]
+                if !short_last && !two_hyph {
+                    continue
+                }
+            }
+            // the items of the window: from the start of its first line to the end of its last
+            // A word the lines as broken split at a hyphen is two words to Blink's candidates: each
+            // part hyphenated on its own, and a hyphenated break between them.
+            let items: Vec<InlineAtom> = []
+            let item_src: Vec<u64> = []
+            let ends_hyph: Vec<bool> = []
+            if wl_rem[w0] is .Some(r) {
+                items.push(r.clone())
+                item_src.push(if wl_src[w0] > 0u64 { wl_src[w0] - 1u64 } else { 0u64 })
+                ends_hyph.push(false)
+            }
+            for k in wl_src[w0]..std.num.min(wl_end[s1 - 1u64], n) {
+                items.push(src_atoms[k].clone())
+                item_src.push(k)
+                ends_hyph.push(false)
+            }
+            for li in (w0 + 1u64)..s1 {
+                if wl_rem[li] is .Some(r) {
+                    let sk = if wl_src[li] > 0u64 { wl_src[li] - 1u64 } else { 0u64 }
+                    let j = items.len()
+                    while j > 0u64 {
+                        j -= 1u64
+                        if item_src[j] == sk { break }
+                    }
+                    if j < items.len() && item_src[j] == sk {
+                        if items[j].kind is InlineAtomKind.Word { text: whole } {
+                            if r.kind is InlineAtomKind.Word { text: rt } {
+                                if rt.len() < whole.len() {
+                                    let left = items[j].clone()
+                                    let lt = whole[0..(whole.len() - rt.len())].clone()
+                                    left.width = fonts.measure_text_mut(left.font_id, lt, left.props.font_size, left.props.letter_spacing)
+                                    left.kind = InlineAtomKind.Word { text: lt }
+                                    left.span_pad_right = 0.0
+                                    left.span_margin_right = 0.0
+                                    items[j] = r.clone()
+                                    let ni: Vec<InlineAtom> = Vec.with_capacity<InlineAtom>(items.len() + 1u64)
+                                    let ns: Vec<u64> = Vec.with_capacity<u64>(items.len() + 1u64)
+                                    let nh: Vec<bool> = Vec.with_capacity<bool>(items.len() + 1u64)
+                                    for q in 0..items.len() {
+                                        if q == j {
+                                            ni.push(left.clone())
+                                            ns.push(sk)
+                                            nh.push(true)
+                                        }
+                                        ni.push(items[q].clone())
+                                        ns.push(item_src[q])
+                                        nh.push(ends_hyph[q])
+                                    }
+                                    items = move ni
+                                    item_src = move ns
+                                    ends_hyph = move nh
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let cands: Vec<WrapCand> = []
+            wrap_candidates(state, mut fonts, items.view_of(), ends_hyph.view_of(), mut cands)
+            let first_indent = if w0 == 0u64 { resolved_indent } else { 0.0 }
+            let ends = wrap_score(cands.view_of(), max_width, first_indent, block_style.font_size, wrap_balance, bs_text_align == TextAlign.Justify)
+            if ends.len() != s1 - w0 {
+                continue
+            }
+            if wrap_caps.len() < s1 {
+                wrap_caps.reserve(s1 - wrap_caps.len())
+                while wrap_caps.len() < s1 {
+                    wrap_caps.push(0.0)
+                }
+            }
+            let prev: u64 = 0
+            for k in 0..ends.len() {
+                let e = ends[k]
+                let w_px = cands[e].if_break - cands[prev].no_break
+                // a little over the chosen width, short of the next break opportunity's
+                let next_w = if e + 1u64 < cands.len() { cands[e + 1u64].if_break - cands[prev].no_break } else { w_px + 1.0 }
+                wrap_caps[w0 + k] = std.f64.max(0.01, std.f64.min(w_px + 0.5, (w_px + next_w) / 2.0) * 0.75)
+                prev = e
+            }
+            any_caps = true
+        }
+        if any_caps {
+            bal_stage = 2u32
+            continue
+        }
+        if !wrap_balance || has_forced || nl <= 1u64 || nl > 6u64 {
+            break
+        }
+        // bisection between 80% of the average line width and the available width, to a CSS px
+        let sum = 0.0
+        for li in 0..nl { sum = sum + line_ws[li] }
+        bal_lines = nl
+        bal_lo = std.f64.floor((sum / nl.to_f64()) * 0.8 * (256.0 / 3.0) + 0.5) * (3.0 / 256.0)
+        bal_hi = max_width
+        bal_stage = 1u32
+    } else {
+        // a line that overflows, like more lines, cannot be used (Blink ShouldDisableBisectLineBreak)
+        let overflow = for li in 0..nl { if !text_line_fits(line_ws[li], std.f64.max(1.0, bal_cap)) { break true } } else { false }
+        if nl <= bal_lines && !overflow {
+            bal_hi = bal_cap
+        } else {
+            bal_lo = bal_cap
+        }
+    }
+    if bal_lo + 0.75 < bal_hi {
+        // (upper + lower) / 2 in LayoutUnits
+        let lu_hi = std.f64.floor(bal_hi * (256.0 / 3.0) + 1.0e-6)
+        let lu_lo = std.f64.floor(bal_lo * (256.0 / 3.0) + 1.0e-6)
+        bal_cap = std.f64.floor((lu_hi + lu_lo) / 2.0) * (3.0 / 256.0)
+    } else {
+        bal_cap = bal_hi
+        bal_stage = 2u32
+    }
     }
     if n_in_floats > 0 {
         place_inline_floats_below(mut in_floats, mut fl_all, n, probe_y, container_x, max_width)
@@ -5660,8 +6287,11 @@ priv fn layout_inline_atoms_floats_ex(
     let strut_bot = block_descent + strut_desc_lead
     let (fl_asc_lead, fl_desc_lead) = blink_leading_space(fonts.is_truetype(fl_font_id), fl_lh, fl_ascent, fl_descent)
     let block_strut = (strut_top, strut_bot, block_lh)
-    let sub_shift_pt = bs_font_size * 0.2 + 0.75
-    let super_shift_pt = -(bs_font_size / 3.0 + 0.75)
+    // Blink: font-size / 5 + 1 px down and font-size / 3 + 1 px up, as a LayoutUnit (truncated to
+    // 1/64 px: a 16px parent shifts a <sub> 4.1875px, not 4.2px)
+    let bs_fs_px = bs_font_size * (4.0 / 3.0)
+    let sub_shift_pt = std.f64.floor((bs_fs_px / 5.0 + 1.0) * 64.0 + 1.0e-6) / 64.0 * 0.75
+    let super_shift_pt = -(std.f64.floor((bs_fs_px / 3.0 + 1.0) * 64.0 + 1.0e-6) / 64.0 * 0.75)
     // vertical-align: middle puts a box's midpoint half the parent's x-height above the baseline
     let parent_xh = fonts.ex_pt(block_font_id, bs_font_size)
 
@@ -7131,7 +7761,7 @@ priv fn build_text_pseudo_box(
     } else {
         // Shrink to fit the text.
         let room = std.f64.max(0.0, avail_w - h_chrome - margin.left - margin.right)
-        let iw = if txt.is_empty() { 0.0 } else { measure_text_intrinsic(fonts, txt, ps).max_w }
+        let iw = if txt.is_empty() { 0.0 } else { measure_text_intrinsic(fonts, txt, ps, state.hyph).max_w }
         clamp_content_width(ps, std.f64.min(iw + img_w, room), avail_w, pad, border)
     }
     let cx = border.left + pad.left
@@ -7371,7 +8001,7 @@ priv fn layout_block_fast_leaf_text(
     let line_h = fm.line_h
     let eff_align = resolve_leaf_text_align(s)
     let font_size = s.font_size
-    let color = s.text_paint_color()
+    let color = text_run_color(s)
     let letter_spacing = s.letter_spacing
     let run_mark = state.runs.mark()
     let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, font_size, color, content_x, baseline_y, letter_spacing, 0.0, true)
@@ -9238,7 +9868,9 @@ priv fn list_item_first_baseline(state: LayoutState, b: LayoutBox, font_size: f6
         return .None
     }
     let first = b.children[0]
-    if first.kind != BoxKind.TextLine {
+    // a block laid out as one text leaf (layout_block_fast_leaf_text) holds its line's run itself
+    let leaf = first.kind != BoxKind.TextLine && first.children.is_empty() && first.run_len > 0u16
+    if first.kind != BoxKind.TextLine && !leaf {
         return list_item_first_baseline(state, first, font_size, depth + 1u32)
     }
     let rs = first.run_start.to_u64()
@@ -9253,7 +9885,7 @@ priv fn list_item_first_baseline(state: LayoutState, b: LayoutBox, font_size: f6
             return .Some(r.y)
         }
     }
-    if depth > 0u32 { .Some(state.runs.get(rs).y) } else { .None }
+    if depth > 0u32 || leaf { .Some(state.runs.get(rs).y) } else { .None }
 }
 
 // Content rect of a list item's first text line (x = where the aligned line content starts, w = its width)
@@ -11653,7 +12285,7 @@ priv fn layout_flex_box_impl(
             // The anonymous item is a block of its own: collapsible white space at its start
             // and end goes away (CSS Text 3 §4.1.2), so it must not count in its width.
             let ctxt = trim_collapsible_edges(raw_txt, st_now.white_space)
-            let iw = measure_text_intrinsic(fonts, ctxt, st_now)
+            let iw = measure_text_intrinsic(fonts, ctxt, st_now, state.hyph)
             let tfid = fonts.resolve(st_now.font_family, st_now.font_weight, st_now.font_style)
             let base = if is_row { iw.max_w } else { resolve_line_height_for_font(fonts, tfid, st_now) }
             // min-width: auto of an anonymous item is its min-content width.
@@ -14858,7 +15490,7 @@ priv fn try_layout_plain_table_cell(
         return .None
     }
     let run_mark = state.runs.mark()
-    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, s.font_size, s.text_paint_color(), content_x, content_y + fm.asc_plus_lead, s.letter_spacing, 0.0, true)
+    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, s.font_size, text_run_color(s), content_x, content_y + fm.asc_plus_lead, s.letter_spacing, 0.0, true)
     let text_w = state.runs.run_width(r_idx.to_u64())
     if text_w > cw + 0.01 && s.white_space != WhiteSpace.Nowrap {
         state.runs.rewind(run_mark)
@@ -15466,7 +16098,7 @@ priv fn lazy_ctx_into_layout_state(
         before_styles: move before_styles
         after_styles: move after_styles
     }
-    LayoutState {
+    let st = LayoutState {
         dom: move dom
         styled: move styled
         edges: std.mem.replace(mut edge_pool, move sp.edge_pool)
@@ -15495,6 +16127,8 @@ priv fn lazy_ctx_into_layout_state(
         edge_mru_b: lazy.edge_mru_b.clone()
         edge_mru_b_id: lazy.edge_mru_b_id
     }
+    hyph_prepare(mut st)
+    st
 }
 
 priv fn layout_state_back_to_lazy_ctx(
@@ -17858,6 +18492,8 @@ priv fn layout_state_root(
     content_w: f64,
     content_h: f64,
 ) -> LayoutBox {
+    hyph_prepare(mut state)
+    warn_ruby(mut state)
     prepare_numeric_variants(state, mut fonts)
     prepare_fx_styles(mut state)
     let body_id = dom_find_body(state.dom)

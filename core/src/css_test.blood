@@ -3174,8 +3174,33 @@ test "css: text-decoration inherit takes the parent's lines" {
     assert !a.text_underline && !a.text_line_through
     let b = css_test_sty(st, tree, "b")
     assert !b.text_underline && b.text_line_through
-    assert !css_test_sty(st, tree, "c").text_underline
+    // text-decoration: initial cannot take away the <u>'s line: it propagates to the span's text
+    assert css_test_sty(st, tree, "c").text_underline
     assert !css_test_sty(st, tree, "d").text_underline
+}
+
+test "css: text decorations propagate to in-flow descendants, not to atomic inlines or floats" {
+    let html = """
+        <html><body>
+        <div id="flex" style="display: flex; text-decoration: underline; color: #0000ff"><span id="item">a</span><div id="blk"><b id="deep">b</b></div>
+        <span id="ib" style="display: inline-block">c</span><span id="fl" style="float: left">d</span><span id="ab" style="position: absolute">e</span>
+        <span id="red" style="color: #ff0000">f</span><span id="own" style="text-decoration: line-through; color: #00ff00">g</span></div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_sty(st, tree, "item").text_underline
+    assert css_test_sty(st, tree, "blk").text_underline
+    assert css_test_sty(st, tree, "deep").text_underline
+    assert !css_test_sty(st, tree, "ib").text_underline
+    assert !css_test_sty(st, tree, "fl").text_underline
+    assert !css_test_sty(st, tree, "ab").text_underline
+    // the line keeps the colour of the box that declared it
+    let red = css_test_sty(st, tree, "red")
+    assert red.text_underline && red.text_decoration_color == .Some(Color.rgb(0, 0, 255))
+    // its own lines add to it, in its own colour
+    let own = css_test_sty(st, tree, "own")
+    assert own.text_underline && own.text_line_through && own.text_decoration_color.is_none()
 }
 
 test "css reads filter, mix-blend-mode, isolation and background-blend-mode" {

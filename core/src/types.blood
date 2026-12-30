@@ -58,6 +58,18 @@ pub fn Color.is_transparent(c: Color) -> bool {
     c.a == 0
 }
 
+// The colour of text that is there but not seen (`color: transparent`, any colour with no
+// alpha): Chrome keeps such text in the PDF's text layer (it can be selected and searched), and so
+// does the PDF writer, drawing it invisible. Text of visibility: hidden gets Color.transparent()
+// instead and is left out, as in Chrome.
+pub fn Color.invisible_text() -> Color {
+    Color { r: 0, g: 0, b: 1, a: 0 }
+}
+
+pub fn Color.is_invisible_text(c: Color) -> bool {
+    c.a == 0 && c.r == 0 && c.g == 0 && c.b == 1
+}
+
 pub fn Color.alpha_f64(c: Color) -> f64 {
     c.a.to_f64() / 255.0
 }
@@ -1722,6 +1734,9 @@ pub struct ComputedStyle {
     // in 1/64 px (Chrome rounds it to whole px), or UNDERLINE_OFFSET_AUTO (the font's position).
     // An i16 here fits in the padding after font_size_kw: a bigger ComputedStyle costs memory.
     pub text_underline_offset: i16 = UNDERLINE_OFFSET_AUTO
+    // Inherited text properties packed in the padding here too (TB_* bits): hyphenate-character
+    // and hyphenate-limit-chars
+    pub text_bits: u32 = 0u32
     pub font_size_kw_mult: f64 = 1.0
     pub font_weight: u16
     pub font_style: FontStyle
@@ -1745,6 +1760,11 @@ pub struct ComputedStyle {
     pub word_break_keep_all: bool
     pub hyphens_none: bool
     pub overflow_wrap_break: bool
+    // hyphens: auto (hyphens_none false); `manual` is neither
+    pub hyphens_auto: bool = false
+    // text-wrap-style (inherited): TEXT_WRAP_BALANCE / TEXT_WRAP_PRETTY, 0 for auto (and stable,
+    // which only differs while text is edited)
+    pub text_wrap_style: u8 = 0u8
 
     pub list_style_type: ListStyleType
     pub list_style_inside: bool
@@ -1894,6 +1914,19 @@ pub struct ComputedStyle {
 pub fn ComputedStyle.text_paint_color(s: ComputedStyle) -> Color {
     s.text_fill ?? s.color
 }
+
+// ComputedStyle.text_bits: hyphenate-character as its one code point (0: auto, which is U+2010
+// when the font has it, else "-", as Chrome), hyphenate-limit-chars as the word / before / after
+// minimums (0: auto; values over 15 count as 15). Bits 28-31 are free.
+pub const TB_HYPH_CHAR: u32 = 0xFFFFu32
+pub const TB_LIMIT_WORD_SHIFT: u32 = 16u32
+pub const TB_LIMIT_BEFORE_SHIFT: u32 = 20u32
+pub const TB_LIMIT_AFTER_SHIFT: u32 = 24u32
+pub const TB_LIMITS: u32 = 0x0FFF_0000u32
+
+// text-wrap-style (ComputedStyle.text_wrap_style)
+pub const TEXT_WRAP_BALANCE: u8 = 1u8
+pub const TEXT_WRAP_PRETTY: u8 = 2u8
 
 // text-underline-offset: auto
 pub const UNDERLINE_OFFSET_AUTO: i16 = -32768i16
@@ -2507,7 +2540,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.text_underline != b.text_underline || a.text_line_through != b.text_line_through
         || a.text_overline != b.text_overline || a.word_break_all != b.word_break_all
         || a.word_break_keep_all != b.word_break_keep_all || a.hyphens_none != b.hyphens_none
-        || a.overflow_wrap_break != b.overflow_wrap_break
+        || a.overflow_wrap_break != b.overflow_wrap_break || a.hyphens_auto != b.hyphens_auto
+        || a.text_wrap_style != b.text_wrap_style || a.text_bits != b.text_bits
         || a.list_style_type != b.list_style_type || a.list_style_inside != b.list_style_inside
         || a.list_style_string != b.list_style_string || a.marker_sid != b.marker_sid
         || a.list_style_image_url != b.list_style_image_url

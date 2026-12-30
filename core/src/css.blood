@@ -2681,7 +2681,7 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
 // -webkit- names Chrome still reads as the standard property (Blink's property aliases),
 // checked against Chrome's printed output. Chrome ignores -webkit-text-decoration*, so those
 // are not here.
-const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;perspective;perspective-origin;transform-style;backface-visibility;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphens;filter;backdrop-filter;animation;animation-name;animation-duration;animation-timing-function;animation-delay;animation-iteration-count;animation-direction;animation-fill-mode;animation-play-state;background-clip;background-origin;mask;mask-image;mask-size;mask-position;mask-repeat;mask-origin;mask-clip;"
+const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;perspective;perspective-origin;transform-style;backface-visibility;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphenate-character;filter;backdrop-filter;animation;animation-name;animation-duration;animation-timing-function;animation-delay;animation-iteration-count;animation-direction;animation-fill-mode;animation-play-state;background-clip;background-origin;mask;mask-image;mask-size;mask-position;mask-repeat;mask-origin;mask-clip;"
 
 // A declaration's property name with a -webkit- alias replaced by the standard name (lower case).
 priv fn css_webkit_alias(prop: str) -> str {
@@ -8070,11 +8070,26 @@ priv fn css_parse_text_decoration_style(v_lower: str) -> Option<TextDecorationSt
     }
 }
 
-priv fn css_prop_is_inherited(prop: str) -> bool {
-    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;list-style-image;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;font-variant-numeric;font-feature-settings;text-underline-offset;", prop)
+// text-wrap-mode: wrap / nowrap, the wrapping half of white-space (CSS Text 4 §3.1: white-space
+// is the shorthand of white-space-collapse and text-wrap-mode).
+priv fn css_set_wrap_mode(mut style: ComputedStyle, wrap: bool) {
+    style.white_space = if wrap {
+        match style.white_space { WhiteSpace.Nowrap => WhiteSpace.Normal, WhiteSpace.Pre => WhiteSpace.PreWrap, _ => style.white_space }
+    } else {
+        // pre-line with nowrap has no WhiteSpace of its own: it keeps collapsing spaces, not wrapping
+        match style.white_space {
+            WhiteSpace.Normal | WhiteSpace.PreLine => WhiteSpace.Nowrap
+            WhiteSpace.PreWrap | WhiteSpace.BreakSpaces => WhiteSpace.Pre
+            _ => style.white_space
+        }
+    }
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;list-style-image;text-underline-offset;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;"
+priv fn css_prop_is_inherited(prop: str) -> bool {
+    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;list-style-image;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;text-shadow;quotes;font-variant-numeric;font-feature-settings;text-underline-offset;text-wrap;text-wrap-mode;text-wrap-style;hyphenate-character;hyphenate-limit-chars;", prop)
+}
+
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;text-shadow;vertical-align;font-variant-numeric;font-feature-settings;list-style-image;text-underline-offset;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-wrap;text-wrap-mode;text-wrap-style;hyphenate-character;hyphenate-limit-chars;"
 
 priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_parent: bool, prop: str) -> bool {
     let pid = packed_str_idx(CSS_COPY_PROPS, prop)
@@ -8123,7 +8138,7 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         38 => dst.white_space = src.white_space
         39 => dst.tab_size = src.tab_size
         40 => { dst.word_break_all = src.word_break_all; dst.word_break_keep_all = src.word_break_keep_all }
-        41 => dst.hyphens_none = src.hyphens_none
+        41 => { dst.hyphens_none = src.hyphens_none; dst.hyphens_auto = src.hyphens_auto }
         42 | 43 => dst.overflow_wrap_break = src.overflow_wrap_break
         44 => dst.direction = src.direction
         45 => dst.unicode_bidi = src.unicode_bidi
@@ -8158,6 +8173,15 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         65 => dst.text_decoration_color = src.text_decoration_color
         66 => dst.text_decoration_style = src.text_decoration_style
         67 => dst.text_decoration_thickness = src.text_decoration_thickness
+        68 | 69 | 70 => {
+            if pid != 70 {
+                let src_wraps = src.white_space != WhiteSpace.Nowrap && src.white_space != WhiteSpace.Pre
+                css_set_wrap_mode(mut dst, src_wraps)
+            }
+            if pid != 69 { dst.text_wrap_style = src.text_wrap_style }
+        }
+        71 => dst.text_bits = (dst.text_bits & ~TB_HYPH_CHAR) | (src.text_bits & TB_HYPH_CHAR)
+        72 => dst.text_bits = (dst.text_bits & ~TB_LIMITS) | (src.text_bits & TB_LIMITS)
         _ => return false
     }
     true
@@ -9119,7 +9143,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;text-underline-offset;-webkit-line-clamp;-webkit-box-orient;mix-blend-mode;isolation;background-blend-mode;filter;backdrop-filter;container-type;container-name;container;color-scheme;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;text-underline-offset;-webkit-line-clamp;-webkit-box-orient;mix-blend-mode;isolation;background-blend-mode;filter;backdrop-filter;container-type;container-name;container;color-scheme;text-wrap;text-wrap-mode;text-wrap-style;hyphenate-character;hyphenate-limit-chars;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -9408,7 +9432,12 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             style.word_break_keep_all = v_lower == "keep-all"
             if v_lower == "break-word" { style.overflow_wrap_break = true }
         }
-        70 => match packed_str_idx(";none;manual;auto;", v_lower) { 0 => style.hyphens_none = true, 1 | 2 => style.hyphens_none = false, _ => {} }
+        70 => match packed_str_idx(";none;manual;auto;", v_lower) {
+            0 => { style.hyphens_none = true; style.hyphens_auto = false }
+            1 => { style.hyphens_none = false; style.hyphens_auto = false }
+            2 => { style.hyphens_none = false; style.hyphens_auto = true }
+            _ => {}
+        }
         71 | 72 => style.overflow_wrap_break = packed_str_has(";break-word;anywhere;", v_lower)
         73 => { let _ = css_set_list_style_type(mut style, val) }
         74 => match packed_str_idx(";inside;outside;", v_lower) { 0 => style.list_style_inside = true, 1 => style.list_style_inside = false, _ => {} }
@@ -9743,6 +9772,60 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 }
             }
         }
+        // text-wrap (183, the shorthand: an omitted part is reset), text-wrap-mode (184) and
+        // text-wrap-style (185). The mode is the wrapping half of white-space.
+        183 | 184 | 185 => {
+            let mode: i32 = -1
+            let wstyle: i32 = -1
+            let ok = true
+            for tok in css_split_ws_tokens(v_lower) {
+                let m = packed_str_idx(";wrap;nowrap;", tok)
+                let st = packed_str_idx(";auto;balance;pretty;stable;", tok)
+                if m >= 0 && pid != 185 && mode < 0 { mode = m } else if st >= 0 && pid != 184 && wstyle < 0 { wstyle = st } else { ok = false }
+            }
+            if ok && (mode >= 0 || wstyle >= 0) {
+                if pid == 183 {
+                    if mode < 0 { mode = 0 }
+                    if wstyle < 0 { wstyle = 0 }
+                }
+                if mode >= 0 { css_set_wrap_mode(mut style, mode == 0) }
+                if wstyle >= 0 {
+                    style.text_wrap_style = match wstyle { 1 => TEXT_WRAP_BALANCE, 2 => TEXT_WRAP_PRETTY, _ => 0u8 }
+                }
+            }
+        }
+        // hyphenate-character (186): auto or a string (one BMP code point here)
+        186 => {
+            if v_lower == "auto" {
+                style.text_bits = style.text_bits & ~TB_HYPH_CHAR
+            } else {
+                let t = css_strip_quotes(val)
+                let cps = decode_utf8_codepoints(t)
+                if cps.len() == 1u64 && cps[0] > 0u32 && cps[0] <= 0xFFFFu32 {
+                    style.text_bits = (style.text_bits & ~TB_HYPH_CHAR) | cps[0]
+                }
+            }
+        }
+        // hyphenate-limit-chars (187): [auto | <integer>]{1,3}; a missing after is the before
+        187 => {
+            let toks = css_split_ws_tokens(v_lower)
+            if toks.len() >= 1u64 && toks.len() <= 3u64 {
+                let vals: Vec<u32> = []
+                for tok in toks {
+                    if tok == "auto" {
+                        vals.push(0u32)
+                    } else if css_parse_f64(tok) is .Some(n) {
+                        if n >= 1.0 && n == std.f64.floor(n) { vals.push(if n > 15.0 { 15u32 } else { n.to_u32() }) }
+                    }
+                }
+                if vals.len() == toks.len() {
+                    let w = vals[0]
+                    let b = if vals.len() >= 2u64 { vals[1] } else { 0u32 }
+                    let a = if vals.len() >= 3u64 { vals[2] } else { b }
+                    style.text_bits = (style.text_bits & ~TB_LIMITS) | (w << TB_LIMIT_WORD_SHIFT) | (b << TB_LIMIT_BEFORE_SHIFT) | (a << TB_LIMIT_AFTER_SHIFT)
+                }
+            }
+        }
         // text-underline-offset (171)
         171 => {
             if v_lower == "auto" {
@@ -10050,6 +10133,9 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.word_break_all = parent.word_break_all
     s.word_break_keep_all = parent.word_break_keep_all
     s.hyphens_none = parent.hyphens_none
+    s.hyphens_auto = parent.hyphens_auto
+    s.text_wrap_style = parent.text_wrap_style
+    s.text_bits = parent.text_bits
     s.overflow_wrap_break = parent.overflow_wrap_break
     s.text_underline_offset = parent.text_underline_offset
     s.text_fill = parent.text_fill
@@ -10170,6 +10256,35 @@ priv fn css_collect_svg_props(
         out.push("$n:$v;")
     }
     style.svg_props = out
+}
+
+// Text decorations propagate from the box that declares them to the text of all its in-flow
+// descendants (CSS Text Decoration 3 §2.1): block, flex, grid and table children, inline boxes, and
+// ::before / ::after, but not floats, absolutely positioned boxes or atomic inlines (inline-block,
+// inline-flex, inline-grid, inline-table), which only draw their own. A descendant cannot remove
+// them. Chrome draws a propagated line in the colour, style and thickness of the box that declared
+// it: those carry over too, unless the descendant declares lines of its own (one colour per style
+// here: its own wins). Like the declaring box's own lines, the colour defaults to its text fill
+// (-webkit-text-fill-color, else color).
+priv fn css_propagate_decorations(mut style: ComputedStyle, parent: ComputedStyle) {
+    if !parent.text_underline && !parent.text_line_through && !parent.text_overline {
+        return
+    }
+    if style.float != FloatKind.None || style.position == Position.Absolute || style.position == Position.Fixed
+        || style.display == Display.InlineBlock || style.display == Display.InlineFlex
+        || style.display == Display.InlineGrid || style.display == Display.InlineTable
+    {
+        return
+    }
+    let own = style.text_underline || style.text_line_through || style.text_overline
+    if !own {
+        style.text_decoration_color = .Some(parent.text_decoration_color ?? parent.text_paint_color())
+        style.text_decoration_style = parent.text_decoration_style
+        style.text_decoration_thickness = parent.text_decoration_thickness
+    }
+    style.text_underline = style.text_underline || parent.text_underline
+    style.text_line_through = style.text_line_through || parent.text_line_through
+    style.text_overline = style.text_overline || parent.text_overline
 }
 
 // Style of an anonymous box (CSS 2.1 §17.2.1, CSS Display 3 §2.2, CSS Grid 1 §6.1) generated
@@ -11611,6 +11726,9 @@ priv fn css_compute_single_element(
         computed.margin_top_quirk = css_margin_top_from_ua(matched_main.view_of())
     }
     css_apply_legacy_block_align(mut computed, parent_style)
+    if !node.is_svg {
+        css_propagate_decorations(mut computed, parent_style)
+    }
     // Chromium StyleAdjuster: tables never take the -webkit-* text-align values (<center>,
     // align=center around a table), they reset to start.
     if computed.text_align_legacy && !node.is_svg && node.tag_id == dom.table_tag_id {
@@ -11633,6 +11751,7 @@ priv fn css_compute_single_element(
     if !matched_before.is_empty() {
         let pb = css_inherit_from(computed)
         css_apply_pseudo_matched_list(mut pb, computed, mut matched_before, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
+        css_propagate_decorations(mut pb, computed)
         if pb.has_content {
             let b_sid = pool.intern(move pb)
             before_styles.insert(node_id, b_sid)
@@ -11641,6 +11760,7 @@ priv fn css_compute_single_element(
     if !matched_after.is_empty() {
         let pa = css_inherit_from(computed)
         css_apply_pseudo_matched_list(mut pa, computed, mut matched_after, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
+        css_propagate_decorations(mut pa, computed)
         if pa.has_content {
             let a_sid = pool.intern(move pa)
             after_styles.insert(node_id, a_sid)
@@ -12477,7 +12597,7 @@ pub fn resolve_page_style(
 // static (no variation axes), so Chrome draws them unchanged too (Tailwind's preflight sets
 // `font-variation-settings: normal` on every page). Chrome (152) does not apply the unprefixed
 // line-clamp (only -webkit-line-clamp on a vertical -webkit-box).
-const CSS_NO_PAPER_PROPS: str = ";font-variation-settings;font-optical-sizing;cursor;pointer-events;user-select;print-color-adjust;color-adjust;will-change;transition;transition-property;transition-duration;transition-timing-function;transition-delay;transition-behavior;font-smoothing;font-smooth;text-size-adjust;text-rendering;caret-color;accent-color;appearance;resize;touch-action;tap-highlight-color;touch-callout;overflow-scrolling;scrollbar-width;scrollbar-color;scrollbar-gutter;speak;empty-cells;line-clamp;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-skip;"
+const CSS_NO_PAPER_PROPS: str = ";font-variation-settings;font-optical-sizing;cursor;pointer-events;user-select;print-color-adjust;color-adjust;will-change;transition;transition-property;transition-duration;transition-timing-function;transition-delay;transition-behavior;font-smoothing;font-smooth;text-size-adjust;text-rendering;caret-color;accent-color;appearance;resize;touch-action;tap-highlight-color;touch-callout;overflow-scrolling;scrollbar-width;scrollbar-color;scrollbar-gutter;speak;empty-cells;line-clamp;hyphens;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-skip;"
 
 // Whether the engine reads a property (CSS_DECL_PROPS, CSS_BDR_PROPS, their logical forms, the
 // -webkit- aliases; on SVG elements also SVG_PROP_NAMES), or skipping it changes nothing on

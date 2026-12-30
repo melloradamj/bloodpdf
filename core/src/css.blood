@@ -2558,7 +2558,10 @@ pub fn parse_inline_declarations(style_attr: str) -> Vec<CssDeclaration> {
             css_webkit_alias(std.text.ascii_lower_str(raw_prop))
         }
         let raw_val = css_slice(trimmed, colon + 1, trimmed.len()).trim()
-        if prop.is_empty() || raw_val.is_empty() {
+        // A custom property may be empty (`--tw-ring-inset: ;`, CSS Variables 2 §2): var()
+        // then substitutes nothing. Tailwind v3 starts its ring and shadow values with one.
+        let is_custom = prop.starts_with("--")
+        if prop.is_empty() || (raw_val.is_empty() && !is_custom) {
             continue
         }
         let important = false
@@ -2571,7 +2574,7 @@ pub fn parse_inline_declarations(style_attr: str) -> Vec<CssDeclaration> {
                 val = css_slice(before_imp, 0, before_imp.len() - 1).trim()
             }
         }
-        if !val.is_empty() {
+        if !val.is_empty() || is_custom {
             decls.push(CssDeclaration { property: prop, value: val, important })
         }
     }

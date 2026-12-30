@@ -5693,3 +5693,26 @@ test "the anonymous flex item of a flex container's text does not repaint its ba
     }
     assert blue == 1
 }
+
+// Tailwind v3's ring is `inset 0 0 0 0px #fff, inset 0 0 0 1px <color>` with ring-inset: the
+// 0px shadow paints nothing and the 1px one is 1px (0.75pt) wide.
+test "paint: an inset box-shadow band is as wide as its spread" {
+    let html = """
+    <html><body style="margin:0"><div style="width:100pt;height:50pt;box-shadow:inset 0 0 0 0px #00ff00, inset 0 0 0 1px #ff0000"></div></body></html>
+    """
+    let page = lt_paint_single_page(html, 400.0, 400.0)
+    assert lt_count_fill_color(page, Color.rgb(0u8, 255u8, 0u8)) == 0u32
+    let n: u32 = 0u32
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { rect, color, .. } => {
+                if color == Color.rgb(255u8, 0u8, 0u8) {
+                    n += 1u32
+                    assert lt_approx(std.f64.min(rect.w, rect.h), 0.75, 0.001)
+                }
+            }
+            _ => ()
+        }
+    }
+    assert n == 4u32
+}

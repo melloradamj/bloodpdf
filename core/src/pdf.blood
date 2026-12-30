@@ -4585,24 +4585,30 @@ priv fn sw_reserve_exact(mut sw: StreamingPdfWriter, add: u64) -> () {
     sw.out = move grown
 }
 
-priv fn sw_images_out_bytes(images: [DecodedImage]) -> u64 {
+priv fn sw_images_out_bytes(images: [DecodedImage], named: [NamedImageEntry]) -> u64 {
     let n: u64 = 0
     for img in images {
         // Flate data is written as it is; raw pixels compressed at write time take at most
         // their size plus 5 bytes per 64 000-byte stored block.
-        let c = decoded_image_byte_cost(img)
+        let c = if registered_image_slot(named, img) is .Some(k) {
+            decoded_image_byte_cost(named[k].image)
+        } else {
+            decoded_image_byte_cost(img)
+        }
         n += c + c / 8192u64 + 1024u64
     }
     n
 }
 
 // `images` are emitted and their pixel data freed one by one; `extra_out` is what the caller
-// will write after them (to size the output once).
+// will write after them (to size the output once). A registered image's stub is written from its
+// entry in `named` (straight into the output, never copied; the entry is kept for later renders).
 priv fn sw_emit_fonts_and_images(
     mut sw: StreamingPdfWriter,
     fonts: [PdfFontResource],
     mut images: Vec<DecodedImage>,
     extra_out: u64,
+    named: [NamedImageEntry],
 ) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
     let font_res_ids: Vec<u32> = Vec.with_capacity<u32>(fonts.len())
     let font_obj_ids: Vec<u32> = Vec.with_capacity<u32>(fonts.len())
@@ -4624,10 +4630,14 @@ priv fn sw_emit_fonts_and_images(
     let img_obj_ids: Vec<u32> = Vec.with_capacity<u32>(images.len())
     if !images.is_empty() {
         sw_flush_objs(mut sw)
-        sw_reserve_exact(mut sw, sw_images_out_bytes(images.view_of()) + extra_out)
+        sw_reserve_exact(mut sw, sw_images_out_bytes(images.view_of(), named) + extra_out)
     }
     for img in mut images {
-        let obj_id = sw_emit_image_xobject(mut sw, img)
+        let obj_id = if registered_image_slot(named, img) is .Some(k) {
+            sw_emit_image_xobject(mut sw, named[k].image)
+        } else {
+            sw_emit_image_xobject(mut sw, img)
+        }
         img_res_ids.push(img.id)
         img_obj_ids.push(obj_id)
         img.data = []
@@ -4671,6 +4681,19 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
     mut images: Vec<DecodedImage>,
     outlines: [OutlineEntry],
 ) -> () {
+    let no_named: Vec<NamedImageEntry> = []
+    sw.write_trailer_and_eof_with_named(meta, fonts, mut images, outlines, no_named.view_of())
+}
+
+// Same, with the registered images (`ImageCache.named`) that `images` may hold stubs of.
+pub fn StreamingPdfWriter.write_trailer_and_eof_with_named(
+    mut sw: StreamingPdfWriter,
+    meta: DocumentMeta,
+    fonts: [PdfFontResource],
+    mut images: Vec<DecodedImage>,
+    outlines: [OutlineEntry],
+    named: [NamedImageEntry],
+) -> () {
     // The /Page dicts still waiting for an overlay (every overlay is written before this).
     let left = std.mem.take(mut sw.pending_pages)
     sw.pending_left = 0u64
@@ -4681,7 +4704,7 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
     }
     if !sw.resources_emitted {
         let trailer_room = (sw.offsets.len() + 64u64) * 24u64 + 65536u64
-        let _ = sw_emit_fonts_and_images(mut sw, fonts, mut images, trailer_room)
+        let _ = sw_emit_fonts_and_images(mut sw, fonts, mut images, trailer_room, named)
     }
 
     // Emit /Info (Obj 3), /Pages (Obj 2), optional /Outlines & /Catalog (Obj 1)
@@ -4740,6 +4763,20 @@ pub fn write_pdf_compressed(
     move outlines: Vec<OutlineEntry>,
     compress: bool,
 ) -> Vec<u8> fails { PdfError } {
+    let no_named: Vec<NamedImageEntry> = []
+    write_pdf_compressed_with_named(meta, move pages, move fonts, move images, move outlines, compress, no_named.view_of())?
+}
+
+// Same, with the registered images (`ImageCache.named`) that `images` may hold stubs of.
+pub fn write_pdf_compressed_with_named(
+    meta: DocumentMeta,
+    move pages: Vec<CompressedPage>,
+    move fonts: Vec<PdfFontResource>,
+    move images: Vec<DecodedImage>,
+    move outlines: Vec<OutlineEntry>,
+    compress: bool,
+    named: [NamedImageEntry],
+) -> Vec<u8> fails { PdfError } {
     if pages.is_empty() {
         fail PdfError { message: "Cannot write PDF with zero pages" }
     }
@@ -4755,6 +4792,7 @@ pub fn write_pdf_compressed(
         fonts.view_of(),
         mut images,
         pages_room,
+        named,
     )
     images = []
 

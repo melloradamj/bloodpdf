@@ -1610,7 +1610,46 @@ priv fn img_clone_with_id(src: DecodedImage, id: u32) -> DecodedImage {
         data_parts: src.data_parts.clone()
         alpha_parts: src.alpha_parts.clone()
         alpha_predictor: src.alpha_predictor
+        named_ref: src.named_ref
     }
+}
+
+// What a render holds for the registered image at `idx`: its size and stream format, no streams
+// (the PDF writer writes the registered entry's own, see registered_image_slot).
+priv fn img_named_stub(src: DecodedImage, id: u32, idx: u64) -> DecodedImage {
+    DecodedImage {
+        id
+        format: src.format
+        width: src.width
+        height: src.height
+        bits_per_component: src.bits_per_component
+        color_space: src.color_space
+        data: []
+        alpha: []
+        invert_cmyk: src.invert_cmyk
+        data_is_flate: src.data_is_flate
+        alpha_is_flate: src.alpha_is_flate
+        png_predictor: src.png_predictor
+        png_colors: src.png_colors
+        alpha_predictor: src.alpha_predictor
+        named_ref: (idx + 1u64).to_u32()
+    }
+}
+
+// Index in `named` of the registered entry whose streams `img` draws (a stub made by
+// lookup_named for the same registered images), or None for an image with its own streams.
+pub fn registered_image_slot(named: [NamedImageEntry], img: DecodedImage) -> Option<u64> {
+    if img.named_ref == 0u32 {
+        return .None
+    }
+    let k = (img.named_ref - 1u32).to_u64()
+    if k >= named.len() {
+        return .None
+    }
+    if named[k].image.width != img.width || named[k].image.height != img.height || named[k].image.format != img.format {
+        return .None
+    }
+    .Some(k)
 }
 
 // Bytes an image holds (its streams and palette).
@@ -1728,9 +1767,10 @@ pub fn ImageCache.named_key(c: ImageCache, src: str) -> Option<str> {
     .None
 }
 
+// The registered image `src` names, as a stub that shares the registered streams (no copy).
 pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<DecodedImage> {
     if c.named_index(src) is .Some(i) {
-        return .Some(img_clone_with_id(c.named[i].image, id))
+        return .Some(img_named_stub(c.named[i].image, id, i))
     }
     .None
 }
@@ -1743,7 +1783,7 @@ priv fn img_cache_lookup_hash(c: ImageCache, h: u64, raw_len: u64, id: u32) -> O
     }
     for i in 0..c.named.len() {
         if c.named[i].hash == h && c.named[i].raw_len == raw_len {
-            return .Some(img_clone_with_id(c.named[i].image, id))
+            return .Some(img_named_stub(c.named[i].image, id, i))
         }
     }
     .None

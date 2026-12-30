@@ -812,9 +812,15 @@ test "image cache register_named bloodpdf scheme and data uri hit" {
     let p1 = try { cache.resolve_src(10, "logo")? } catch { PdfError { .. } => { assert false; return } }
     assert p1.is_some()
     match p1 {
-        .Some(DataUriPayload.Image { image }) => assert image.id == 10 && image.data_is_flate && image.alpha_is_flate && !image.alpha.is_empty()
+        // A stub that shares the registered streams: the render holds no copy of them
+        .Some(DataUriPayload.Image { image }) => {
+            assert image.id == 10 && image.named_ref == 1u32 && image.data_is_flate && image.alpha_is_flate
+            assert image.data.is_empty() && image.alpha.is_empty() && image.width == 1u32
+            assert registered_image_slot(cache.named.view_of(), image) == .Some(0u64)
+        }
         _ => assert false
     }
+    assert !cache.named[0].image.data.is_empty() && !cache.named[0].image.alpha.is_empty()
     let p2 = try { cache.resolve_src(11, "bloodpdf://logo")? } catch { PdfError { .. } => { assert false; return } }
     assert p2.is_some()
     match p2 {
@@ -837,6 +843,32 @@ test "image cache register_named bloodpdf scheme and data uri hit" {
     assert cache.named_count() == 0 && cache.cached_count() == 1
     cache.clear_all()
     assert cache.cached_count() == 0
+}
+
+test "registered image slot needs a stub of the same registered image" {
+    let empty: Vec<u8> = []
+    let raw: Vec<u8> = [0, 255, 0, 128]
+    let png = img_test_make_png(1, 1, 8, 2, empty.view_of(), empty.view_of(), raw.view_of())
+    let cache = ImageCache.new()
+    assert cache.register_named("a", png.clone()) == 1
+    let stub = cache.lookup_named("bloodpdf://a", 4u32) ?? DecodedImage {
+        id: 0u32, format: ImageFormat.Jpeg, width: 0u32, height: 0u32, bits_per_component: 8u8
+        color_space: ImageColorSpace.DeviceRGB, data: [], alpha: []
+    }
+    assert stub.id == 4u32 && stub.named_ref == 1u32 && stub.data.is_empty()
+    assert registered_image_slot(cache.named.view_of(), stub) == .Some(0u64)
+    // An image with its own streams, an index past the list, or another picture: not a stub
+    let own = stub.clone()
+    own.named_ref = 0u32
+    assert registered_image_slot(cache.named.view_of(), own).is_none()
+    let past = stub.clone()
+    past.named_ref = 2u32
+    assert registered_image_slot(cache.named.view_of(), past).is_none()
+    let other = stub.clone()
+    other.width = 9u32
+    assert registered_image_slot(cache.named.view_of(), other).is_none()
+    cache.clear_named()
+    assert registered_image_slot(cache.named.view_of(), stub).is_none()
 }
 
 test "png critical chunk crc32 rejects corrupt ihdr and idat" {

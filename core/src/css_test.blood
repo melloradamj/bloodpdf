@@ -1813,24 +1813,29 @@ test "ua stylesheet blink 1:1 form control defaults" {
     let dom = parse_html(html)
     let st = compute_styles(dom, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
 
+    // checkbox / radio: width and height stay auto (layout gives them the 13px theme size)
     let cb = st.style_of(css_find_id(dom, "cb"))
-    assert css_test_approx(cb.width.resolve(0.0), 9.75)  // 13px = 9.75pt
-    assert css_test_approx(cb.height.resolve(0.0), 9.75)
+    assert cb.width.is_auto() && cb.height.is_auto() && cb.box_sizing == BoxSizing.BorderBox
     assert css_test_approx(cb.margin_left.resolve(0.0), 3.0) // 4px = 3pt
+    assert css_test_approx(cb.margin_bottom.resolve(0.0), 2.25) // 3px
 
     let rd = st.style_of(css_find_id(dom, "rd"))
-    assert css_test_approx(rd.width.resolve(0.0), 9.75)
+    assert rd.width.is_auto()
     assert css_test_approx(rd.margin_left.resolve(0.0), 3.75) // 5px = 3.75pt
     assert css_test_approx(rd.margin_bottom.resolve(0.0), 0.0)
 
     let pg = st.style_of(css_find_id(dom, "pg"))
     assert css_test_approx(pg.width.resolve(0.0), 90.0)  // 10em at 9pt
     assert css_test_approx(pg.height.resolve(0.0), 9.0)  // 1em at 9pt
+    let mt = st.style_of(css_find_id(dom, "mt"))
+    assert css_test_approx(mt.width.resolve(0.0), 45.0)  // 5em at 9pt
 
     let sl = st.style_of(css_find_id(dom, "sl"))
     assert css_test_approx(sl.font_size, 10.0)           // Blink UA 13.333px = 10pt
-    assert css_test_approx(sl.height.resolve(0.0), 16.5) // 22px = 16.5pt
+    assert sl.height.is_auto() && sl.box_sizing == BoxSizing.BorderBox
+    assert css_test_approx(sl.border_top.width, 0.75) // 1px
     assert sl.border_top.color == Color.rgb(118, 118, 118) // #767676
+    assert sl.background_color == Color.rgb(239, 239, 239) // #efefef
 
     let dl = st.style_of(css_find_id(dom, "dl"))
     assert css_test_approx(dl.margin_top.resolve(0.0), 9.0) // 1em
@@ -3176,6 +3181,36 @@ test "css: text-decoration inherit takes the parent's lines" {
     assert !b.text_underline && b.text_line_through
     assert !css_test_sty(st, tree, "c").text_underline
     assert !css_test_sty(st, tree, "d").text_underline
+}
+
+// Blink LayoutTheme::IsControlStyled: author (not UA) background / border / box-shadow turn a
+// control's native look off; `appearance`, `resize` and accent-color are kept for layout.
+test "form control author style flags, appearance and accent-color" {
+    let html = """
+        <html><body style="accent-color: rgba(255, 0, 0, 0.5)">
+            <input id="plain"><input id="bd" style="border-color: red"><input id="rad" style="border-radius: 3px">
+            <input id="bg" style="background: #fff"><input id="sh" style="box-shadow: 0 0 1px red">
+            <input id="rep" style="background-repeat: no-repeat"><input id="ap" style="-webkit-appearance: none">
+            <select id="mb" style="appearance: menulist-button"></select><textarea id="rz" style="resize: none"></textarea>
+            <input id="acc" type="checkbox" style="accent-color: auto"><div id="d" style="border: 1px solid"></div>
+        </body></html>
+    """
+    let dom = parse_html(html)
+    let st = compute_styles(dom, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_sty(st, dom, "plain").ctrl_flags == 0u8
+    assert css_test_sty(st, dom, "bd").ctrl_flags == CTRL_AUTHOR_BORDER
+    assert css_test_sty(st, dom, "rad").ctrl_flags == CTRL_AUTHOR_BORDER
+    assert css_test_sty(st, dom, "bg").ctrl_flags == CTRL_AUTHOR_BG
+    assert css_test_sty(st, dom, "sh").ctrl_flags == CTRL_AUTHOR_SHADOW
+    assert css_test_sty(st, dom, "rep").ctrl_flags == 0u8
+    assert css_test_sty(st, dom, "ap").ctrl_flags == CTRL_APPEARANCE_NONE
+    assert css_test_sty(st, dom, "mb").ctrl_flags == CTRL_APPEARANCE_MENULIST_BUTTON
+    assert css_test_sty(st, dom, "rz").ctrl_flags == CTRL_RESIZE_NONE
+    // only form controls carry the flags
+    assert css_test_sty(st, dom, "d").ctrl_flags == 0u8
+    // accent-color is inherited, made opaque over white
+    assert css_test_sty(st, dom, "plain").accent_rgba == 0xFF7F7FFFu32
+    assert css_test_sty(st, dom, "acc").accent_rgba == 0u32
 }
 
 // `font: inherit` (form control resets) sets all the font longhands from the parent.

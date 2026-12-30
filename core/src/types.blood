@@ -1643,7 +1643,26 @@ pub struct ComputedStyle {
     // On an SVG element: its own declarations, "!" before the important ones. On an HTML element:
     // the inherited SVG-only properties of it and its ancestors, which an <svg> inside inherits.
     pub svg_props: str = ""
+    // Form controls: CTRL_* bits (author background / border / box-shadow, which turn the native
+    // look off like Blink LayoutTheme::IsControlStyled; `appearance`).
+    pub ctrl_flags: u8 = 0u8
+    // accent-color (inherited) as 0xRRGGBBAA, made opaque over white; 0: auto.
+    pub accent_rgba: u32 = 0u32
+    // A <fieldset> box with a rendered <legend> (set by layout, Blink FieldsetPainter): its
+    // border and background start legend_off pt below the box top (the top border is centred on
+    // the legend), and the top border has a gap from legend_x0 to legend_x1 (pt from the left).
+    pub legend_off: f32 = 0.0f32
+    pub legend_x0: f32 = 0.0f32
+    pub legend_x1: f32 = 0.0f32
 }
+
+// ComputedStyle.ctrl_flags bits
+pub const CTRL_AUTHOR_BG: u8 = 1u8
+pub const CTRL_AUTHOR_BORDER: u8 = 2u8
+pub const CTRL_AUTHOR_SHADOW: u8 = 4u8
+pub const CTRL_APPEARANCE_NONE: u8 = 8u8
+pub const CTRL_APPEARANCE_MENULIST_BUTTON: u8 = 16u8
+pub const CTRL_RESIZE_NONE: u8 = 32u8
 
 // text-underline-offset: auto
 pub const UNDERLINE_OFFSET_AUTO: i16 = -32768i16
@@ -2233,6 +2252,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.background_repeat != b.background_repeat
         || !len_eq(a.vertical_align_offset, b.vertical_align_offset)
         || a.margin_top_quirk != b.margin_top_quirk || a.transform_3d != b.transform_3d
+        || a.ctrl_flags != b.ctrl_flags || a.accent_rgba != b.accent_rgba
+        || a.legend_off != b.legend_off || a.legend_x0 != b.legend_x0 || a.legend_x1 != b.legend_x1
     {
         return false
     }
@@ -2336,6 +2357,7 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     h = fnv_mix_u64(h, s.grid_template_columns.len())
     h = fnv_mix_str(h, s.page_name)
     h = fnv_mix_str(h, s.svg_props)
+    h = fnv_mix_u64(h, s.ctrl_flags.to_u64() | (s.accent_rgba.to_u64() << 8))
     h
 }
 
@@ -2532,6 +2554,8 @@ pub struct FontMetrics {
     pub stem_v: i16
     pub underline_position: i16 = -100i16
     pub underline_thickness: i16 = 50i16
+    // OS/2 xAvgCharWidth (0: none), the average width form controls size by (Blink AvgCharWidth)
+    pub avg_char_width: i16 = 0i16
 }
 
 pub fn FontMetrics.default_sans() -> FontMetrics {

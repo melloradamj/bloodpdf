@@ -1431,11 +1431,13 @@ pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfEr
     let weight_class: u16 = if (mac_style & 1u16) != 0 { 700 } else { 400 }
     let os2_italic = (mac_style & 2u16) != 0
     let stem_v: i16 = if (mac_style & 1u16) != 0 { 130 } else { 80 }
+    let avg_char_raw: i16 = 0i16
     if font_find_table(tv, font_tag(79, 83, 47, 50)) is .Some(os2) { // OS/2
         let oo = os2.offset.to_u64()
         let ol = os2.length.to_u64()
         if ol >= 78 && oo + ol <= b.len() {
             let os2_ver = font_u16_be(b, oo)
+            avg_char_raw = font_i16_be(b, oo + 2)
             let wc = font_u16_be(b, oo + 4)
             if wc >= 100 && wc <= 1000 {
                 weight_class = wc
@@ -1563,6 +1565,7 @@ pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfEr
         stem_v
         underline_position: ul_pos_1000
         underline_thickness: ul_thick_1000
+        avg_char_width: if avg_char_raw > 0i16 { font_scale_1000(avg_char_raw, units_per_em) } else { 0i16 }
     }
 
     let ttf = ParsedTrueType {
@@ -3662,6 +3665,23 @@ pub fn FontRegistry.normal_line_height_pt(reg: FontRegistry, font_id: u32, font_
         let raw = ((m.ascent.to_f64() - m.descent.to_f64() + m.line_gap.to_f64()) / 1000.0) * font_size
         std.f64.max(raw, font_size * 1.2)
     }
+}
+
+// Blink SimpleFontData::AvgCharWidth in CSS px: the OS/2 xAvgCharWidth at this size (0: none).
+pub fn FontRegistry.avg_char_width_px(reg: FontRegistry, font_id: u32, font_size: f64) -> f64 {
+    if !reg.is_truetype(font_id) {
+        return 0.0
+    }
+    let m = reg.metrics(font_id)
+    m.avg_char_width.to_f64() / 1000.0 * font_blink_effective_size(font_size) * (96.0 / 72.0)
+}
+
+// Blink SimpleFontData::MaxCharWidth in CSS px: the font's bounding box width (Skia fXMax - fXMin),
+// rounded.
+pub fn FontRegistry.max_char_width_px(reg: FontRegistry, font_id: u32, font_size: f64) -> f64 {
+    let m = reg.metrics(font_id)
+    let w = (m.bbox_max_x.to_f64() - m.bbox_min_x.to_f64()) / 1000.0 * font_blink_effective_size(font_size) * (96.0 / 72.0)
+    std.f64.floor(w + 0.5)
 }
 
 pub fn FontRegistry.underline_position_pt(reg: FontRegistry, font_id: u32, font_size: f64) -> f64 {

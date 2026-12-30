@@ -5836,8 +5836,9 @@ test "layout: a fieldset or button whose borders the page removes draws none" {
     assert lt_approx(c.x, f.x, 0.01) && lt_approx(c.y, f.y, 0.01)
     assert lt_approx(f.h, c.h, 0.01)
     let b = lt_must_id(lo, "b")
-    // (a block-level button is as wide as its text, centred in it; 0.05pt width rounding slack)
-    assert lt_approx(lt_run_with(lo, "btn").x, b.rect.x, 0.03)
+    // (a block-level button is as wide as its text, centred in it; 0.05pt width rounding slack,
+    // and its max-content is rounded up to a LayoutUnit)
+    assert lt_approx(lt_run_with(lo, "btn").x, b.rect.x, 0.04)
     let page = lt_paint_single_page(html, 400.0, 400.0)
     assert lt_count_fill_color(page, Color.rgb(148u8, 163u8, 184u8)) == 0u32
 }
@@ -6664,3 +6665,85 @@ test "form controls: flexed and stretched controls fill the box their container 
     let g = lt_must_id(lo, "g")
     assert lt_approx(g.rect.w, 200.0, 0.01) && lt_approx(g.rect.h, 40.0, 0.01)
 }
+
+test "layout a word fits on the line without its kerning with the space after it when the space would show" {
+    // SpKern: "VV" 1000 units, space 250, "AA" 1200 with kern('A', space) = -50. At 12pt
+    // "VV AA" is 28.8pt with that kerning but 29.4pt without it. Where the trailing space would
+    // show (its style has a background, border, box-shadow or text decoration) Blink removes it
+    // and shapes the line's end again, so "AA" does not fit a 29pt line (#d, #u); an invisible
+    // trailing space hangs and the kerning stays (#e)
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: SpKern; font-size: 12pt; }
+      #d { width: 29pt; background: #eee; }
+      #u { width: 29pt; text-decoration: underline; }
+      #e { width: 29pt; }
+    </style></head><body><div id="d">VV AA VV</div><div id="u">VV AA VV</div><div id="e">VV AA VV</div></body></html>
+    """
+    let lo = lt_layout_with_font(html, "SpKern", lt_build_space_kern_ttf())
+    let d = lt_line_glyphs(lo, "d")
+    assert d.len() == 2u64
+    assert d[0] == 2u64 && d[1] == 5u64
+    let u = lt_line_glyphs(lo, "u")
+    assert u.len() == 2u64
+    assert u[0] == 2u64 && u[1] == 5u64
+    let e = lt_line_glyphs(lo, "e")
+    assert e.len() == 2u64
+    assert e[0] == 5u64 && e[1] == 2u64
+}
+
+test "layout a forced break after a space that overflows ends that line" {
+    // "VV" fills the 12pt box exactly; the space after it hangs and the <br> after the space ends
+    // the same line (Blink), not a second, empty one
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: SpKern; font-size: 12pt; line-height: 10pt; }
+      #d { width: 12pt; }
+    </style></head><body><div id="d">VV <br>VV</div></body></html>
+    """
+    let lo = lt_layout_with_font(html, "SpKern", lt_build_space_kern_ttf())
+    assert lt_line_glyphs(lo, "d").len() == 2u64
+    assert lt_approx(lt_must_id(lo, "d").rect.h, 20.0, 0.01)
+}
+
+test "layout word-break break-all keeps punctuation that forbids a break before or after it" {
+    // Chrome breaks "https://example.com/a" before the "m" of "com", not before the "/"
+    // (no break before '/', '.', ',' or ')', nor after '(' or '$': UAX #14 with letters as ideographs)
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica; font-size: 10pt; }
+      div { word-break: break-all; width: 31pt; }
+    </style></head><body><div id="d">https://example.com/a/very/long/path(x),$1,234.56</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let lines = lt_line_texts(lt_must_id(lo, "d"), lo)
+    assert lines.len() > 3u64
+    for i in 1..lines.len() {
+        let l = lines[i]
+        assert !l.starts_with("/") && !l.starts_with(".") && !l.starts_with(",") && !l.starts_with(")") && !l.starts_with(":")
+    }
+    for i in 0..(lines.len() - 1u64) {
+        let l = lines[i]
+        assert !l.ends_with("(") && !l.ends_with("$")
+    }
+}
+
+test "layout min-content and max-content widths are rounded up to a LayoutUnit like Blink" {
+    // Upem2048 at 10pt advances by 13.328125px per em (FreeType's 26.6 size): "VVVVV" is
+    // 2.5 em = 33.3203125px, which Blink keeps as 33.328125px (2133/64): a table cell sized by
+    // its max-content (#m) or by its min-content (#c) is that wide
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Upem2048; font-size: 10pt; }
+      table { border-spacing: 0; } td { padding: 0; }
+    </style></head><body>
+    <table><tr><td id="m">VVVVV</td></tr></table>
+    <table><tr><td id="c" style="width: 1px">VVVVV VV</td></tr></table></body></html>
+    """
+    let lo = lt_layout_with_font(html, "Upem2048", font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8))
+    assert lt_approx(lt_must_id(lo, "m").rect.w, 2133.0 * 0.75 / 64.0, 0.0005)
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 2133.0 * 0.75 / 64.0, 0.0005)
+}
+
+
+

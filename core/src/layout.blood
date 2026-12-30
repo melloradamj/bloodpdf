@@ -2059,6 +2059,25 @@ priv fn layout_hyphen_breaks_after(text: str, start: u64, i: u64) -> bool {
     !(nxt >= 0x80u8 && layout_utf8_next(text, i + 1u64).0 == 0x2060u32)
 }
 
+// A text width rounded up to a LayoutUnit (1/64 CSS px), as Blink keeps an inline item's
+// min-content and max-content contributions (ShapeResult::SnappedWidth): a table column or a
+// shrink-to-fit box sized by them is that much wider than the text's exact advance.
+priv fn lu_ceil_pt(w: f64) -> f64 {
+    std.f64.ceil(w * (256.0 / 3.0) - 1.0e-6) * (3.0 / 256.0)
+}
+
+// The last character of `text` (0 for an empty string).
+priv fn layout_last_cp(text: str) -> u32 {
+    let i = text.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if (text.byte(i) & 0xC0u8) != 0x80u8 {
+            return layout_utf8_next(text, i).0
+        }
+    }
+    0u32
+}
+
 priv fn measure_text_intrinsic(
     fonts: FontRegistry,
     text_raw: str,
@@ -2072,14 +2091,14 @@ priv fn measure_text_intrinsic(
     }
     let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style)
     if s.white_space == WhiteSpace.Nowrap {
-        let w = measure_text_with_fallback(fonts, font_id, s, collapsed)
+        let w = lu_ceil_pt(measure_text_with_fallback(fonts, font_id, s, collapsed))
         return IntrinsicWidths { min_w: w, max_w: w }
     }
     if s.white_space == WhiteSpace.Pre {
         let lines = collapsed.split("\n")
         let max_line = 0.0
         for i in 0..lines.len() {
-            let lw = measure_text_with_fallback(fonts, font_id, s, lines[i])
+            let lw = lu_ceil_pt(measure_text_with_fallback(fonts, font_id, s, lines[i]))
             max_line = std.f64.max(max_line, lw)
         }
         return IntrinsicWidths { min_w: max_line, max_w: max_line }
@@ -2098,13 +2117,24 @@ priv fn measure_text_intrinsic(
     let lines = collapsed.split("\n")
     for li in 0..lines.len() {
         let line = lines[li]
-        let lw = measure_text_with_fallback(fonts, font_id, s, line)
+        let lw = lu_ceil_pt(measure_text_with_fallback(fonts, font_id, s, line))
         max_line = std.f64.max(max_line, lw)
+        // Blink measures a word's min-content between its LayoutUnit-snapped (rounded up) start
+        // and end positions in the text item, so the word's place on the line counts too
         let words = line.split(" ")
+        let space_w = if words.len() > 1u64 { measure_text_with_fallback(fonts, font_id, s, " ") } else { 0.0 }
+        let word_pos = 0.0
         for wi in 0..words.len() {
             let word = words[wi]
             let wn = word.len()
+            if wi > 0u64 {
+                word_pos = word_pos + space_w
+                if wn > 0u64 {
+                    word_pos = word_pos + fonts.measure_kerning(font_id, 32u32, layout_utf8_next(word, 0u64).0, s.font_size)
+                }
+            }
             if wn == 0u64 { continue }
+            let word_w = measure_text_with_fallback(fonts, font_id, s, word)
             // Segments end at a soft hyphen (drawn as "-" when the line breaks there) or just
             // after a hyphen the line breaker may break after (see layout_hyphen_breaks_after).
             let seg_s: u64 = 0
@@ -2131,12 +2161,20 @@ priv fn measure_text_intrinsic(
                     let pts: Vec<u64> = if hyph_on && !at_shy { hyph.points(hyph_id, word[seg_s..seg_e], hyph_limits) } else { [] }
                     let piece_s = seg_s
                     for p in pts {
-                        max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, word[piece_s..(seg_s + p)]) + hyph_w)
+                        let x0 = word_pos + (if piece_s > 0u64 { measure_text_with_fallback(fonts, font_id, s, word[0..piece_s]) } else { 0.0 })
+                        let pw = measure_text_with_fallback(fonts, font_id, s, word[piece_s..(seg_s + p)]) + hyph_w
+                        max_word = std.f64.max(max_word, lu_ceil_pt(x0 + pw) - lu_ceil_pt(x0))
                         piece_s = seg_s + p
                     }
-                    max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, word[piece_s..seg_e]) + add_h)
+                    let x0 = word_pos + (if piece_s > 0u64 { measure_text_with_fallback(fonts, font_id, s, word[0..piece_s]) } else { 0.0 })
+                    let pw = if piece_s == 0u64 && seg_e == wn { word_w } else { measure_text_with_fallback(fonts, font_id, s, word[piece_s..seg_e]) }
+                    max_word = std.f64.max(max_word, lu_ceil_pt(x0 + pw + add_h) - lu_ceil_pt(x0))
                 }
                 seg_s = if at_shy { seg_e + 2u64 } else { seg_e }
+            }
+            word_pos = word_pos + word_w
+            if wi + 1u64 < words.len() {
+                word_pos = word_pos + fonts.measure_kerning(font_id, layout_last_cp(word), 32u32, s.font_size)
             }
         }
     }
@@ -4843,6 +4881,54 @@ priv fn inline_atoms_tail_text(atoms: [InlineAtom]) -> str {
     ""
 }
 
+// Would the space atom after atom `i` show at a line's end? Its style paints under it: a
+// background, border or box-shadow (Blink: HasBoxDecorationBackground), or a text decoration.
+// Blink then removes such a trailing space (and shapes the line end again) where it lets an
+// invisible one hang (measured in Chrome 159 with PT Serif's kerned "— ").
+priv fn trailing_space_shows(state: LayoutState, atoms: [InlineAtom], i: u64) -> bool {
+    if i + 1u64 >= atoms.len() {
+        return false
+    }
+    let sp = atoms[i + 1u64]
+    if !(sp.kind is InlineAtomKind.Space { .. }) {
+        return false
+    }
+    if sp.props.text_underline || sp.props.text_overline || sp.props.text_line_through {
+        return true
+    }
+    let sid = sp.src_sid.to_u64()
+    if sid >= state.styled.pool.styles.len() {
+        return false
+    }
+    let st = state.styled.pool.styles[sid]
+    st.background_color.a > 0
+        || st.background_gradient.is_some()
+        || st.background_radial_gradient.is_some()
+        || st.background_conic_gradient.is_some()
+        || !st.background_image_url.is_empty()
+        || !st.bg_more_images.is_empty()
+        || !st.box_shadows.is_empty()
+        || st.border_top.style != BorderStyle.None
+        || st.border_right.style != BorderStyle.None
+        || st.border_bottom.style != BorderStyle.None
+        || st.border_left.style != BorderStyle.None
+}
+
+// The kerning of Word atom `i`'s last letter with the space atom after it, which
+// kern_atoms_across_spaces added to the word's width (0 when it added none).
+priv fn word_trailing_space_kern(fonts: FontRegistry, atoms: [InlineAtom], i: u64) -> f64 {
+    if i + 1u64 >= atoms.len() {
+        return 0.0
+    }
+    let InlineAtomKind.Word { text } = atoms[i].kind else { return 0.0 }
+    let InlineAtomKind.Space { text: sp, .. } = atoms[i + 1u64].kind else { return 0.0 }
+    if sp.is_empty() || sp.byte(0u64) != 32u8 || atoms[i + 1u64].font_id != atoms[i].font_id || atoms[i + 1u64].props.font_size != atoms[i].props.font_size {
+        return 0.0
+    }
+    let last_cp = layout_last_cp(text)
+    if last_cp == 0u32 { 0.0 } else { fonts.measure_kerning(atoms[i].font_id, last_cp, 32u32, atoms[i].props.font_size) }
+}
+
 // Chrome shapes a text node's words and spaces as one HarfBuzz run, so pair kerning with a space
 // applies: kern(last letter, space) widens the word (Blink keeps that advance when the space ends
 // the line) and kern(space, first letter) widens the space. Words and spaces are measured apart
@@ -5768,11 +5854,57 @@ priv fn hyph_split_atom(
     .Some((move left_atom, move hy_atom, move right_atom))
 }
 
+// Where `word-break: break-all` may not break, measured in Chrome 159: letters and digits act as
+// ideographs (CSS Text 3 §5.2: AL, NU as ID, with Blink's kBreakAllLineBreakClassTable adding
+// breaks before and after a hyphen-minus, '+', '—' and symbols such as & _ # * @), but no break
+// comes before closing punctuation (CL, CP), '!' '?' (EX), ', . : ;' (IS), '/' (SY), '%' '°' '¢'
+// '‰' (PO), '…' (IN), U+2010 and '–' (BA), quotes (QU) or glue (GL), and none after opening
+// punctuation (OP), currency signs and '№' (PR, but not '+'), quotes or glue.
+priv fn break_all_no_break_before(cp: u32) -> bool {
+    cp == 41u32 || cp == 93u32 || cp == 125u32 // ) ] }
+        || cp == 33u32 || cp == 63u32 // ! ?
+        || cp == 44u32 || cp == 46u32 || cp == 58u32 || cp == 59u32 // , . : ;
+        || cp == 47u32 // /
+        || cp == 37u32 || cp == 0xB0u32 || cp == 0xA2u32 || cp == 0x2030u32 // % ° ¢ ‰
+        || cp == 0x2026u32 || cp == 0x2025u32 // … ‥
+        || cp == 0x2010u32 || cp == 0x2013u32 // ‐ –
+        || break_all_is_quote(cp) || break_all_is_glue(cp)
+}
+
+priv fn break_all_no_break_after(cp: u32) -> bool {
+    cp == 40u32 || cp == 91u32 || cp == 123u32 || cp == 0xBFu32 || cp == 0xA1u32 // ( [ { ¿ ¡
+        || cp == 0x201Au32 || cp == 0x201Eu32 // ‚ „
+        || cp == 36u32 || cp == 92u32 || cp == 0xA3u32 || cp == 0xA5u32 || cp == 0x20ACu32 || cp == 0x2116u32 // $ \ £ ¥ € №
+        || cp == 0x20B9u32 || cp == 0x20BDu32 // ₹ ₽
+        || break_all_is_quote(cp) || break_all_is_glue(cp)
+}
+
+priv fn break_all_is_quote(cp: u32) -> bool {
+    cp == 34u32 || cp == 39u32 || cp == 0xABu32 || cp == 0xBBu32 // " ' « »
+        || cp == 0x2018u32 || cp == 0x2019u32 || cp == 0x201Bu32 || cp == 0x201Cu32 || cp == 0x201Du32 || cp == 0x201Fu32
+        || cp == 0x2039u32 || cp == 0x203Au32 // ‹ ›
+}
+
+priv fn break_all_is_glue(cp: u32) -> bool {
+    cp == 0xA0u32 || cp == 0x2011u32 || cp == 0x202Fu32 || cp == 0x2007u32 || cp == 0x2060u32 || cp == 0xFEFFu32
+}
+
+// May word-break: break-all break `text` before its character `k` (byte offsets of the characters in `offs`)?
+priv fn break_all_ok_at(text: str, offs: [u64], k: u64) -> bool {
+    let prev = layout_utf8_next(text, offs[k - 1u64]).0
+    let next = layout_utf8_next(text, offs[k]).0
+    !break_all_no_break_before(next) && !break_all_no_break_after(prev)
+}
+
+// Splits a word so its first part fits in `avail_w`: at any character (overflow-wrap), or with
+// `break_all`, only where word-break: break-all lets a line break (not next to punctuation that
+// forbids it, break_all_no_break_before / _after).
 priv fn split_word_atom_at_width(
     mut fonts: FontRegistry,
     atom: InlineAtom,
     avail_w: f64,
     force_one_char: bool,
+    break_all: bool,
 ) -> Option<(InlineAtom, InlineAtom)> {
     let InlineAtomKind.Word { text } = atom.kind else {
         return .None
@@ -5812,6 +5944,18 @@ priv fn split_word_atom_at_width(
             }
         }
         split_k = lo
+    }
+    if break_all {
+        // back to the last place a break is allowed; at a line start, past the first one when none fits
+        while split_k > 0u64 && split_k < n_cps && !break_all_ok_at(text, cp_offsets.view_of(), split_k) {
+            split_k = split_k - 1u64
+        }
+        if split_k == 0u64 && force_one_char {
+            split_k = 1u64
+            while split_k < n_cps && !break_all_ok_at(text, cp_offsets.view_of(), split_k) {
+                split_k = split_k + 1u64
+            }
+        }
     }
 
     if split_k == 0u64 {
@@ -6771,7 +6915,16 @@ priv fn layout_inline_atoms_floats_ex(
             let is_break_all = a.props.word_break_all || bs_word_break_all
             let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap
 
-            if can_wrap_here && !text_line_fits(cur_w + item_w, line_limit) {
+            // A word that would end the line at the space after it: when that space would show
+            // (its style paints a background, border, box-shadow or text decoration), Blink removes
+            // it and shapes the line's end again, so the word must fit without its kerning with
+            // the space (in `width`: kern_atoms_across_spaces); otherwise the space just hangs
+            let fit_w = if from_rem || !trailing_space_shows(state, src_atoms.view_of(), src_pos) {
+                item_w
+            } else {
+                item_w - word_trailing_space_kern(fonts, src_atoms.view_of(), src_pos)
+            }
+            if can_wrap_here && !text_line_fits(cur_w + fit_w, line_limit) {
                 if cur_len > line_start
                     && (a.kind is InlineAtomKind.Space { collapsible, .. }
                         && (collapsible || a.props.white_space == WhiteSpace.PreWrap))
@@ -6781,12 +6934,23 @@ priv fn layout_inline_atoms_floats_ex(
                     } else {
                         pending_rem = .None
                     }
+                    // A forced break after the overflowing (hanging) spaces ends this line, not
+                    // the next one (Blink keeps it on the line after its trailing spaces)
+                    let nb = src_pos
+                    while nb < n && (src_atoms[nb].kind is InlineAtomKind.Space { collapsible: true, .. }) {
+                        nb = nb + 1u64
+                    }
+                    if nb < n && (src_atoms[nb].kind is InlineAtomKind.HardBreak) {
+                        hard_brk = true
+                        hard_brk_lh = std.f64.max(hard_brk_lh, src_atoms[nb].line_height)
+                        src_pos = nb + 1u64
+                    }
                     break
                 }
                 // word-break: break-all splits immediately on the current line before rewinding
                 if is_break_all && (a.kind is InlineAtomKind.Word { .. }) {
                     let rem_w = line_limit - cur_w - boundary_kern
-                    if split_word_atom_at_width(mut fonts, a, rem_w, cur_len == line_start) is .Some(pair) {
+                    if split_word_atom_at_width(mut fonts, a, rem_w, cur_len == line_start, true) is .Some(pair) {
                         let (left_atom, right_atom) = move pair
                         atoms.push(move left_atom)
                         if !from_rem {
@@ -6850,7 +7014,7 @@ priv fn layout_inline_atoms_floats_ex(
                 if is_break_word {
                     if a.kind is InlineAtomKind.Word { .. } {
                         let rem_w = line_limit - cur_w - boundary_kern
-                        if split_word_atom_at_width(mut fonts, a, rem_w, cur_len == line_start) is .Some(pair) {
+                        if split_word_atom_at_width(mut fonts, a, rem_w, cur_len == line_start, false) is .Some(pair) {
                             let (left_atom, right_atom) = move pair
                             atoms.push(move left_atom)
                             if !from_rem {

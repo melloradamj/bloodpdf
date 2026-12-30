@@ -9056,6 +9056,18 @@ priv fn finish_block_child(
     let last_e = state.edges.edges[f.children_boxes[last_idx].edges_id.to_u64()]
     let mt = last_e.margin.top
     let mb = last_e.margin.bottom
+    // Quirks mode: the UA's quirky margins that collapse into the start of the body or a table
+    // cell are dropped (Blink NGMarginStrut is_quirky_container_start), also those of a
+    // descendant whose margin collapses through, e.g. the <p> in body > ul > li > p.
+    if state.dom.quirks && !f.has_prev_block && block_is_quirky_container(state, f.node_id) {
+        let (all_mt, kept_mt) = quirky_collapsed_margin_top(state, cid, f.setup.flow_w, 0u32)
+        if std.f64.abs(all_mt - mt) < 0.01 && std.f64.abs(kept_mt - mt) >= 0.01 {
+            mt = kept_mt
+            let ne = last_e.margin
+            ne.top = kept_mt
+            box_set_margin(mut f.children_boxes[last_idx], ne, mut state.edges)
+        }
+    }
     let ml = last_e.margin.left
     let child_is_self_collapsing = f.children_boxes[last_idx].rect.h <= 0.0001
         && last_e.padding.top == 0.0
@@ -9670,6 +9682,59 @@ priv fn first_inflow_collapsed_margin_top(state: LayoutState, start_id: u32, cb_
         return collapse_margins(mt, first_inflow_collapsed_margin_top(state, state.dom.first_child(cid), cb_w, depth + 1u32))
     }
     0.0
+}
+
+// Blink's quirky containers (BlockNode::IsQuirkyContainer): the body and table cells of a
+// quirks-mode document.
+priv fn block_is_quirky_container(state: LayoutState, node_id: u32) -> bool {
+    if node_id == DOM_NONE || node_id.to_u64() >= state.dom.nodes.len() {
+        return false
+    }
+    let tag = state.dom.node_tag(node_id)
+    tag == "body" || tag == "td" || tag == "th"
+}
+
+// The top margin block `cid` carries up through margin collapsing (as
+// first_inflow_collapsed_margin_top: through its first in-flow block children while no border,
+// padding or new formatting context is between), and the same without the quirky UA margins
+// (ComputedStyle.margin_top_quirk), which a quirky container drops.
+priv fn quirky_collapsed_margin_top(state: LayoutState, cid: u32, cb_w: f64, depth: u32) -> (f64, f64) {
+    let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+    let mt = if cs.margin_top.is_auto() { 0.0 } else { cs.margin_top.resolve(cb_w) }
+    let kept = if cs.margin_top_quirk { 0.0 } else { mt }
+    let pad = resolve_padding(cs, cb_w)
+    let bdr = resolve_border(cs)
+    let flows_through = cs.display == Display.Block || (cs.display == Display.ListItem && !cs.list_style_inside)
+    if !flows_through || cs.overflow != Overflow.Visible || pad.top > 0.0 || bdr.top > 0.0 || depth >= 8u32 {
+        return (mt, kept)
+    }
+    // the first in-flow child: skip white space, floats and out-of-flow boxes
+    let ch = state.dom.first_child(cid)
+    while ch != DOM_NONE {
+        let n = state.dom.nodes[ch.to_u64()]
+        if n.kind == NodeKind.Text {
+            if !is_ascii_whitespace_only(state.dom.node_text(ch)) {
+                return (mt, kept)
+            }
+            ch = state.dom.next_sibling(ch)
+            continue
+        }
+        if n.kind != NodeKind.Element || is_skipped_tag(state.dom.node_tag(ch)) {
+            ch = state.dom.next_sibling(ch)
+            continue
+        }
+        let chs = state.styled.pool.styles[state.styled.node_style_id(ch).to_u64()]
+        if chs.display == Display.None || chs.position == Position.Absolute || chs.position == Position.Fixed || chs.float != FloatKind.None {
+            ch = state.dom.next_sibling(ch)
+            continue
+        }
+        if is_inline_level_display(chs.display) {
+            return (mt, kept)
+        }
+        let (c_all, c_kept) = quirky_collapsed_margin_top(state, ch, cb_w, depth + 1u32)
+        return (collapse_margins(mt, c_all), collapse_margins(kept, c_kept))
+    }
+    (mt, kept)
 }
 
 // CSS 2.1 §9.5.2: the y the border edge of a block with `clear` must reach

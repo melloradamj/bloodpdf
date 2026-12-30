@@ -5229,3 +5229,38 @@ test "layout an empty list item is one marker line tall like Chrome" {
     assert lt_approx(lt_must_id(lo, "ne").rect.h, 0.0, 0.01)
     assert lt_approx(lt_must_id(lo, "nb").rect.y, lt_must_id(lo, "na").rect.y + line_h, 0.01)
 }
+
+// Chrome in quirks mode drops the UA's quirky margins (p, h1-h6, ul, ol, ... `__qem` in html.css)
+// that collapse into the start of the body or a table cell, also those of descendants whose
+// margins collapse through (body > div > ul > li > p): the text is at the top. A margin the page
+// sets stays, and a doctype keeps them all.
+test "layout quirks mode drops quirky UA margins collapsing into the body or a cell start like Chrome" {
+    let html = """
+    <html><head><style>body { margin: 0; font-size: 16px; } table { border-spacing: 0; } td { padding: 0; }</style></head><body>
+      <div id="d"><ul><li><p id="p">text</p></li></ul></div>
+      <p id="after">after</p>
+    </body></html>
+    """
+    let q = lt_run_layout_quirks(html, 400.0, 800.0)
+    let s = lt_run_layout(html, 400.0, 800.0)
+    assert lt_approx(lt_must_id(q, "p").rect.y, 0.0, 0.01)
+    assert lt_approx(lt_must_id(q, "d").rect.y, 0.0, 0.01)
+    assert lt_approx(lt_must_id(s, "p").rect.y, 12.0, 0.01)
+    // the margins after the first text are not at the body start: they stay (16px = 12pt gap)
+    let qp = lt_must_id(q, "p").rect
+    let qd = lt_must_id(q, "d").rect
+    assert lt_approx(lt_must_id(q, "after").rect.y, qd.y + qd.h + 12.0, 0.01)
+    assert qp.h > 10.0
+
+    let html2 = """
+    <html><head><style>body { margin: 0; font-size: 16px; } table { border-spacing: 0; } td { padding: 0; }</style></head><body>
+      <div><h2 id="h" style="margin-top: 20px">author margin</h2></div>
+      <table><tr><td id="c"><div><p id="cp">cell</p></div></td></tr></table>
+    </body></html>
+    """
+    let q2 = lt_run_layout_quirks(html2, 400.0, 800.0)
+    let s2 = lt_run_layout(html2, 400.0, 800.0)
+    assert lt_approx(lt_must_id(q2, "h").rect.y, 15.0, 0.01)
+    assert lt_approx(lt_must_id(q2, "cp").rect.y, lt_must_id(q2, "c").rect.y, 0.01)
+    assert lt_approx(lt_must_id(s2, "cp").rect.y, lt_must_id(s2, "c").rect.y + 12.0, 0.01)
+}

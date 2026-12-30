@@ -2115,10 +2115,31 @@ priv struct CssNodePropStore {
     starts: Vec<u32>
     lens: Vec<u32>
     kv: Vec<str>
+    // The custom properties @property registers, by name (the last registration wins)
+    reg_idx: Map<str, u32>
+    reg: Vec<PropertyRule>
 }
 
 priv fn CssNodePropStore.new() -> CssNodePropStore {
-    CssNodePropStore { idx: Map.new(), starts: [], lens: [], kv: [] }
+    CssNodePropStore { idx: Map.new(), starts: [], lens: [], kv: [], reg_idx: Map.new(), reg: [] }
+}
+
+priv fn CssNodePropStore.register(mut st: CssNodePropStore, props: [PropertyRule]) {
+    for pr in props {
+        st.reg_idx.insert(pr.name.clone(), st.reg.len().to_u32())
+        st.reg.push(pr.clone())
+    }
+}
+
+// The registration of a custom property, if @property registered it.
+priv fn CssNodePropStore.registered(st: CssNodePropStore, name: str) -> Option<PropertyRule> {
+    if st.reg.is_empty() {
+        return .None
+    }
+    if st.reg_idx.lookup(name) is .Some(i) {
+        return .Some(st.reg[i.to_u64()].clone())
+    }
+    .None
 }
 
 priv fn CssNodePropStore.set(mut st: CssNodePropStore, node_id: u32, pairs: [str]) {
@@ -2177,17 +2198,30 @@ priv fn CssNodePropStore.get_own(st: CssNodePropStore, node_id: u32, name: str) 
 }
 
 // Fast ancestor-chain var() resolution without cloning custom_props per DOM node
+// A registered custom property (@property) that does not inherit is looked up on the element only,
+// and one no element sets takes its initial value; an invalid value (a cycle, `initial`) is the
+// initial value, or the parent's for one that inherits.
 priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str) -> Option<str> {
+    let reg = node_props.registered(name)
+    let initial: Option<str> = if reg is .Some(r) { if r.has_initial { .Some(r.initial.clone()) } else { .None } } else { .None }
+    let inherits = if reg is .Some(r) { r.inherits } else { true }
     if node_props.starts.is_empty() {
-        return .None
+        return initial
     }
     let cur = node_id
     while cur != DOM_NONE {
         if node_props.get_own(cur, name) is .Some(s) {
-            if s == "__css_invalid_var__" {
+            if s != "__css_invalid_var__" {
+                return .Some(s)
+            }
+            if reg is .None {
                 return .None
             }
-            return .Some(s)
+            if !inherits {
+                return initial
+            }
+        } else if !inherits {
+            return initial
         }
         let idx = cur.to_u64()
         if idx < nodes.len() {
@@ -2196,7 +2230,7 @@ priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssN
             cur = DOM_NONE
         }
     }
-    .None
+    initial
 }
 
 priv fn css_resolve_var_core(
@@ -3393,10 +3427,198 @@ priv fn css_combine_nested_selector(parent_sel: str, child_sel: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+// What the style sheet parser collects besides rules: @property registrations and @container
+// conditions, and the @container condition the rules being read sit in (0: none).
+priv struct CssParseExtra {
+    properties: Vec<PropertyRule>
+    containers: Vec<ContainerCond>
+    cur_container: u32
+}
+
+// An @property rule (CSS Properties and Values API 1 §3). It is invalid, and ignored, without a
+// syntax and an inherits descriptor, or without an initial value that matches the syntax and is
+// computationally independent (no em, vw, ...) unless the syntax is "*".
+priv fn css_parse_property_rule(prelude: str, body: str) -> Option<PropertyRule> {
+    let name = prelude.trim()
+    if !name.starts_with("--") || name.len() < 3 {
+        return .None
+    }
+    let syntax_opt: Option<str> = .None
+    let inherits_opt: Option<bool> = .None
+    let initial_opt: Option<str> = .None
+    for d in parse_inline_declarations(body) {
+        if d.property == "syntax" {
+            let v = d.value.trim()
+            let n = v.len()
+            // The syntax is a string.
+            if n >= 2 && (v.byte(0) == '"' || v.byte(0) == '\'') && v.byte(n - 1) == v.byte(0) {
+                syntax_opt = .Some(css_slice(v, 1, n - 1).trim())
+            } else {
+                return .None
+            }
+        } else if d.property == "inherits" {
+            let v = std.text.ascii_lower_str(d.value.trim())
+            if v == "true" {
+                inherits_opt = .Some(true)
+            } else if v == "false" {
+                inherits_opt = .Some(false)
+            } else {
+                return .None
+            }
+        } else if d.property == "initial-value" {
+            initial_opt = .Some(d.value.trim())
+        }
+    }
+    let .Some(syntax) = syntax_opt else { return .None }
+    let .Some(inherits) = inherits_opt else { return .None }
+    if syntax != "*" {
+        let .Some(init) = initial_opt else { return .None }
+        if !css_syntax_matches(syntax, init) || css_value_has_relative_unit(init) {
+            return .None
+        }
+    }
+    let has_initial = initial_opt is .Some(_)
+    .Some(PropertyRule { name: name.clone(), syntax: syntax.clone(), inherits, initial: initial_opt ?? "", has_initial })
+}
+
+// Whether a value has a length that depends on the element (em, rem, ex, ch, lh, viewport units)
+// or a var(): not allowed in an @property initial value.
+priv fn css_value_has_relative_unit(v: str) -> bool {
+    if css_has_var_call(v) { return true }
+    let lower = std.text.ascii_lower_str(v)
+    let n = lower.len()
+    let i: u64 = 0
+    while i < n {
+        let c = lower.byte(i)
+        if c == '"' || c == '\'' {
+            // Skip a string.
+            let q = c
+            i += 1
+            while i < n && lower.byte(i) != q { i += 1 }
+            i += 1
+            continue
+        }
+        if std.text.is_ascii_digit(c) || (c == '.' && i + 1 < n && std.text.is_ascii_digit(lower.byte(i + 1))) {
+            let j = i
+            while j < n && (std.text.is_ascii_digit(lower.byte(j)) || lower.byte(j) == '.') { j += 1 }
+            let k = j
+            while k < n && std.text.is_ascii_alpha(lower.byte(k)) { k += 1 }
+            let unit = css_slice(lower, j, k)
+            if !unit.is_empty() && (packed_str_has(";em;rem;ex;rex;ch;rch;ic;ric;cap;rcap;lh;rlh;", unit) || (unit.contains("v") && unit != "dpi")) {
+                return true
+            }
+            i = k
+            continue
+        }
+        if std.text.is_ascii_alpha(c) || c == '-' || c == '_' {
+            // Skip an identifier (a colour name, a function name).
+            while i < n && css_is_ident_char(lower.byte(i)) { i += 1 }
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+// Whether `value` matches a registered property's syntax (CSS Properties and Values API 1 §5):
+// alternatives split by |, each a type (<length>, ...) or an identifier, with + (a space-separated
+// list) or # (a comma-separated list). Types bloodpdf does not check (<image>, <url>,
+// <transform-function>, ...) take any value.
+priv fn css_syntax_matches(syntax: str, value: str) -> bool {
+    let syn = syntax.trim()
+    if syn == "*" {
+        return true
+    }
+    let v = value.trim()
+    if v.is_empty() {
+        return false
+    }
+    for alt in css_split_top_level(syn, '|') {
+        let a = alt.trim()
+        if a.is_empty() { continue }
+        let last = a.byte(a.len() - 1)
+        let comp = if last == '+' || last == '#' { css_slice(a, 0, a.len() - 1).trim() } else { a.clone() }
+        let parts: Vec<str> = if last == '+' {
+            css_split_ws_tokens(v)
+        } else if last == '#' {
+            css_split_top_level(v, ',')
+        } else {
+            [v.clone()]
+        }
+        let all = !parts.is_empty() && (for p in parts { if !css_syntax_component_matches(comp, p) { break false } } else { true })
+        if all {
+            return true
+        }
+    }
+    false
+}
+
+priv fn css_syntax_component_matches(comp: str, value: str) -> bool {
+    let t = value.trim()
+    if t.is_empty() {
+        return false
+    }
+    if !comp.starts_with("<") {
+        // An identifier matches itself (case-sensitively).
+        return comp == t
+    }
+    let lower = std.text.ascii_lower_str(t)
+    let math = (lower.starts_with("calc(") || lower.starts_with("min(") || lower.starts_with("max(") || lower.starts_with("clamp(")) && lower.ends_with(")")
+    let ty = std.text.ascii_lower_str(comp)
+    match packed_str_idx(";<length>;<percentage>;<length-percentage>;<number>;<integer>;<color>;<angle>;<time>;<resolution>;<custom-ident>;<string>;", ty) {
+        0 => math || (if parse_length_value(t, 12.0, 12.0, 100.0, 100.0) is .Some(l) { l.kind == LengthKind.Pt } else { false })
+        1 => math || (lower.ends_with("%") && css_parse_f64(css_slice(lower, 0, lower.len() - 1)) is .Some(_))
+        2 => math || (if parse_length_value(t, 12.0, 12.0, 100.0, 100.0) is .Some(l) { l.kind == LengthKind.Pt || l.kind == LengthKind.Percent } else { false })
+        3 => math || css_parse_f64(lower) is .Some(_)
+        4 => math || (css_parse_f64(lower) is .Some(_) && !lower.contains(".") && !lower.contains("e"))
+        5 => lower == "currentcolor" || parse_color(t) is .Some(_)
+        6 => math || css_dimension_has_unit(lower, ";deg;grad;rad;turn;")
+        7 => math || css_dimension_has_unit(lower, ";s;ms;")
+        8 => math || css_dimension_has_unit(lower, ";dpi;dpcm;dppx;x;")
+        9 => css_is_ident_token(t) && !packed_str_has(";initial;inherit;unset;revert;revert-layer;default;", lower)
+        10 => t.len() >= 2 && (t.byte(0) == '"' || t.byte(0) == '\'') && t.byte(t.len() - 1) == t.byte(0)
+        _ => true
+    }
+}
+
+// Whether `lower` is a number followed by one of the (packed) units.
+priv fn css_dimension_has_unit(lower: str, units: str) -> bool {
+    let n = lower.len()
+    let i: u64 = 0
+    if i < n && (lower.byte(i) == '+' || lower.byte(i) == '-') { i += 1 }
+    let digits = false
+    while i < n && (std.text.is_ascii_digit(lower.byte(i)) || lower.byte(i) == '.') {
+        if lower.byte(i) != '.' { digits = true }
+        i += 1
+    }
+    digits && i < n && packed_str_has(units, css_slice(lower, i, n))
+}
+
+// An @container prelude: an optional container name, then the query. The name is an identifier
+// that is not `not`, `and`, `or` or `none`.
+priv fn css_parse_container_prelude(prelude: str) -> Option<(str, str)> {
+    let p = prelude.trim()
+    if p.is_empty() {
+        return .None
+    }
+    let n = p.len()
+    let i: u64 = 0
+    while i < n && css_is_ident_char(p.byte(i)) { i += 1 }
+    let first = css_slice(p, 0, i)
+    let lower = std.text.ascii_lower_str(first)
+    if !first.is_empty() && i < n && css_is_space(p.byte(i)) && lower != "not" && lower != "none" && lower != "and" && lower != "or" && css_is_ident_token(first) {
+        let q = css_slice(p, i, n).trim()
+        if q.is_empty() { return .None }
+        return .Some((first, q))
+    }
+    .Some(("", p.clone()))
+}
+
 priv fn css_push_rules_for_selectors(
     parent_selectors: [str],
     decls: Vec<CssDeclaration>,
     layer_id: u32,
+    container: u32,
     mut rules: Vec<CssRule>,
     mut next_order: u32,
 ) {
@@ -3408,6 +3630,7 @@ priv fn css_push_rules_for_selectors(
                 declarations: decls.clone()
                 order: next_order
                 layer: layer_id
+                container
             })
             next_order += 1
         }
@@ -3427,6 +3650,7 @@ priv fn css_parse_rule_body_with_nesting(
     mut next_order: u32,
     mut layer_map: Map<str, u32>,
     mut next_layer: u32,
+    mut ext: CssParseExtra,
 ) {
     if depth > 64 {
         return
@@ -3434,7 +3658,7 @@ priv fn css_parse_rule_body_with_nesting(
     // Fast path: if no '{' in body, it's purely plain declarations
     if !decl_body.contains("{") {
         let decls = parse_inline_declarations(decl_body)
-        css_push_rules_for_selectors(parent_selectors.view_of(), decls, layer_id, mut rules, mut next_order)
+        css_push_rules_for_selectors(parent_selectors.view_of(), decls, layer_id, ext.cur_container, mut rules, mut next_order)
         return
     }
 
@@ -3503,7 +3727,7 @@ priv fn css_parse_rule_body_with_nesting(
     }
 
     let plain_decls = parse_inline_declarations(std.text.from_utf8_lossy(plain_buf.view_of()))
-    css_push_rules_for_selectors(parent_selectors.view_of(), plain_decls, layer_id, mut rules, mut next_order)
+    css_push_rules_for_selectors(parent_selectors.view_of(), plain_decls, layer_id, ext.cur_container, mut rules, mut next_order)
 
     for ni in 0..nested_raw_sels.len() {
         let child_sels = css_split_top_level(nested_raw_sels[ni], ',')
@@ -3530,6 +3754,7 @@ priv fn css_parse_rule_body_with_nesting(
                 mut next_order,
                 mut layer_map,
                 mut next_layer,
+                mut ext,
             )
         }
     }
@@ -3539,7 +3764,15 @@ priv fn css_parse_rule_body_with_nesting(
         let ap = nested_at_preludes[ai]
         let ok = (an == "@media" && css_media_matches_print_vp(ap, vw_pt, vh_pt))
             || (an == "@supports" && css_eval_supports(ap))
-        if ok {
+        let outer = ext.cur_container
+        let in_container = an == "@container" && (if css_parse_container_prelude(ap) is .Some((cname, query)) {
+            ext.containers.push(ContainerCond { name: cname, query, parent: outer })
+            ext.cur_container = ext.containers.len().to_u32()
+            true
+        } else {
+            false
+        })
+        if ok || in_container {
             css_parse_rule_body_with_nesting(
                 parent_selectors,
                 nested_at_bodies[ai].clone(),
@@ -3553,8 +3786,10 @@ priv fn css_parse_rule_body_with_nesting(
                 mut next_order,
                 mut layer_map,
                 mut next_layer,
+                mut ext,
             )
         }
+        ext.cur_container = outer
     }
 }
 
@@ -3570,6 +3805,7 @@ priv fn css_parse_block_into(
     mut next_order: u32,
     mut layer_map: Map<str, u32>,
     mut next_layer: u32,
+    mut ext: CssParseExtra,
 ) {
     if depth > 64 {
         return
@@ -3632,22 +3868,30 @@ priv fn css_parse_block_into(
             let body = css_slice(src, i + 1, close)
             i = if close < n { close + 1 } else { n }
 
-            match packed_str_idx(";@media;@supports;@layer;@page;@font-face;", at_name) {
+            match packed_str_idx(";@media;@supports;@layer;@page;@font-face;@property;@container;", at_name) {
                 0 => if css_media_matches_print_vp(prelude, vw_pt, vh_pt) {
-                    css_parse_block_into(body, layer_id, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut next_order, mut layer_map, mut next_layer)
+                    css_parse_block_into(body, layer_id, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut next_order, mut layer_map, mut next_layer, mut ext)
                 }
                 1 => if css_eval_supports(prelude) {
-                    css_parse_block_into(body, layer_id, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut next_order, mut layer_map, mut next_layer)
+                    css_parse_block_into(body, layer_id, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut next_order, mut layer_map, mut next_layer, mut ext)
                 }
                 2 => {
                     let lid = css_get_or_register_layer(mut layer_map, mut next_layer, prelude)
-                    css_parse_block_into(body, lid, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut next_order, mut layer_map, mut next_layer)
+                    css_parse_block_into(body, lid, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut next_order, mut layer_map, mut next_layer, mut ext)
                 }
                 3 => {
                     let root_props = css_collect_root_custom_props(rules)
                     page_rules.push(css_parse_page_rule_ex(prelude, body, root_props, 12.0, vw_pt, vh_pt))
                 }
                 4 => if css_parse_font_face(body) is .Some(ff) { font_faces.push(ff) }
+                5 => if css_parse_property_rule(prelude, body) is .Some(pr) { ext.properties.push(pr) }
+                6 => if css_parse_container_prelude(prelude) is .Some((cname, query)) {
+                    let outer = ext.cur_container
+                    ext.containers.push(ContainerCond { name: cname, query, parent: outer })
+                    ext.cur_container = ext.containers.len().to_u32()
+                    css_parse_block_into(body, layer_id, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut next_order, mut layer_map, mut next_layer, mut ext)
+                    ext.cur_container = outer
+                }
                 _ => {}
             }
             continue
@@ -3707,6 +3951,7 @@ priv fn css_parse_block_into(
                 mut next_order,
                 mut layer_map,
                 mut next_layer,
+                mut ext,
             )
         }
     }
@@ -3805,9 +4050,10 @@ pub fn parse_stylesheet_with_order_vp(css: str, start_order: u32, vw_pt: f64, vh
     let order = start_order
     let layer_map: Map<str, u32> = Map.new()
     let next_layer: u32 = 1
-    css_parse_block_into(clean, 0, vw_pt, vh_pt, 0, mut rules, mut page_rules, mut font_faces, mut order, mut layer_map, mut next_layer)
+    let ext = CssParseExtra { properties: [], containers: [], cur_container: 0u32 }
+    css_parse_block_into(clean, 0, vw_pt, vh_pt, 0, mut rules, mut page_rules, mut font_faces, mut order, mut layer_map, mut next_layer, mut ext)
     css_reparse_page_rules(rules.view_of(), mut page_rules, vw_pt, vh_pt)
-    (Stylesheet { rules, page_rules, font_faces }, order)
+    (Stylesheet { rules, page_rules, font_faces, properties: move ext.properties, containers: move ext.containers }, order)
 }
 
 pub fn parse_stylesheet_for_viewport(css: str, vw_pt: f64, vh_pt: f64) -> Stylesheet {
@@ -3828,16 +4074,30 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
     let rules: Vec<CssRule> = []
     let page_rules: Vec<PageRule> = []
     let font_faces: Vec<FontFaceRule> = []
+    let properties: Vec<PropertyRule> = []
+    let containers: Vec<ContainerCond> = []
     let order: u32 = 0
     for s in sheets {
+        let cq_base = containers.len().to_u32()
         for r in s.rules {
             rules.push(CssRule {
                 selector: r.selector.clone()
                 declarations: r.declarations.clone()
                 order
                 layer: r.layer
+                container: if r.container == 0u32 { 0u32 } else { r.container + cq_base }
             })
             order += 1
+        }
+        for pr in s.properties {
+            properties.push(pr.clone())
+        }
+        for cc in s.containers {
+            containers.push(ContainerCond {
+                name: cc.name.clone()
+                query: cc.query.clone()
+                parent: if cc.parent == 0u32 { 0u32 } else { cc.parent + cq_base }
+            })
         }
         for pr in s.page_rules {
             page_rules.push(pr.clone())
@@ -3847,7 +4107,7 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
         }
     }
     css_reparse_page_rules(rules.view_of(), mut page_rules, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
-    Stylesheet { rules, page_rules, font_faces }
+    Stylesheet { rules, page_rules, font_faces, properties, containers }
 }
 
 // ============================================================================
@@ -7536,6 +7796,10 @@ priv fn css_add_sheet_rules(
     mut has_first_child: bool,
 ) {
     for r in sheet.rules {
+        // Rules inside @container apply to no element yet.
+        if r.container != 0u32 {
+            continue
+        }
         if css_parse_complex_selector(r.selector) is .Some(cs) {
             css_sel_scan_requirements(cs, mut need_elem_idx, mut need_elem_cnt, mut need_prev_elem, mut need_type, mut can_fast_cache, mut has_first_child)
             let ridx = rules.len().to_u32()
@@ -7962,7 +8226,13 @@ priv fn css_apply_matched_list(
             // value (var() takes its fallback; Tailwind v4 writes `--tw-gradient-via-stops:
             // initial`), `inherit` / `unset` / `revert` take the parent's value.
             let vl = std.text.ascii_lower_str(matched[i].value.trim())
-            let val = if vl == "initial" {
+            // A registered property's `initial` is its initial value, and so is `unset` when it
+            // does not inherit.
+            let reg = node_props.registered(matched[i].property)
+            let reg_initial = if reg is .Some(r) { vl == "initial" || (vl == "unset" && !r.inherits) } else { false }
+            let val = if reg_initial {
+                if reg is .Some(r) { if r.has_initial { r.initial.clone() } else { "__css_invalid_var__" } } else { "__css_invalid_var__" }
+            } else if vl == "initial" {
                 "__css_invalid_var__"
             } else if vl == "inherit" || vl == "unset" || vl == "revert" || vl == "revert-layer" {
                 let par = if node_id.to_u64() < tree.nodes.len() { tree.nodes[node_id.to_u64()].parent } else { DOM_NONE }
@@ -7984,8 +8254,17 @@ priv fn css_apply_matched_list(
             let k = raw_kv[ki].clone()
             let vis: Vec<str> = [k.clone()]
             let res_opt = css_resolve_var_core(raw_kv[ki + 1], empty_kv, tree.nodes, node_id, node_props, vis, 0)
+            // A value that does not match a registered property's syntax is invalid at computed-value
+            // time: the property takes its initial (or inherited) value.
+            let syntax_ok = if res_opt is .Some(rv) {
+                if node_props.registered(k) is .Some(r) { css_syntax_matches(r.syntax, rv) } else { true }
+            } else {
+                true
+            }
             final_kv.push(k)
-            if res_opt is .Some(rv) {
+            if !syntax_ok {
+                final_kv.push("__css_invalid_var__")
+            } else if res_opt is .Some(rv) {
                 final_kv.push(rv)
             } else {
                 // Cyclic/invalid custom property: mark invalid so fallbacks trigger
@@ -8021,6 +8300,18 @@ priv fn css_apply_matched_list(
         }
     }
     css_resolve_font_size_keyword(mut style, parent, fs_raw)
+    // A registered <length> computes to an absolute length here (em is this element's font-size),
+    // and descendants inherit that.
+    if defined_custom_props && !node_props.reg.is_empty() {
+        css_absolutize_registered_lengths(mut node_props, node_id, CssEvalCtx {
+            em_pt: style.font_size
+            rem_pt
+            vw_pt
+            vh_pt
+            parent_font_size: parent.font_size
+            ch_pt: style.font_size * 0.5
+        })
+    }
 
     // Pass 3: all other properties using this element's resolved font-size, font-family, color & direction
     let ch_mult = if css_values_use_ch(matched.view_of()) && font_ch_ratio(ch_faces, style.font_family.view_of(), css_own_font_weight(style, parent, matched.view_of(), tree, node_id, node_props), css_own_font_style(style, matched.view_of(), tree, node_id, node_props)) is .Some(r) {
@@ -8103,6 +8394,37 @@ priv fn css_resolve_webkit_box(mut style: ComputedStyle) {
     style.line_clamp = if webkit_box && vertical { style.line_clamp & LINE_CLAMP_N } else { 0u32 }
 }
 
+// The element's registered <length> and <length-percentage> custom properties (@property) with a
+// relative length (em, rem, vw, calc()) as an absolute length in pt.
+priv fn css_absolutize_registered_lengths(mut node_props: CssNodePropStore, node_id: u32, ctx: CssEvalCtx) {
+    let kv = node_props.get_all(node_id)
+    let changed = false
+    let i: u64 = 0
+    while i + 1 < kv.len() {
+        if node_props.registered(kv[i]) is .Some(r) {
+            let syn = std.text.ascii_lower_str(r.syntax.trim())
+            let v = kv[i + 1].trim()
+            if (syn == "<length>" || syn == "<length-percentage>") && v != "__css_invalid_var__" && css_value_has_relative_unit(v) {
+                if parse_length_value_ch(v, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt, ctx.ch_pt) is .Some(l) {
+                    let pt = std.f64.round(l.value * 10000.0) / 10000.0
+                    let pct = l.pct
+                    if l.kind == LengthKind.Pt {
+                        kv[i + 1] = "${pt}pt"
+                        changed = true
+                    } else if l.kind == LengthKind.Calc {
+                        kv[i + 1] = "calc(${pct}% + ${pt}pt)"
+                        changed = true
+                    }
+                }
+            }
+        }
+        i += 2
+    }
+    if changed {
+        node_props.set(node_id, kv.view_of())
+    }
+}
+
 // A pseudo-element's declarations. Its custom properties are worked out on top of the element's
 // (which it inherits) under the element's node id, and the element's are put back after: a
 // `::before { --x: 1 }` (Tailwind's `*, :before, :after { --tw-...: ... }`) must not replace the
@@ -8120,13 +8442,37 @@ priv fn css_apply_pseudo_matched_list(
     ch_faces: [FontChFace],
 ) {
     let own_cp = for m in matched { if m.property.starts_with("--") { break true } } else { false }
-    if !own_cp {
+    // The element's registered custom properties that do not inherit are not the pseudo-element's.
+    let hide = !node_props.reg.is_empty() && node_props.get_all(node_id).len() > 0 && {
+        let all = node_props.get_all(node_id)
+        let found = false
+        let j: u64 = 0
+        while j + 1 < all.len() {
+            if node_props.registered(all[j]) is .Some(r) { if !r.inherits { found = true } }
+            j += 2
+        }
+        found
+    }
+    if !own_cp && !hide {
         let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
         return
     }
     let saved = node_props.get_all(node_id)
+    let kept: Vec<str> = []
+    let j: u64 = 0
+    while j + 1 < saved.len() {
+        let drop = if node_props.registered(saved[j]) is .Some(r) { !r.inherits } else { false }
+        if !drop {
+            kept.push(saved[j].clone())
+            kept.push(saved[j + 1].clone())
+        }
+        j += 2
+    }
+    if hide {
+        node_props.set(node_id, kept.view_of())
+    }
     let k: u64 = 0
-    while k + 1 < saved.len() {
+    while k + 1 < kept.len() {
         matched.push(CssMatchedDecl {
             priority_tier: 0u8
             layer_rank: 0u32
@@ -8135,8 +8481,8 @@ priv fn css_apply_pseudo_matched_list(
             spec_c: 0
             order: 0
             decl_idx: 0u32
-            property: saved[k].clone()
-            value: saved[k + 1u64].clone()
+            property: kept[k].clone()
+            value: kept[k + 1u64].clone()
         })
         k += 2u64
     }
@@ -9284,13 +9630,15 @@ const RULE_HIT_CHECKED: u8 = 2u8
 pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: f64) -> CssStyleSession {
     let index = css_index_rules(ua_stylesheet(), stylesheet)
     let rule_hit = Vec.filled<u8>(index.rules.len(), RULE_HIT_NONE)
+    let node_props = CssNodePropStore.new()
+    node_props.register(stylesheet.properties.view_of())
     CssStyleSession {
         index
         pool: StylePool.new()
         node_style: []
         before_styles: Map.new()
         after_styles: Map.new()
-        node_props: CssNodePropStore.new()
+        node_props
         sig_cache: Map.new()
         sig_entries: []
         fast_elem_slots: Vec.filled<u32>(64, DOM_NONE)
@@ -9744,6 +10092,8 @@ priv fn css_merge_margin_box(mut boxes: Vec<PageMarginBox>, move incoming: PageM
 priv fn css_collect_root_font_size(rules: [CssRule], vw_pt: f64, vh_pt: f64) -> f64 {
     let fs = 12.0
     for r in rules {
+        // The root element is in no container.
+        if r.container != 0u32 { continue }
         let sel = std.text.ascii_lower_str(r.selector.trim())
         if sel == ":root" || sel == "html" {
             for d in r.declarations {
@@ -9760,6 +10110,8 @@ priv fn css_collect_root_font_size(rules: [CssRule], vw_pt: f64, vh_pt: f64) -> 
 priv fn css_collect_root_custom_props(rules: [CssRule]) -> Vec<str> {
     let props: Vec<str> = []
     for r in rules {
+        // The root element is in no container.
+        if r.container != 0u32 { continue }
         let sel = std.text.ascii_lower_str(r.selector.trim())
         if sel == ":root" || sel == "html" {
             for d in r.declarations {

@@ -3177,3 +3177,65 @@ test "css: text-decoration inherit takes the parent's lines" {
     assert !css_test_sty(st, tree, "c").text_underline
     assert !css_test_sty(st, tree, "d").text_underline
 }
+
+test "@property registers custom properties: initial value, inherits false, syntax, computed lengths" {
+    let css = """
+        @property --w { syntax: '<length>'; inherits: false; initial-value: 120px; }
+        @property --bad { syntax: '<length>'; inherits: false; initial-value: 30px; }
+        @property --noinit { syntax: '<length>'; inherits: false; }
+        @property --e { syntax: '<length>'; inherits: true; initial-value: 0px; }
+        @property --star { syntax: '*'; inherits: false; }
+        @layer base { @property --lay { syntax: '<color> | none'; inherits: true; initial-value: #00ff00; } }
+        .w { width: var(--w) }
+        .par { --w: 300px }
+        .bad { --bad: red; width: var(--bad, 200px) }
+        .noinit { --noinit: 250px }
+        .noinit div { width: var(--noinit, 50px) }
+        .ep { font-size: 20px; --e: 5em }
+        .ec { font-size: 10px; width: var(--e) }
+        .star { --star: 280px }
+        .starc { width: var(--star, 40px) }
+        .ini { --w: 300px } .ini .w2 { --w: initial; width: var(--w) }
+        #lay { color: var(--lay) }
+        .shadow { --sh: 0 0 0 2px red }
+        .before::before { content: "x"; width: var(--w) }
+    """
+    let html = """
+        <html><body>
+        <div id="a" class="w"></div>
+        <div class="par"><div id="b" class="w"></div></div>
+        <div id="c" class="par w"></div>
+        <div id="d" class="bad"></div>
+        <div class="noinit"><div id="e"></div></div>
+        <div class="ep"><div id="f" class="ec"></div></div>
+        <div class="star"><div id="g" class="starc"></div></div>
+        <div class="ini"><div id="h" class="w2"></div></div>
+        <p id="lay">x</p>
+        <div id="i" class="par before"></div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    // The initial value, also under an element that sets it (inherits: false), and its own value.
+    assert css_test_approx(css_test_sty(st, tree, "a").width.value, 90.0)
+    assert css_test_approx(css_test_sty(st, tree, "b").width.value, 90.0)
+    assert css_test_approx(css_test_sty(st, tree, "c").width.value, 225.0)
+    // A value that does not match the syntax is the initial value (not var()'s fallback).
+    assert css_test_approx(css_test_sty(st, tree, "d").width.value, 22.5)
+    // An @property with no initial value (syntax not "*") is invalid: the property inherits.
+    assert css_test_approx(css_test_sty(st, tree, "e").width.value, 187.5)
+    // A registered <length> computes on the element that sets it: 5em of 20px, not of 10px.
+    assert css_test_approx(css_test_sty(st, tree, "f").width.value, 75.0)
+    // syntax "*" with no initial value: not inherited, so var() takes its fallback.
+    assert css_test_approx(css_test_sty(st, tree, "g").width.value, 30.0)
+    // `initial` is the registered initial value.
+    assert css_test_approx(css_test_sty(st, tree, "h").width.value, 90.0)
+    // @property inside @layer registers too.
+    assert css_test_sty(st, tree, "lay").color == Color.rgb(0, 255, 0)
+    // A pseudo-element does not take its element's non-inheriting registered property.
+    let bi = css_find_id(tree, "i")
+    assert st.before_styles.get_view(bi) is .Some(_)
+    if st.before_styles.get_view(bi) is .Some(bsid) {
+        assert css_test_approx(st.pool.get(bsid.to_owned()).width.value, 90.0)
+    }
+}

@@ -1305,6 +1305,8 @@ pub struct CssRule {
     pub declarations: Vec<CssDeclaration>
     pub order: u32
     pub layer: u32 = 0
+    // The @container condition the rule sits in: an index + 1 into Stylesheet.containers (0: none)
+    pub container: u32 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -1423,10 +1425,31 @@ pub struct FontFaceRule {
     pub src_bytes: Vec<u8>
 }
 
+// A custom property registered by @property (CSS Properties and Values API 1 §3)
+pub struct PropertyRule {
+    pub name: str
+    pub syntax: str
+    pub inherits: bool
+    // The initial value; empty with has_initial false: the guaranteed-invalid value (syntax "*")
+    pub initial: str
+    pub has_initial: bool
+}
+
+// An @container rule's condition: the container name it asks for (empty: any container) and the
+// query text, inside the condition `parent` (an index + 1 into the same list, 0: none) when
+// @container rules nest.
+pub struct ContainerCond {
+    pub name: str
+    pub query: str
+    pub parent: u32
+}
+
 pub struct Stylesheet {
     pub rules: Vec<CssRule>
     pub page_rules: Vec<PageRule>
     pub font_faces: Vec<FontFaceRule>
+    pub properties: Vec<PropertyRule> = []
+    pub containers: Vec<ContainerCond> = []
 }
 
 pub const LINE_CLAMP_N: u32 = 0x3FFF_FFFFu32

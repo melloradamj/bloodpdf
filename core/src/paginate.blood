@@ -2010,6 +2010,23 @@ priv fn box_is_fill_driven(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     cr.y + cr.h > content_end + 1.0
 }
 
+// The height a block box needs for its in-flow children (with their block-end margins) and its
+// block-end padding and border: less than its height when it was stretched past its content.
+priv fn block_content_need(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool) -> f64 {
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    let end = b.rect.y + e.border.top + e.padding.top
+    for i in 0..b.children.len() {
+        let c = b.children[i]
+        let cpos = style_pool.styles[c.style_id.to_u64()].position
+        if cpos == Position.Absolute || cpos == Position.Fixed {
+            continue
+        }
+        let mb = std.f64.max(0.0, edge_pool.edges[c.edges_id.to_u64()].margin.bottom)
+        end = std.f64.max(end, c.rect.y + c.rect.h + mb)
+    }
+    end + e.padding.bottom + e.border.bottom - b.rect.y
+}
+
 // Block space used since (start_page, start_y): a page left at a break counts as filled to its
 // end, as a fragment that breaks takes the rest of its page (CSS Fragmentation 3 §4.3).
 priv fn Paginator.flow_used_since(p: Paginator, start_page: u32, start_y: f64) -> f64 {
@@ -3746,6 +3763,16 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
             let next_items: Vec<Option<LayoutBox>> = []
             let next_rels: Vec<f64> = []
             let next_stretch: Vec<bool> = []
+            // Whether an item's content made the row this tall (else a track size or a min-height
+            // did, and the stretched items keep that height).
+            let content_row = false
+            for k in 0..items.len() {
+                if items[k] is .Some(it) {
+                    if rels[k] + it.rect.h >= cur_h - 0.5 && !box_is_fill_driven(it, p.style_pool, p.edge_pool, p.extras.view_of()) {
+                        content_row = true
+                    }
+                }
+            }
             for k in 0..items.len() {
                 if std.mem.take(mut items[k]) is .Some(item) {
                     let rel = rels[k]
@@ -3782,18 +3809,25 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
             p.cursor_y = p.cursor_y + avail
             p.page_is_empty = false
             bands_on_page = bands_on_page + 1u64
+            // The row's next fragment is as tall as its items' content needs. A stretched block
+            // item's own height there counts only its content: the empty part it was stretched by
+            // absorbs a line its break pushed down (Chrome sizes the row, then stretches it).
             let row_h = 0.0
             for k in 0..next_items.len() {
-                if !next_stretch[k] {
-                    if next_items[k] is .Some(it) {
+                if next_items[k] is .Some(it) {
+                    let shrinkable = next_stretch[k] && content_row && it.run_len == 0u16
+                    if !next_stretch[k] {
                         row_h = std.f64.max(row_h, next_rels[k] + it.rect.h)
+                    } else if shrinkable {
+                        row_h = std.f64.max(row_h, next_rels[k] + block_content_need(it, p.style_pool, p.edge_pool))
                     }
                 }
             }
             for k in 0..next_items.len() {
                 if next_stretch[k] {
                     if std.mem.take(mut next_items[k]) is .Some(it) {
-                        if row_h > it.rect.h {
+                        let shrinkable = content_row && it.run_len == 0u16
+                        if row_h > it.rect.h || (shrinkable && row_h > 0.0 && row_h < it.rect.h) {
                             set_box_slice_edges(mut p, mut it, true, true, row_h)
                         }
                         next_items[k] = .Some(move it)

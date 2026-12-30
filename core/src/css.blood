@@ -2224,12 +2224,20 @@ priv struct CssNodePropStore {
     cq_conds: Vec<ContainerCond>
     cq_sizes: Map<u32, ContainerSize>
     cq_info: Map<u32, CssCqInfo>
+    // The @keyframes rules by name (the last one wins), and the first property an animation
+    // asked to interpolate in a way bloodpdf does not (warned once)
+    kf_idx: Map<str, u32>
+    kf: Vec<KeyframesRule>
+    anim_warn: str
+    // An animation starts or ends within 0.1s of time 0 (warned once)
+    anim_short: bool
 }
 
 priv fn CssNodePropStore.new() -> CssNodePropStore {
     CssNodePropStore {
         idx: Map.new(), starts: [], lens: [], kv: [], reg_idx: Map.new(), reg: []
         cq_on: false, cq_pseudo: false, cq_conds: [], cq_sizes: Map.new(), cq_info: Map.new()
+        kf_idx: Map.new(), kf: [], anim_warn: "", anim_short: false
     }
 }
 
@@ -2671,7 +2679,7 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
 // -webkit- names Chrome still reads as the standard property (Blink's property aliases),
 // checked against Chrome's printed output. Chrome ignores -webkit-text-decoration*, so those
 // are not here.
-const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;perspective;perspective-origin;transform-style;backface-visibility;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphens;"
+const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;perspective;perspective-origin;transform-style;backface-visibility;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphens;animation;animation-name;animation-duration;animation-timing-function;animation-delay;animation-iteration-count;animation-direction;animation-fill-mode;animation-play-state;"
 
 // A declaration's property name with a -webkit- alias replaced by the standard name (lower case).
 priv fn css_webkit_alias(prop: str) -> str {
@@ -3964,12 +3972,580 @@ priv fn css_resolve_cq_units(val: str, tree: DomTree, node_props: CssNodePropSto
     std.text.from_utf8_lossy(out.view_of())
 }
 
+// ============================================================================
+// CSS Animations at the printed time (CSS Animations 1, Web Animations 1)
+// ============================================================================
+// Chrome prints with every animation at time 0 of the document timeline: an animation with no
+// delay shows its first keyframe (its last when reversed), one with a positive delay shows its
+// first keyframe only with fill-mode backwards or both, a negative delay starts it part way,
+// and a paused one is held at its start. Transitions have no effect.
+
+// One animation of an element (the comma-separated lists of the animation properties).
+priv struct CssAnim {
+    name: str
+    duration: f64
+    timing: str
+    delay: f64
+    // -1: infinite
+    iters: f64
+    // 0 normal, 1 reverse, 2 alternate, 3 alternate-reverse
+    dir: u8
+    // 0 none, 1 forwards, 2 backwards, 3 both
+    fill: u8
+}
+
+// An @keyframes rule: its name and keyframes (from, to, percentages; a selector list gives one
+// keyframe per offset). !important declarations in keyframes are ignored.
+priv fn css_parse_keyframes(prelude: str, body: str) -> Option<KeyframesRule> {
+    let name = css_strip_quotes(prelude.trim())
+    if name.is_empty() || std.text.eq_ignore_ascii_case(name, "none") {
+        return .None
+    }
+    let frames: Vec<Keyframe> = []
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        let open = css_scan_balanced(body, i, '{', false)
+        if open >= n { break }
+        let sel = css_slice(body, i, open).trim()
+        let close = css_find_matching_brace(body, open)
+        let block = css_slice(body, open + 1, close)
+        i = if close < n { close + 1 } else { n }
+        let offs: Vec<f64> = []
+        let ok = true
+        for part in css_split_top_level(sel, ',') {
+            let pl = std.text.ascii_lower_str(part.trim())
+            if pl == "from" {
+                offs.push(0.0)
+            } else if pl == "to" {
+                offs.push(1.0)
+            } else if pl.ends_with("%") {
+                if css_parse_f64(css_slice(pl, 0, pl.len() - 1)) is .Some(v) {
+                    if v >= 0.0 && v <= 100.0 { offs.push(v / 100.0) } else { ok = false }
+                } else {
+                    ok = false
+                }
+            } else {
+                ok = false
+            }
+        }
+        if !ok || offs.is_empty() { continue }
+        let decls: Vec<CssDeclaration> = []
+        for d in parse_inline_declarations(block) {
+            if !d.important { decls.push(d.clone()) }
+        }
+        for o in offs {
+            frames.push(Keyframe { offset: o, decls: decls.clone() })
+        }
+    }
+    .Some(KeyframesRule { name, frames })
+}
+
+// A <time> in seconds (s or ms).
+priv fn css_parse_time_s(t: str) -> Option<f64> {
+    let l = std.text.ascii_lower_str(t.trim())
+    if l.ends_with("ms") {
+        return if css_parse_f64(css_slice(l, 0, l.len() - 2)) is .Some(v) { .Some(v / 1000.0) } else { .None }
+    }
+    if l.ends_with("s") {
+        return css_parse_f64(css_slice(l, 0, l.len() - 1))
+    }
+    .None
+}
+
+priv fn css_is_timing_fn(l: str) -> bool {
+    packed_str_has(";ease;linear;ease-in;ease-out;ease-in-out;step-start;step-end;", l)
+        || l.starts_with("cubic-bezier(") || l.starts_with("steps(") || l.starts_with("linear(")
+}
+
+// The element's animations from its declarations (in cascade order: the animation shorthand
+// resets the longhands, later declarations win). Names that are `none` are dropped.
+priv fn css_collect_animations(matched: [CssMatchedDecl], tree: DomTree, node_id: u32, node_props: CssNodePropStore) -> Vec<CssAnim> {
+    let names: Vec<str> = []
+    let durs: Vec<f64> = [0.0]
+    let tims: Vec<str> = ["ease"]
+    let dels: Vec<f64> = [0.0]
+    let its: Vec<f64> = [1.0]
+    let dirs: Vec<u8> = [0u8]
+    let fills: Vec<u8> = [0u8]
+    for m in matched {
+        let p = m.property.clone()
+        if !p.starts_with("animation") { continue }
+        let v = css_resolve_var_chain_depth(m.value, tree, node_id, node_props, 0).trim()
+        let vl = std.text.ascii_lower_str(v)
+        let reset = vl == "initial" || vl == "unset" || vl == "inherit" || vl == "revert" || vl == "revert-layer"
+        if p == "animation" {
+            names = []
+            durs = []
+            tims = []
+            dels = []
+            its = []
+            dirs = []
+            fills = []
+            if reset { durs = [0.0]; tims = ["ease"]; dels = [0.0]; its = [1.0]; dirs = [0u8]; fills = [0u8]; continue }
+            for part in css_split_top_level(v, ',') {
+                let dur: f64 = 0.0
+                let del: f64 = 0.0
+                let times: u32 = 0
+                let tim = "ease"
+                let it: f64 = 1.0
+                let dir: u8 = 0u8
+                let fill: u8 = 0u8
+                let name = "none"
+                let fill_set = false
+                let name_set = false
+                for tok in css_split_ws_tokens(part) {
+                    let tl = std.text.ascii_lower_str(tok)
+                    if css_parse_time_s(tl) is .Some(t) {
+                        if times == 0u32 { dur = t } else { del = t }
+                        times += 1u32
+                    } else if css_is_timing_fn(tl) {
+                        tim = tl.clone()
+                    } else if tl == "infinite" {
+                        it = -1.0
+                    } else if css_parse_f64(tl) is .Some(num) {
+                        it = num
+                    } else if packed_str_idx(";normal;reverse;alternate;alternate-reverse;", tl) >= 0 && !(tl == "normal" && dir != 0u8) {
+                        dir = packed_str_idx(";normal;reverse;alternate;alternate-reverse;", tl).to_u8()
+                    } else if !fill_set && packed_str_idx(";none;forwards;backwards;both;", tl) >= 0 {
+                        fill = packed_str_idx(";none;forwards;backwards;both;", tl).to_u8()
+                        fill_set = true
+                    } else if tl == "running" || tl == "paused" {
+                        // Paused at time 0 is the same as running at time 0.
+                    } else if !name_set {
+                        name = css_strip_quotes(tok)
+                        name_set = true
+                    }
+                }
+                names.push(name)
+                durs.push(dur)
+                tims.push(tim)
+                dels.push(del)
+                its.push(it)
+                dirs.push(dir)
+                fills.push(fill)
+            }
+            continue
+        }
+        let parts = css_split_top_level(v, ',')
+        if p == "animation-name" {
+            names = []
+            if !reset { for x in parts { names.push(css_strip_quotes(x)) } }
+        } else if p == "animation-duration" {
+            durs = []
+            for x in parts { durs.push(if reset { 0.0 } else { css_parse_time_s(x) ?? 0.0 }) }
+        } else if p == "animation-timing-function" {
+            tims = []
+            for x in parts { tims.push(if reset { "ease" } else { std.text.ascii_lower_str(x.trim()) }) }
+        } else if p == "animation-delay" {
+            dels = []
+            for x in parts { dels.push(if reset { 0.0 } else { css_parse_time_s(x) ?? 0.0 }) }
+        } else if p == "animation-iteration-count" {
+            its = []
+            for x in parts {
+                let xl = std.text.ascii_lower_str(x.trim())
+                its.push(if reset { 1.0 } else if xl == "infinite" { -1.0 } else { css_parse_f64(xl) ?? 1.0 })
+            }
+        } else if p == "animation-direction" {
+            dirs = []
+            for x in parts {
+                let ix = packed_str_idx(";normal;reverse;alternate;alternate-reverse;", std.text.ascii_lower_str(x.trim()))
+                dirs.push(if reset || ix < 0 { 0u8 } else { ix.to_u8() })
+            }
+        } else if p == "animation-fill-mode" {
+            fills = []
+            for x in parts {
+                let ix = packed_str_idx(";none;forwards;backwards;both;", std.text.ascii_lower_str(x.trim()))
+                fills.push(if reset || ix < 0 { 0u8 } else { ix.to_u8() })
+            }
+        }
+    }
+    let out: Vec<CssAnim> = []
+    for i in 0..names.len() {
+        if std.text.eq_ignore_ascii_case(names[i], "none") || names[i].is_empty() { continue }
+        out.push(CssAnim {
+            name: names[i].clone()
+            duration: if durs.is_empty() { 0.0 } else { durs[i % durs.len()] }
+            timing: if tims.is_empty() { "ease" } else { tims[i % tims.len()].clone() }
+            delay: if dels.is_empty() { 0.0 } else { dels[i % dels.len()] }
+            iters: if its.is_empty() { 1.0 } else { its[i % its.len()] }
+            dir: if dirs.is_empty() { 0u8 } else { dirs[i % dirs.len()] }
+            fill: if fills.is_empty() { 0u8 } else { fills[i % fills.len()] }
+        })
+    }
+    out
+}
+
+// The directed progress (0 to 1 in the keyframes) of an animation at time 0, or .None when it
+// has no effect then (before its delay without a backwards fill, or ended without a forwards fill).
+priv fn css_anim_progress(a: CssAnim) -> Option<f64> {
+    if a.duration < 0.0 || (a.iters < 0.0 && a.iters != -1.0) {
+        return .None
+    }
+    let local = 0.0 - a.delay
+    let infinite = a.iters == -1.0
+    let active = if infinite { 0.0 } else { a.duration * a.iters }
+    // The overall progress (iterations done) and the phase.
+    let overall: f64 = 0.0
+    if local < 0.0 {
+        if a.fill != 2u8 && a.fill != 3u8 { return .None }
+        overall = 0.0
+    } else if !infinite && local >= active {
+        if a.fill != 1u8 && a.fill != 3u8 { return .None }
+        overall = if a.duration == 0.0 { if infinite { 0.0 } else { a.iters } } else { a.iters }
+    } else {
+        overall = if a.duration > 0.0 { local / a.duration } else { 0.0 }
+    }
+    let iter = std.f64.floor(overall)
+    let p = overall - iter
+    // At the end of a whole number of iterations the progress is 1 of the last one.
+    let ended_whole = p == 0.0 && overall > 0.0 && !(local >= 0.0 && (infinite || local < active))
+    let cur_iter = if ended_whole { iter - 1.0 } else { iter }
+    let simple = if ended_whole { 1.0 } else { p }
+    let odd = std.f64.rem_euclid(cur_iter, 2.0) >= 1.0
+    let d = match a.dir {
+        1u8 => 1.0 - simple
+        2u8 => if odd { 1.0 - simple } else { simple }
+        3u8 => if odd { simple } else { 1.0 - simple }
+        _ => simple
+    }
+    .Some(d)
+}
+
+// A timing function at input progress x (0 to 1).
+priv fn css_ease(timing: str, x: f64) -> f64 {
+    let t = std.text.ascii_lower_str(timing.trim())
+    if t == "linear" || t.starts_with("linear(") { return x }
+    if t == "ease" { return css_cubic_bezier(0.25, 0.1, 0.25, 1.0, x) }
+    if t == "ease-in" { return css_cubic_bezier(0.42, 0.0, 1.0, 1.0, x) }
+    if t == "ease-out" { return css_cubic_bezier(0.0, 0.0, 0.58, 1.0, x) }
+    if t == "ease-in-out" { return css_cubic_bezier(0.42, 0.0, 0.58, 1.0, x) }
+    if t == "step-start" { return css_steps(1.0, "start", x) }
+    if t == "step-end" { return css_steps(1.0, "end", x) }
+    if t.starts_with("cubic-bezier(") && t.ends_with(")") {
+        let args = css_split_top_level(css_slice(t, 13, t.len() - 1), ',')
+        if args.len() == 4 {
+            let x1 = css_parse_f64(args[0]) ?? 0.0
+            let y1 = css_parse_f64(args[1]) ?? 0.0
+            let x2 = css_parse_f64(args[2]) ?? 1.0
+            let y2 = css_parse_f64(args[3]) ?? 1.0
+            return css_cubic_bezier(x1, y1, x2, y2, x)
+        }
+        return x
+    }
+    if t.starts_with("steps(") && t.ends_with(")") {
+        let args = css_split_top_level(css_slice(t, 6, t.len() - 1), ',')
+        let n = if args.is_empty() { 1.0 } else { css_parse_f64(args[0]) ?? 1.0 }
+        let pos = if args.len() > 1 { args[1].trim() } else { "end" }
+        return css_steps(n, pos, x)
+    }
+    css_cubic_bezier(0.25, 0.1, 0.25, 1.0, x)
+}
+
+priv fn css_steps(n_in: f64, pos: str, x: f64) -> f64 {
+    let n = std.f64.max(1.0, std.f64.floor(n_in))
+    let jumps = if pos == "jump-none" { n - 1.0 } else if pos == "jump-both" { n + 1.0 } else { n }
+    let start = pos == "start" || pos == "jump-start" || pos == "jump-both"
+    let step = std.f64.floor(x * n) + (if start { 1.0 } else { 0.0 })
+    let s = if x >= 1.0 && !start { n + (if pos == "jump-both" { 1.0 } else { 0.0 }) } else { step }
+    if jumps <= 0.0 { return x }
+    std.f64.clamp(s / jumps, 0.0, 1.0)
+}
+
+priv fn css_cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    // Solve bx(s) = x by bisection, then by(s).
+    let lo = 0.0
+    let hi = 1.0
+    let s = x
+    for _k in 0..60 {
+        s = (lo + hi) / 2.0
+        let bx = 3.0 * (1.0 - s) * (1.0 - s) * s * x1 + 3.0 * (1.0 - s) * s * s * x2 + s * s * s
+        if bx < x { lo = s } else { hi = s }
+    }
+    3.0 * (1.0 - s) * (1.0 - s) * s * y1 + 3.0 * (1.0 - s) * s * s * y2 + s * s * s
+}
+
+// Applies the element's animations at time 0 over its computed style.
+priv fn css_apply_animations(mut style: ComputedStyle, parent: ComputedStyle, matched: [CssMatchedDecl], tree: DomTree, node_id: u32, mut node_props: CssNodePropStore, ctx: CssEvalCtx) {
+    for a in css_collect_animations(matched, tree, node_id, node_props) {
+        let .Some(ki) = node_props.kf_idx.lookup(a.name) else { continue }
+        // Chrome prints a few milliseconds after the animations start (not always the same
+        // number): one that starts or ends within 0.1s of that may print either way.
+        let end = a.delay + a.duration * a.iters
+        if (a.delay > 0.0 && a.delay <= 0.1) || (a.iters != -1.0 && end > 0.0 && end <= 0.1) {
+            node_props.anim_short = true
+        }
+        let .Some(d) = css_anim_progress(a) else { continue }
+        let kf = node_props.kf[ki.to_u64()].clone()
+        css_apply_keyframes_at(mut style, parent, kf, d, a.timing, tree, node_id, mut node_props, ctx)
+    }
+}
+
+// The keyframes' value of each property they animate at directed progress `d`: between the
+// keyframes around `d` that set it (the element's own value for a missing 0% or 100%), eased
+// by the timing function of the keyframe the segment starts at (else the animation's).
+priv fn css_apply_keyframes_at(mut style: ComputedStyle, parent: ComputedStyle, kf: KeyframesRule, d: f64, timing: str, tree: DomTree, node_id: u32, mut node_props: CssNodePropStore, ctx: CssEvalCtx) {
+    let base = style.clone()
+    let props: Vec<str> = []
+    for f in kf.frames {
+        for dc in f.decls {
+            let p = dc.property.clone()
+            if p.starts_with("--") || p.starts_with("animation") || p.starts_with("transition") { continue }
+            if !(for q in props { if q == p { break true } } else { false }) { props.push(p) }
+        }
+    }
+    for p in props {
+        let lo_off: f64 = 0.0
+        let lo_val: Option<str> = .None
+        let lo_tim = timing.clone()
+        let hi_off: f64 = 1.0
+        let hi_val: Option<str> = .None
+        let hi_found = false
+        for f in kf.frames {
+            let v_opt: Option<str> = for dc in f.decls { if dc.property == p { break .Some(dc.value.clone()) } } else { .None }
+            let .Some(v) = v_opt else { continue }
+            if f.offset <= d && f.offset >= lo_off {
+                lo_off = f.offset
+                lo_val = .Some(v)
+                lo_tim = for dc in f.decls { if dc.property == "animation-timing-function" { break dc.value.clone() } } else { timing.clone() }
+            } else if f.offset > d && (!hi_found || f.offset < hi_off) {
+                hi_off = f.offset
+                hi_val = .Some(v)
+                hi_found = true
+            }
+        }
+        if lo_off == d || hi_off <= lo_off {
+            css_apply_kf_value(mut style, parent, p, lo_val, base, tree, node_id, node_props, ctx)
+            continue
+        }
+        let q = css_ease(lo_tim, (d - lo_off) / (hi_off - lo_off))
+        if q <= 0.0 {
+            css_apply_kf_value(mut style, parent, p, lo_val, base, tree, node_id, node_props, ctx)
+        } else if q >= 1.0 {
+            css_apply_kf_value(mut style, parent, p, hi_val, base, tree, node_id, node_props, ctx)
+        } else {
+            let s0 = base.clone()
+            css_apply_kf_value(mut s0, parent, p, lo_val, base, tree, node_id, node_props, ctx)
+            let s1 = base.clone()
+            css_apply_kf_value(mut s1, parent, p, hi_val, base, tree, node_id, node_props, ctx)
+            let r = css_interp_prop(mut style, s0, s1, p, q)
+            if r != INTERP_DONE {
+                // A discrete property flips at the middle; a value bloodpdf cannot interpolate
+                // takes the nearer keyframe too, with a warning.
+                if r == INTERP_NONE && node_props.anim_warn.is_empty() { node_props.anim_warn = p.clone() }
+                css_apply_kf_value(mut style, parent, p, if q < 0.5 { lo_val } else { hi_val }, base, tree, node_id, node_props, ctx)
+            }
+        }
+    }
+}
+
+// A keyframe's value of a property applied over the style (.None: the element's own value).
+priv fn css_apply_kf_value(mut style: ComputedStyle, parent: ComputedStyle, p: str, v: Option<str>, base: ComputedStyle, tree: DomTree, node_id: u32, node_props: CssNodePropStore, ctx: CssEvalCtx) {
+    if v is .Some(raw) {
+        let val = css_resolve_var_chain_depth(raw, tree, node_id, node_props, 0)
+        if !val.is_empty() {
+            css_apply_declaration(mut style, parent, p, val, ctx)
+        }
+    } else {
+        // The element's own (underlying) value: copy the fields the interpolation knows.
+        let _ = css_interp_prop(mut style, base, base, p, 0.0)
+    }
+}
+
+priv fn css_lerp(a: f64, b: f64, q: f64) -> f64 {
+    a + (b - a) * q
+}
+
+// Colours interpolate in premultiplied sRGB (CSS Color 4 §12.3, legacy colours).
+priv fn css_lerp_color(a: Color, b: Color, q: f64) -> Color {
+    let aa = a.a.to_f64() / 255.0
+    let ba = b.a.to_f64() / 255.0
+    let al = css_lerp(aa, ba, q)
+    if al <= 0.0 {
+        return Color.transparent()
+    }
+    let r = css_lerp(a.r.to_f64() * aa, b.r.to_f64() * ba, q) / al
+    let g = css_lerp(a.g.to_f64() * aa, b.g.to_f64() * ba, q) / al
+    let bl = css_lerp(a.b.to_f64() * aa, b.b.to_f64() * ba, q) / al
+    Color.rgba(css_clamp_u8(r), css_clamp_u8(g), css_clamp_u8(bl), css_clamp_u8(al * 255.0))
+}
+
+// Lengths interpolate when both are lengths or percentages (a mix is a calc()); auto and none
+// do not interpolate (the value flips at the middle).
+priv fn css_lerp_length(a: Length, b: Length, q: f64) -> Length {
+    let a_num = a.kind == LengthKind.Pt || a.kind == LengthKind.Percent || a.kind == LengthKind.Calc
+    let b_num = b.kind == LengthKind.Pt || b.kind == LengthKind.Percent || b.kind == LengthKind.Calc
+    if !a_num || !b_num {
+        return if q < 0.5 { a } else { b }
+    }
+    let av = if a.kind == LengthKind.Percent { 0.0 } else { a.value }
+    let bv = if b.kind == LengthKind.Percent { 0.0 } else { b.value }
+    let ap = if a.kind == LengthKind.Pt { 0.0 } else if a.kind == LengthKind.Percent { a.value } else { a.pct }
+    let bp = if b.kind == LengthKind.Pt { 0.0 } else if b.kind == LengthKind.Percent { b.value } else { b.pct }
+    let v = css_lerp(av, bv, q)
+    let p = css_lerp(ap, bp, q)
+    if a.kind == LengthKind.Pt && b.kind == LengthKind.Pt {
+        Length.pt(v)
+    } else if a.kind == LengthKind.Percent && b.kind == LengthKind.Percent {
+        Length.percent(p)
+    } else {
+        Length.calc(v, p)
+    }
+}
+
+priv fn css_transform_identity(op: TransformOp) -> TransformOp {
+    match op {
+        TransformOp.Translate { .. } => TransformOp.Translate { x: 0.0, y: 0.0, x_pct: 0.0, y_pct: 0.0 }
+        TransformOp.Scale { .. } => TransformOp.Scale { x: 1.0, y: 1.0 }
+        TransformOp.Rotate { .. } => TransformOp.Rotate { deg: 0.0 }
+        TransformOp.SkewX { .. } => TransformOp.SkewX { deg: 0.0 }
+        TransformOp.SkewY { .. } => TransformOp.SkewY { deg: 0.0 }
+        TransformOp.Matrix { m } => TransformOp.Matrix { m: Matrix2D.identity() }
+    }
+}
+
+// Transform lists interpolate function by function when they have the same functions (none is
+// the identity of the other list); other lists need matrix decomposition: .None.
+priv fn css_lerp_transforms(a: [TransformOp], b: [TransformOp], q: f64) -> Option<Vec<TransformOp>> {
+    let n = std.num.max(a.len(), b.len())
+    if a.len() != b.len() && !a.is_empty() && !b.is_empty() {
+        return .None
+    }
+    let out: Vec<TransformOp> = []
+    for i in 0..n {
+        let x = if i < a.len() { a[i] } else { css_transform_identity(b[i]) }
+        let y = if i < b.len() { b[i] } else { css_transform_identity(a[i]) }
+        let op: Option<TransformOp> = match x {
+            TransformOp.Translate { x: x0, y: y0, x_pct: xp0, y_pct: yp0 } => match y {
+                TransformOp.Translate { x: x1, y: y1, x_pct: xp1, y_pct: yp1 } => .Some(TransformOp.Translate { x: css_lerp(x0, x1, q), y: css_lerp(y0, y1, q), x_pct: css_lerp(xp0, xp1, q), y_pct: css_lerp(yp0, yp1, q) })
+                _ => .None
+            }
+            TransformOp.Scale { x: x0, y: y0 } => match y {
+                TransformOp.Scale { x: x1, y: y1 } => .Some(TransformOp.Scale { x: css_lerp(x0, x1, q), y: css_lerp(y0, y1, q) })
+                _ => .None
+            }
+            TransformOp.Rotate { deg: d0 } => match y {
+                TransformOp.Rotate { deg: d1 } => .Some(TransformOp.Rotate { deg: css_lerp(d0, d1, q) })
+                _ => .None
+            }
+            TransformOp.SkewX { deg: d0 } => match y {
+                TransformOp.SkewX { deg: d1 } => .Some(TransformOp.SkewX { deg: css_lerp(d0, d1, q) })
+                _ => .None
+            }
+            TransformOp.SkewY { deg: d0 } => match y {
+                TransformOp.SkewY { deg: d1 } => .Some(TransformOp.SkewY { deg: css_lerp(d0, d1, q) })
+                _ => .None
+            }
+            TransformOp.Matrix { .. } => .None
+        }
+        let .Some(o) = op else { return .None }
+        out.push(o)
+    }
+    .Some(out)
+}
+
+// Properties whose values do not interpolate (they flip at the middle, as in Chrome).
+const CSS_DISCRETE_PROPS: str = ";display;position;float;clear;visibility;overflow;overflow-x;overflow-y;text-align;white-space;font-family;font-style;text-transform;list-style-type;list-style-position;content;flex-direction;flex-wrap;justify-content;align-items;align-self;align-content;box-sizing;border-style;border-top-style;border-right-style;border-bottom-style;border-left-style;text-decoration-line;text-decoration-style;direction;unicode-bidi;word-break;overflow-wrap;table-layout;border-collapse;caption-side;font-variant;text-overflow;break-before;break-after;break-inside;page-break-before;page-break-after;page-break-inside;background-repeat;background-image;"
+
+const INTERP_NONE: u8 = 0u8
+const INTERP_DONE: u8 = 1u8
+const INTERP_DISCRETE: u8 = 2u8
+
+// Sets the fields of property `p` in `style` to a value between those of `a` and `b`:
+// INTERP_DONE, INTERP_DISCRETE for a property whose values do not interpolate (the caller
+// applies the nearer keyframe, as Chrome flips it at the middle), INTERP_NONE for one bloodpdf
+// does not interpolate.
+priv fn css_interp_prop(mut style: ComputedStyle, a: ComputedStyle, b: ComputedStyle, p: str, q: f64) -> u8 {
+    match packed_str_idx(";opacity;color;background-color;width;height;min-width;max-width;min-height;max-height;top;right;bottom;left;inset;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;transform;border-color;border-top-color;border-right-color;border-bottom-color;border-left-color;border-width;border-top-width;border-right-width;border-bottom-width;border-left-width;letter-spacing;word-spacing;background;", p) {
+        0 => style.opacity = css_lerp(a.opacity, b.opacity, q)
+        1 => style.color = css_lerp_color(a.color, b.color, q)
+        2 => style.background_color = css_lerp_color(a.background_color, b.background_color, q)
+        3 => style.width = css_lerp_length(a.width, b.width, q)
+        4 => style.height = css_lerp_length(a.height, b.height, q)
+        5 => style.min_width = css_lerp_length(a.min_width, b.min_width, q)
+        6 => style.max_width = css_lerp_length(a.max_width, b.max_width, q)
+        7 => style.min_height = css_lerp_length(a.min_height, b.min_height, q)
+        8 => style.max_height = css_lerp_length(a.max_height, b.max_height, q)
+        9 => style.top = css_lerp_length(a.top, b.top, q)
+        10 => style.right = css_lerp_length(a.right, b.right, q)
+        11 => style.bottom = css_lerp_length(a.bottom, b.bottom, q)
+        12 => style.left = css_lerp_length(a.left, b.left, q)
+        13 => {
+            style.top = css_lerp_length(a.top, b.top, q)
+            style.right = css_lerp_length(a.right, b.right, q)
+            style.bottom = css_lerp_length(a.bottom, b.bottom, q)
+            style.left = css_lerp_length(a.left, b.left, q)
+        }
+        14 => {
+            style.margin_top = css_lerp_length(a.margin_top, b.margin_top, q)
+            style.margin_right = css_lerp_length(a.margin_right, b.margin_right, q)
+            style.margin_bottom = css_lerp_length(a.margin_bottom, b.margin_bottom, q)
+            style.margin_left = css_lerp_length(a.margin_left, b.margin_left, q)
+        }
+        15 => style.margin_top = css_lerp_length(a.margin_top, b.margin_top, q)
+        16 => style.margin_right = css_lerp_length(a.margin_right, b.margin_right, q)
+        17 => style.margin_bottom = css_lerp_length(a.margin_bottom, b.margin_bottom, q)
+        18 => style.margin_left = css_lerp_length(a.margin_left, b.margin_left, q)
+        19 => {
+            style.padding_top = css_lerp_length(a.padding_top, b.padding_top, q)
+            style.padding_right = css_lerp_length(a.padding_right, b.padding_right, q)
+            style.padding_bottom = css_lerp_length(a.padding_bottom, b.padding_bottom, q)
+            style.padding_left = css_lerp_length(a.padding_left, b.padding_left, q)
+        }
+        20 => style.padding_top = css_lerp_length(a.padding_top, b.padding_top, q)
+        21 => style.padding_right = css_lerp_length(a.padding_right, b.padding_right, q)
+        22 => style.padding_bottom = css_lerp_length(a.padding_bottom, b.padding_bottom, q)
+        23 => style.padding_left = css_lerp_length(a.padding_left, b.padding_left, q)
+        24 => {
+            if a.transform_3d != 0u8 || b.transform_3d != 0u8 { return INTERP_NONE }
+            let .Some(t) = css_lerp_transforms(a.transforms.view_of(), b.transforms.view_of(), q) else { return INTERP_NONE }
+            style.transforms = t
+        }
+        25 => {
+            style.border_top.color = css_lerp_color(a.border_top.color, b.border_top.color, q)
+            style.border_right.color = css_lerp_color(a.border_right.color, b.border_right.color, q)
+            style.border_bottom.color = css_lerp_color(a.border_bottom.color, b.border_bottom.color, q)
+            style.border_left.color = css_lerp_color(a.border_left.color, b.border_left.color, q)
+        }
+        26 => style.border_top.color = css_lerp_color(a.border_top.color, b.border_top.color, q)
+        27 => style.border_right.color = css_lerp_color(a.border_right.color, b.border_right.color, q)
+        28 => style.border_bottom.color = css_lerp_color(a.border_bottom.color, b.border_bottom.color, q)
+        29 => style.border_left.color = css_lerp_color(a.border_left.color, b.border_left.color, q)
+        30 => {
+            style.border_top.width = css_lerp(a.border_top.width, b.border_top.width, q)
+            style.border_right.width = css_lerp(a.border_right.width, b.border_right.width, q)
+            style.border_bottom.width = css_lerp(a.border_bottom.width, b.border_bottom.width, q)
+            style.border_left.width = css_lerp(a.border_left.width, b.border_left.width, q)
+        }
+        31 => style.border_top.width = css_lerp(a.border_top.width, b.border_top.width, q)
+        32 => style.border_right.width = css_lerp(a.border_right.width, b.border_right.width, q)
+        33 => style.border_bottom.width = css_lerp(a.border_bottom.width, b.border_bottom.width, q)
+        34 => style.border_left.width = css_lerp(a.border_left.width, b.border_left.width, q)
+        35 => style.letter_spacing = css_lerp(a.letter_spacing, b.letter_spacing, q)
+        36 => style.word_spacing = css_lerp(a.word_spacing, b.word_spacing, q)
+        37 => {
+            // Only the colour of a background shorthand interpolates here.
+            if a.background_image_url != b.background_image_url || a.background_gradient.is_some() || b.background_gradient.is_some()
+                || a.background_radial_gradient.is_some() || b.background_radial_gradient.is_some()
+            {
+                return INTERP_NONE
+            }
+            style.background_color = css_lerp_color(a.background_color, b.background_color, q)
+        }
+        _ => return if packed_str_has(CSS_DISCRETE_PROPS, p) { INTERP_DISCRETE } else { INTERP_NONE }
+    }
+    INTERP_DONE
+}
+
 // What the style sheet parser collects besides rules: @property registrations and @container
 // conditions, and the @container condition the rules being read sit in (0: none).
 priv struct CssParseExtra {
     properties: Vec<PropertyRule>
     containers: Vec<ContainerCond>
     cur_container: u32
+    keyframes: Vec<KeyframesRule>
 }
 
 // An @property rule (CSS Properties and Values API 1 §3). It is invalid, and ignored, without a
@@ -4526,7 +5102,7 @@ priv fn css_parse_block_into(
             let body = css_slice(src, i + 1, close)
             i = if close < n { close + 1 } else { n }
 
-            match packed_str_idx(";@media;@supports;@layer;@page;@font-face;@property;@container;", at_name) {
+            match packed_str_idx(";@media;@supports;@layer;@page;@font-face;@property;@container;@keyframes;@-webkit-keyframes;", at_name) {
                 0 => if css_media_matches_print_vp(prelude, vw_pt, vh_pt) {
                     css_parse_block_into(body, layer_id, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut next_order, mut layer_map, mut next_layer, mut ext)
                 }
@@ -4550,6 +5126,7 @@ priv fn css_parse_block_into(
                     css_parse_block_into(body, layer_id, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut next_order, mut layer_map, mut next_layer, mut ext)
                     ext.cur_container = outer
                 }
+                7 | 8 => if css_parse_keyframes(prelude, body) is .Some(kf) { ext.keyframes.push(kf) }
                 _ => {}
             }
             continue
@@ -4708,10 +5285,10 @@ pub fn parse_stylesheet_with_order_vp(css: str, start_order: u32, vw_pt: f64, vh
     let order = start_order
     let layer_map: Map<str, u32> = Map.new()
     let next_layer: u32 = 1
-    let ext = CssParseExtra { properties: [], containers: [], cur_container: 0u32 }
+    let ext = CssParseExtra { properties: [], containers: [], cur_container: 0u32, keyframes: [] }
     css_parse_block_into(clean, 0, vw_pt, vh_pt, 0, mut rules, mut page_rules, mut font_faces, mut order, mut layer_map, mut next_layer, mut ext)
     css_reparse_page_rules(rules.view_of(), mut page_rules, vw_pt, vh_pt)
-    (Stylesheet { rules, page_rules, font_faces, properties: move ext.properties, containers: move ext.containers }, order)
+    (Stylesheet { rules, page_rules, font_faces, properties: move ext.properties, containers: move ext.containers, keyframes: move ext.keyframes }, order)
 }
 
 pub fn parse_stylesheet_for_viewport(css: str, vw_pt: f64, vh_pt: f64) -> Stylesheet {
@@ -4734,6 +5311,7 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
     let font_faces: Vec<FontFaceRule> = []
     let properties: Vec<PropertyRule> = []
     let containers: Vec<ContainerCond> = []
+    let keyframes: Vec<KeyframesRule> = []
     let order: u32 = 0
     for s in sheets {
         let cq_base = containers.len().to_u32()
@@ -4750,6 +5328,9 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
         for pr in s.properties {
             properties.push(pr.clone())
         }
+        for kf in s.keyframes {
+            keyframes.push(kf.clone())
+        }
         for cc in s.containers {
             containers.push(ContainerCond {
                 name: cc.name.clone()
@@ -4765,7 +5346,7 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
         }
     }
     css_reparse_page_rules(rules.view_of(), mut page_rules, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
-    Stylesheet { rules, page_rules, font_faces, properties, containers }
+    Stylesheet { rules, page_rules, font_faces, properties, containers, keyframes }
 }
 
 // ============================================================================
@@ -9070,6 +9651,10 @@ priv fn css_apply_matched_list(
     if style.word_spacing_pct != 0.0 {
         style.word_spacing = style.word_spacing_pct / 100.0 * style.font_size
     }
+    // Animations at time 0 (Chrome prints before any animation frame).
+    if !node_props.kf.is_empty() && (for m in matched { if m.property.starts_with("animation") { break true } } else { false }) {
+        css_apply_animations(mut style, parent, matched.view_of(), tree, node_id, mut node_props, ctx)
+    }
     css_resolve_webkit_box(mut style)
     // A query container establishes an independent formatting context (CSS Conditional 5 §3.1):
     // a block one is laid out like flow-root.
@@ -10378,6 +10963,10 @@ pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: 
     let rule_hit = Vec.filled<u8>(index.rules.len(), RULE_HIT_NONE)
     let node_props = CssNodePropStore.new()
     node_props.register(stylesheet.properties.view_of())
+    for kf in stylesheet.keyframes {
+        node_props.kf_idx.insert(kf.name.clone(), node_props.kf.len().to_u32())
+        node_props.kf.push(kf.clone())
+    }
     node_props.cq_on = index.has_cq
     if index.has_cq {
         node_props.cq_conds = stylesheet.containers.clone()
@@ -11071,7 +11660,7 @@ pub fn css_prop_is_read(prop: str, svg: bool) -> bool {
     if packed_str_has(CSS_NO_PAPER_PROPS, p) && !p.starts_with("text-decoration") {
         return true
     }
-    if p.starts_with("scroll-") || p.starts_with("overscroll-") {
+    if p.starts_with("scroll-") || p.starts_with("overscroll-") || p.starts_with("animation") {
         return true
     }
     let r = css_resolve_logical_prop(p, false)
@@ -11149,6 +11738,19 @@ priv fn css_note_inline_prop_names(text: str, svg: bool, mut checked: Vec<str>, 
 // match rules too). Style sheets reach SVG shapes too (ComputedStyle.svg_props), so their SVG
 // properties are read.
 pub fn CssStyleSession.warn_unsupported_props(mut s: CssStyleSession, mut warnings: Vec<str>) {
+    if s.node_props.anim_short {
+        let msg = "unsupported CSS value: animation that starts or ends within 0.1s (Chrome prints it at a varying time)"
+        if !(for w in warnings { if w == msg { break true } } else { false }) {
+            warnings.push(msg)
+        }
+    }
+    if !s.node_props.anim_warn.is_empty() {
+        let prop = s.node_props.anim_warn.clone()
+        let msg = "unsupported CSS value: animation of $prop between keyframes"
+        if !(for w in warnings { if w == msg { break true } } else { false }) {
+            warnings.push(msg)
+        }
+    }
     if s.dark_root {
         let msg = "unsupported CSS value: color-scheme: dark on the root element"
         if !(for w in warnings { if w == msg { break true } } else { false }) {

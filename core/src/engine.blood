@@ -112,6 +112,9 @@ priv fn sheet_add_late_styles(
     for pr in late_sheet.properties {
         setup.sheet.properties.push(pr.clone())
     }
+    for kf in late_sheet.keyframes {
+        setup.sheet.keyframes.push(kf.clone())
+    }
     let cq_base = setup.sheet.containers.len().to_u32()
     for cc in late_sheet.containers {
         setup.sheet.containers.push(ContainerCond {

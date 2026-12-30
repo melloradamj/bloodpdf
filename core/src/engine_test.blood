@@ -3343,3 +3343,13 @@ test "cross-fade() warns, in a style sheet and in style=\"\"" {
     let b = render_html_to_pdf("<html><body><p style=\"background: cross-fade(url(a.png) 30%, url(b.png))\">x</p></body></html>", opts)
     assert engine_test_warning_prefix(b.warnings.view_of(), "unsupported CSS value: cross-fade()")
 }
+
+test "animations bloodpdf cannot print like Chrome warn" {
+    let opts = RenderOptions.default()
+    let a = render_html_to_pdf("<html><head><style>@keyframes sh { from { box-shadow: 0 0 0 0 #000 } to { box-shadow: 0 0 0 8px #000 } } p { animation: sh 10s linear -5s }</style></head><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(a.warnings.view_of(), "unsupported CSS value: animation of box-shadow")
+    let b = render_html_to_pdf("<html><head><style>@keyframes f { from { opacity: 0 } } p { animation: f 50ms }</style></head><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(b.warnings.view_of(), "unsupported CSS value: animation that starts or ends")
+    let c = render_html_to_pdf("<html><head><style>@keyframes f { from { opacity: 0 } } p { animation: f 1s infinite }</style></head><body><p>x</p></body></html>", opts)
+    assert !engine_test_warning_prefix(c.warnings.view_of(), "unsupported CSS")
+}

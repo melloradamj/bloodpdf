@@ -1458,12 +1458,24 @@ pub struct ContainerSize {
     pub h: f64
 }
 
+// One keyframe of an @keyframes rule: its offset (0 to 1) and declarations
+pub struct Keyframe {
+    pub offset: f64
+    pub decls: Vec<CssDeclaration>
+}
+
+pub struct KeyframesRule {
+    pub name: str
+    pub frames: Vec<Keyframe>
+}
+
 pub struct Stylesheet {
     pub rules: Vec<CssRule>
     pub page_rules: Vec<PageRule>
     pub font_faces: Vec<FontFaceRule>
     pub properties: Vec<PropertyRule> = []
     pub containers: Vec<ContainerCond> = []
+    pub keyframes: Vec<KeyframesRule> = []
 }
 
 pub const LINE_CLAMP_N: u32 = 0x3FFF_FFFFu32

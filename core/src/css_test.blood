@@ -3312,3 +3312,61 @@ test "image-set() picks the image Chrome prints: 1x, a supported type, else the 
     let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert css_test_sty(st, tree, "a").background_image_url == "bloodpdf://mr-img-0"
 }
+
+test "animations print at time 0: first keyframe, fill modes, delays, directions, interpolation" {
+    let css = """
+        @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+        @keyframes grow { from { width: 50px } to { width: 300px } }
+        @keyframes toonly { to { background-color: #00aa00 } }
+        @keyframes col { 0% { color: #ffff00 } 50% { color: #00ffff } 100% { color: #ffffff } }
+        @-webkit-keyframes slide { from { transform: translateX(100px) } to { transform: none } }
+        div { background-color: #cc0000 }
+        #a1 { animation: fade 10s }
+        #a2 { animation: fade 10s 5s }
+        #a3 { animation: fade 10s 5s backwards }
+        #a4 { animation: fade 10s linear -5s }
+        #a5 { animation: fade 10s paused }
+        #a9 { animation: grow 10s linear -5s }
+        #a10 { animation: toonly 10s linear -5s }
+        #a11 { animation: fade 10s reverse }
+        #a12 { animation: col 10s linear -5s }
+        #a13 { animation: fade 10s steps(4) -5s }
+        #a14 { animation-name: fade; animation-duration: 10s; animation-delay: 2s; animation-fill-mode: both }
+        #a16 { animation: fade 10s infinite alternate -15s linear }
+        #a17 { animation: nosuch 10s }
+        #a18 { animation: fade 0s }
+        #a19 { -webkit-animation: slide 10s }
+        #a20 { animation: fade 10s -20s forwards }
+    """
+    let html = """
+        <html><body>
+        <div id="a1">x</div><div id="a2">x</div><div id="a3">x</div><div id="a4">x</div><div id="a5">x</div>
+        <div id="a9">x</div><div id="a10">x</div><div id="a11">x</div><div id="a12">x</div><div id="a13">x</div>
+        <div id="a14">x</div><div id="a16">x</div><div id="a17">x</div><div id="a18">x</div><div id="a19">x</div>
+        <div id="a20">x</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_approx(css_test_sty(st, tree, "a1").opacity, 0.0)
+    // A positive delay with no backwards fill: no effect yet.
+    assert css_test_approx(css_test_sty(st, tree, "a2").opacity, 1.0)
+    assert css_test_approx(css_test_sty(st, tree, "a3").opacity, 0.0)
+    // A negative delay starts it part way.
+    assert css_test_approx(css_test_sty(st, tree, "a4").opacity, 0.5)
+    assert css_test_approx(css_test_sty(st, tree, "a5").opacity, 0.0)
+    assert css_test_approx(css_test_sty(st, tree, "a9").width.value, 131.25)
+    // A missing 0% keyframe is the element's own value.
+    assert css_test_sty(st, tree, "a10").background_color == Color.rgb(102, 85, 0)
+    assert css_test_approx(css_test_sty(st, tree, "a11").opacity, 1.0)
+    assert css_test_sty(st, tree, "a12").color == Color.rgb(0, 255, 255)
+    assert css_test_approx(css_test_sty(st, tree, "a13").opacity, 0.5)
+    assert css_test_approx(css_test_sty(st, tree, "a14").opacity, 0.0)
+    assert css_test_approx(css_test_sty(st, tree, "a16").opacity, 0.5)
+    assert css_test_approx(css_test_sty(st, tree, "a17").opacity, 1.0)
+    // A 0s animation has ended at time 0 (no forwards fill: no effect).
+    assert css_test_approx(css_test_sty(st, tree, "a18").opacity, 1.0)
+    assert css_test_sty(st, tree, "a19").transforms.len() == 1u64
+    // Ended with a forwards fill: the last keyframe.
+    assert css_test_approx(css_test_sty(st, tree, "a20").opacity, 1.0)
+}

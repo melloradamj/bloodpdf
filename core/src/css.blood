@@ -72,6 +72,62 @@ priv fn css_is_ident_char(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b >= 128
 }
 
+// An identifier in a selector from `pos` (left after it), with CSS escapes decoded (CSS Syntax 3
+// §4.3.7): `\/` is `/`, `\31 ` is `1`. Tailwind's class names need them (`w-1\/2`, `sm\:p-4`).
+priv fn css_read_ident(s: str, mut pos: u64) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.new()
+    while pos < n {
+        let b = s.byte(pos)
+        if css_is_ident_char(b) {
+            out.push_byte(b)
+            pos += 1
+            continue
+        }
+        if b != '\\' || pos + 1 >= n || s.byte(pos + 1) == '\n' {
+            break
+        }
+        let c = s.byte(pos + 1)
+        if css_hex_digit(c) is .Some(_) {
+            let val: u32 = 0
+            let k = pos + 1
+            let cnt: u32 = 0
+            while k < n && cnt < 6 {
+                let .Some(d) = css_hex_digit(s.byte(k)) else { break }
+                val = val * 16 + d.to_u32()
+                k += 1
+                cnt += 1
+            }
+            if k < n && css_is_space(s.byte(k)) { k += 1 }
+            let cp = if val == 0 || val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) { 0xFFFDu32 } else { val }
+            css_push_utf8(mut out, cp)
+            pos = k
+        } else {
+            out.push_byte(c)
+            pos += 2
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn css_push_utf8(mut buf: std.bytes.Bytes, val: u32) {
+    if val < 0x80 {
+        buf.push_byte(val.to_u8())
+    } else if val < 0x800 {
+        buf.push_byte((0xC0 | (val >> 6)).to_u8())
+        buf.push_byte((0x80 | (val & 0x3F)).to_u8())
+    } else if val < 0x10000 {
+        buf.push_byte((0xE0 | (val >> 12)).to_u8())
+        buf.push_byte((0x80 | ((val >> 6) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | (val & 0x3F)).to_u8())
+    } else {
+        buf.push_byte((0xF0 | (val >> 18)).to_u8())
+        buf.push_byte((0x80 | ((val >> 12) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | ((val >> 6) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | (val & 0x3F)).to_u8())
+    }
+}
+
 priv fn css_strip_quotes(s: str) -> str {
     let t = s.trim()
     let n = t.len()
@@ -3975,11 +4031,9 @@ priv fn css_parse_compound_depth(s: str, mut pos: u64, depth: u32) -> Option<Css
         } else if b == '#' {
             pos += 1
             let start = pos
-            while pos < n && css_is_ident_char(s.byte(pos)) {
-                pos += 1
-            }
+            let ident = css_read_ident(s, mut pos)
             if pos > start {
-                id = css_slice(s, start, pos)
+                id = ident
                 consumed_any = true
             } else {
                 return .None
@@ -3987,11 +4041,9 @@ priv fn css_parse_compound_depth(s: str, mut pos: u64, depth: u32) -> Option<Css
         } else if b == '.' {
             pos += 1
             let start = pos
-            while pos < n && css_is_ident_char(s.byte(pos)) {
-                pos += 1
-            }
+            let ident = css_read_ident(s, mut pos)
             if pos > start {
-                classes.push(css_slice(s, start, pos))
+                classes.push(ident)
                 consumed_any = true
             } else {
                 return .None

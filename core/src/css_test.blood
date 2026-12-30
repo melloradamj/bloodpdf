@@ -2721,3 +2721,28 @@ test "css -webkit- aliases Chrome still reads are the standard properties" {
     // The alias and the standard name are one property: the later declaration wins.
     assert css_test_sty(st, tree, "h").transforms.is_empty()
 }
+
+test "css selectors decode escapes in class and id names (Tailwind w-1/2, sm:p-4)" {
+    let html = """
+        <html><head><style>
+        .w-1\\/2 { width: 50% }
+        .sm\\:p-4 { padding: 4px }
+        .\\31 0 { color: #ff0000 }
+        #a\\.b { color: #00ff00 }
+        .bg-black\\/10 { background-color: #ff0000; @supports (color: red) { color: #0000ff } }
+        .x\\[3px\\] { margin-top: 3px }
+        </style></head><body>
+        <div id="w" class="w-1/2 sm:p-4">a</div><p id="t" class="10">b</p><p id="a.b">c</p><div id="n" class="bg-black/10 x[3px]">d</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let w = css_test_sty(st, tree, "w")
+    assert w.width.kind == LengthKind.Percent && css_test_approx(w.width.pct, 50.0)
+    assert css_test_approx(w.padding_top.resolve(0.0), 3.0)
+    assert css_test_sty(st, tree, "t").color == Color.rgb(255, 0, 0)
+    assert css_test_sty(st, tree, "a.b").color == Color.rgb(0, 255, 0)
+    let n = css_test_sty(st, tree, "n")
+    assert n.background_color == Color.rgb(255, 0, 0) && n.color == Color.rgb(0, 0, 255)
+    assert css_test_approx(n.margin_top.resolve(0.0), 2.25)
+}

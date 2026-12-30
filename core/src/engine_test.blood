@@ -3352,6 +3352,8 @@ test "animations bloodpdf cannot print like Chrome warn" {
     assert engine_test_warning_prefix(b.warnings.view_of(), "unsupported CSS value: animation that starts or ends")
     let c = render_html_to_pdf("<html><head><style>@keyframes f { from { opacity: 0 } } p { animation: f 1s infinite }</style></head><body><p>x</p></body></html>", opts)
     assert !engine_test_warning_prefix(c.warnings.view_of(), "unsupported CSS")
+    let d = render_html_to_pdf("<html><head><style>@keyframes t { from { translate: 0 10px } } p { animation: t 1s }</style></head><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(d.warnings.view_of(), "unsupported CSS value: animation of translate")
 }
 
 test "an open dialog and a marquee warn; a closed dialog is not drawn" {

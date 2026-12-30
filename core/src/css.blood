@@ -4299,6 +4299,12 @@ priv fn css_apply_keyframes_at(mut style: ComputedStyle, parent: ComputedStyle, 
         }
     }
     for p in props {
+        // translate, rotate and scale combine with transform when the cascade ends; bloodpdf does
+        // not animate them.
+        if p == "translate" || p == "rotate" || p == "scale" {
+            if node_props.anim_warn.is_empty() { node_props.anim_warn = p.clone() }
+            continue
+        }
         let lo_off: f64 = 0.0
         let lo_val: Option<str> = .None
         let lo_tim = timing.clone()
@@ -11776,7 +11782,7 @@ pub fn CssStyleSession.warn_unsupported_props(mut s: CssStyleSession, mut warnin
     }
     if !s.node_props.anim_warn.is_empty() {
         let prop = s.node_props.anim_warn.clone()
-        let msg = "unsupported CSS value: animation of $prop between keyframes"
+        let msg = "unsupported CSS value: animation of $prop"
         if !(for w in warnings { if w == msg { break true } } else { false }) {
             warnings.push(msg)
         }

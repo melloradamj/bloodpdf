@@ -12825,7 +12825,7 @@ priv fn layout_table_box_impl(
     forced_outer_w: Option<f64>,
 ) -> LayoutBox {
     let sid = state.styled.node_style_id(node_id)
-    let s = state.styled.pool.styles[sid.to_u64()]
+    let s = state.styled.pool.styles[sid.to_u64()].clone()
     let table_allow_lazy = state.allow_lazy_table_here
         && s.height.is_auto()
         && s.min_height.resolve(avail_h) <= 0.0
@@ -12958,6 +12958,17 @@ priv fn layout_table_box_impl(
             style_id: 0u32
             rows: move rows
         })
+    }
+
+    for hi in 0..header_sections.len() {
+        table_fold_section_borders(mut state, mut header_sections[hi], num_cols, is_collapse, true)
+    }
+    for bi in 0..body_sections.len() {
+        let gb = !table_allow_lazy || body_sections[bi].rows.len() < 128u64
+        table_fold_section_borders(mut state, mut body_sections[bi], num_cols, is_collapse, gb)
+    }
+    for fi in 0..footer_sections.len() {
+        table_fold_section_borders(mut state, mut footer_sections[fi], num_cols, is_collapse, true)
     }
 
     if num_cols == 0u64 {
@@ -13985,6 +13996,155 @@ priv fn table_node_clamped_border(state: LayoutState, node_id: u32, side: u8) ->
     table_clamp_border_side(b)
 }
 
+// CSS 2.1 §17.6.2: in the collapsing border model the borders of rows and row groups take part
+// in the conflict resolution with the cells' borders (on a tie the cell's wins, then the row's,
+// then the row group's), so a <tr> border takes layout space between two rows as a cell border
+// does (Tailwind's `divide-y` on a <tbody>, `border-b` on a <thead>). They are folded into the
+// cells' styles, so every reader of a cell border (row heights, the table's outer half borders,
+// streamed batches, page-break seams) sees them, and taken off the row and group boxes, which
+// would paint them again. In the separated model rows and row groups have no borders (CSS 2.1
+// §17.6.1): they are only taken off. Folding again is a no-op (the cells already hold the
+// winner and the rows have no border left).
+priv fn table_side_set(b: BorderSide) -> bool {
+    b.style != BorderStyle.None && b.width > 0.0
+}
+
+// Merges the given row / group sides into one cell's style (a side that is `none` changes nothing).
+priv fn table_fold_cell_sides(mut state: LayoutState, cell_id: u32, t: BorderSide, b: BorderSide, l: BorderSide, r: BorderSide) -> () {
+    if !table_side_set(t) && !table_side_set(b) && !table_side_set(l) && !table_side_set(r) {
+        return
+    }
+    let csid = state.styled.node_style_id(cell_id)
+    let cs = state.styled.pool.styles[csid.to_u64()]
+    let ct = table_clamp_border_side(cs.border_top)
+    let cb = table_clamp_border_side(cs.border_bottom)
+    let cl = table_clamp_border_side(cs.border_left)
+    let cr = table_clamp_border_side(cs.border_right)
+    let nt = table_win_border(ct, t)
+    let nb = table_win_border(cb, b)
+    let nl = table_win_border(cl, l)
+    let nr = table_win_border(cr, r)
+    if bside_same(nt, ct) && bside_same(nb, cb) && bside_same(nl, cl) && bside_same(nr, cr) {
+        return
+    }
+    let ms = state.styled.pool.get(csid)
+    if !bside_same(nt, ct) { ms.border_top = nt }
+    if !bside_same(nb, cb) { ms.border_bottom = nb }
+    if !bside_same(nl, cl) { ms.border_left = nl }
+    if !bside_same(nr, cr) { ms.border_right = nr }
+    state.styled.node_style[cell_id.to_u64()] = state.styled.pool.intern(move ms)
+}
+
+// The style `sid` without borders (the same id when it has none).
+priv fn table_style_without_borders(mut state: LayoutState, sid: u32) -> u32 {
+    let st = state.styled.pool.styles[sid.to_u64()]
+    if !table_side_set(st.border_top) && !table_side_set(st.border_bottom) && !table_side_set(st.border_left) && !table_side_set(st.border_right) {
+        return sid
+    }
+    let ms = state.styled.pool.get(sid)
+    ms.border_top = BorderSide.none()
+    ms.border_right = BorderSide.none()
+    ms.border_bottom = BorderSide.none()
+    ms.border_left = BorderSide.none()
+    state.styled.pool.intern(move ms)
+}
+
+// One row (a streamed <tbody> batch: no rowspans, no row group borders).
+priv fn table_fold_row_borders(mut state: LayoutState, row: TableRowInfo, num_cols: u64, is_collapse: bool) -> () {
+    let rsid = state.styled.node_style_id(row.node_id)
+    let rs = state.styled.pool.styles[rsid.to_u64()]
+    let rt = table_clamp_border_side(rs.border_top)
+    let rb = table_clamp_border_side(rs.border_bottom)
+    let rl = table_clamp_border_side(rs.border_left)
+    let rr = table_clamp_border_side(rs.border_right)
+    if !table_side_set(rt) && !table_side_set(rb) && !table_side_set(rl) && !table_side_set(rr) {
+        return
+    }
+    if is_collapse {
+        for ci in 0..row.cells.len() {
+            let cell = row.cells[ci]
+            let c0 = cell.col.to_u64()
+            let l = if c0 == 0u64 { rl } else { BorderSide.none() }
+            let r = if c0 + cell.colspan.to_u64() >= num_cols { rr } else { BorderSide.none() }
+            let b = if cell.rowspan <= 1u16 { rb } else { BorderSide.none() }
+            table_fold_cell_sides(mut state, cell.node_id, rt, b, l, r)
+        }
+    }
+    state.styled.node_style[row.node_id.to_u64()] = table_style_without_borders(mut state, rsid)
+}
+
+// A whole row group. `group_bottom`: the group's last row is known to be its last (not a streamed
+// <tbody> whose later rows come in batches); otherwise its bottom border stays on the group box.
+priv fn table_fold_section_borders(mut state: LayoutState, mut sec: TableSectionInfo, num_cols: u64, is_collapse: bool, group_bottom: bool) -> () {
+    let n = sec.rows.len()
+    let gt = BorderSide.none()
+    let gb = BorderSide.none()
+    let gl = BorderSide.none()
+    let gr = BorderSide.none()
+    if sec.node_id is .Some(_) {
+        let gs = state.styled.pool.styles[sec.style_id.to_u64()]
+        gt = table_clamp_border_side(gs.border_top)
+        gb = table_clamp_border_side(gs.border_bottom)
+        gl = table_clamp_border_side(gs.border_left)
+        gr = table_clamp_border_side(gs.border_right)
+    }
+    let any_rowspan = false
+    let row_bot: Vec<BorderSide> = Vec.with_capacity<BorderSide>(n)
+    for ri in 0..n {
+        let rs = state.styled.pool.styles[state.styled.node_style_id(sec.rows[ri].node_id).to_u64()]
+        row_bot.push(table_clamp_border_side(rs.border_bottom))
+        for ci in 0..sec.rows[ri].cells.len() {
+            if sec.rows[ri].cells[ci].rowspan > 1u16 { any_rowspan = true }
+        }
+    }
+    if is_collapse && n > 0u64 {
+        let g_any = table_side_set(gt) || table_side_set(gb) || table_side_set(gl) || table_side_set(gr)
+        for ri in 0..n {
+            let row = sec.rows[ri]
+            let rs = state.styled.pool.styles[state.styled.node_style_id(row.node_id).to_u64()]
+            let rt = table_clamp_border_side(rs.border_top)
+            let rl = table_clamp_border_side(rs.border_left)
+            let rr = table_clamp_border_side(rs.border_right)
+            if !g_any && !any_rowspan && !table_side_set(rt) && !table_side_set(row_bot[ri]) && !table_side_set(rl) && !table_side_set(rr) {
+                continue
+            }
+            for ci in 0..row.cells.len() {
+                let cell = row.cells[ci]
+                let c0 = cell.col.to_u64()
+                let end_r = std.num.min(n, ri + std.num.max(1u64, cell.rowspan.to_u64())) - 1u64
+                let t = if ri == 0u64 { table_win_border(rt, gt) } else { rt }
+                let b = if end_r + 1u64 == n && group_bottom { table_win_border(row_bot[end_r], gb) } else { row_bot[end_r] }
+                let l = if c0 == 0u64 { table_win_border(rl, gl) } else { BorderSide.none() }
+                let r = if c0 + cell.colspan.to_u64() >= num_cols { table_win_border(rr, gr) } else { BorderSide.none() }
+                table_fold_cell_sides(mut state, cell.node_id, t, b, l, r)
+            }
+        }
+    }
+    for ri in 0..n {
+        let rid = sec.rows[ri].node_id
+        state.styled.node_style[rid.to_u64()] = table_style_without_borders(mut state, state.styled.node_style_id(rid))
+    }
+    if sec.node_id is .Some(gid) {
+        let nsid = if group_bottom || !is_collapse {
+            table_style_without_borders(mut state, sec.style_id)
+        } else {
+            // Keep only the bottom border on the box of a streamed <tbody> (drawn as before).
+            let st = state.styled.pool.styles[sec.style_id.to_u64()]
+            if table_side_set(st.border_top) || table_side_set(st.border_left) || table_side_set(st.border_right) {
+                let ms = state.styled.pool.get(sec.style_id)
+                ms.border_top = BorderSide.none()
+                ms.border_left = BorderSide.none()
+                ms.border_right = BorderSide.none()
+                state.styled.pool.intern(move ms)
+            } else {
+                sec.style_id
+            }
+        }
+        sec.style_id = nsid
+        state.styled.node_style[gid.to_u64()] = nsid
+    }
+}
+
 priv fn table_rowspan_h_neighbor(
     state: LayoutState,
     rows: [TableRowInfo],
@@ -14486,6 +14646,14 @@ priv fn layout_one_lazy_row_in_state(
     ri: u64,
     mut fonts: FontRegistry,
 ) -> LayoutBox {
+    // Streamed rows did not go through layout_table_box_impl: fold their row borders now
+    // (this row and the next one, whose top border meets this row's bottom).
+    let num_cols = lazy.sections[sec_idx].col_w.len()
+    let is_collapse = lazy.sections[sec_idx].is_collapse
+    let n_rows = lazy.sections[sec_idx].rows.len()
+    for fr in ri..std.num.min(n_rows, ri + 2u64) {
+        table_fold_row_borders(mut state, lazy.sections[sec_idx].rows[fr], num_cols, is_collapse)
+    }
     layout_table_single_row_placed(
         mut state,
         mut fonts,
@@ -14617,13 +14785,23 @@ priv fn compute_row_edge_borders(
         return out
     }
     let cells = rows[ri].cells
+    // The row's own border takes part as well (table_fold_row_borders: this row may not be
+    // folded into its cells yet).
+    let rnid = rows[ri].node_id.to_u64()
+    let rsid = if rnid < node_style.len() { node_style[rnid].to_u64() } else { 0u64 }
+    let row_side = if rsid < style_pool.styles.len() {
+        let rst = style_pool.styles[rsid]
+        table_clamp_border_side(if is_bottom { rst.border_bottom } else { rst.border_top })
+    } else {
+        BorderSide.none()
+    }
     for ci in 0..cells.len() {
         let cell = cells[ci]
         let nid = cell.node_id.to_u64()
         let sid = if nid < node_style.len() { node_style[nid].to_u64() } else { 0u64 }
         let side = if sid < style_pool.styles.len() {
             let st = style_pool.styles[sid]
-            table_clamp_border_side(if is_bottom { st.border_bottom } else { st.border_top })
+            table_win_border(table_clamp_border_side(if is_bottom { st.border_bottom } else { st.border_top }), row_side)
         } else {
             BorderSide.none()
         }

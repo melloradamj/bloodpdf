@@ -3102,3 +3102,27 @@ test "engine warns for unread CSS properties in the late rows of a streamed tabl
     assert u[0] == "zoom"
     assert u[1] == "hanging-punctuation"
 }
+
+// In the separated borders model rows have no borders (CSS 2.1 §17.6.1): Chrome draws none.
+test "separated table: a row's border is not drawn" {
+    let html = """
+    <html><body style="margin:0"><table style="border-collapse:separate"><tr style="border-bottom:3px solid rgb(255,0,0)"><td style="padding:2px 8px">A</td></tr><tr><td>B</td></tr></table></body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "%PDF-1.7")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "1 0 0 rg")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "1 0 0 RG")
+}
+
+// A streamed <tbody> (128 rows and more) folds its rows' borders too (Tailwind's divide-y on a
+// long statement): a row border takes as much room as the same border on the row's cells.
+test "engine: a streamed table's row borders take room like cell borders" {
+    let opts = RenderOptions.default()
+    let on_rows = render_html_to_pdf(engine_test_streamed_tfoot_table(400u64, "table{border-collapse:collapse}tr{border-bottom:8px solid red}", ""), opts)
+    let on_cells = render_html_to_pdf(engine_test_streamed_tfoot_table(400u64, "table{border-collapse:collapse}td,th{border-bottom:8px solid red}", ""), opts)
+    let none = render_html_to_pdf(engine_test_streamed_tfoot_table(400u64, "table{border-collapse:collapse}", ""), opts)
+    assert on_cells.page_count > none.page_count
+    assert on_rows.page_count == on_cells.page_count
+}

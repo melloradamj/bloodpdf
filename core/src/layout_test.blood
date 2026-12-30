@@ -5322,3 +5322,37 @@ test "layout content url() on ::before and ::after is a picture at its natural s
     assert svgs.len() == 1 && lt_approx(svgs[0].w, 12.0, 0.01) && lt_approx(svgs[0].h, 12.0, 0.01)
     assert lt_approx(lt_run_with(lo, "Icon").x, 16.5, 0.1)
 }
+
+// Tailwind's divide-y on a <tbody> puts border-bottom on the rows. In the collapsing border model
+// row and row group borders take part in the conflict resolution with the cells' (CSS 2.1
+// §17.6.2), so they take room between the rows like cell borders; they were drawn around the
+// row box without taking any room, overlapping the next row's text.
+test "collapsed table: row and row group borders take room like cell borders" {
+    let html = """
+    <html><body style="margin:0;font-size:10pt">
+      <table id="t" style="border-collapse:collapse">
+        <thead style="border-bottom:4px solid blue"><tr><td id="h" style="padding:0">H</td></tr></thead>
+        <tbody>
+          <tr style="border-bottom:2px solid red"><td id="a" style="padding:0">A</td></tr>
+          <tr style="border-bottom:2px solid red"><td id="b" style="padding:0">B</td></tr>
+          <tr><td id="c" style="padding:0">C</td></tr>
+        </tbody>
+      </table>
+      <table style="border-collapse:collapse"><tr><td id="p" style="padding:0">P</td></tr><tr><td id="q" style="padding:0">Q</td></tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let a = lt_must_id(lo, "a").rect
+    let b = lt_must_id(lo, "b").rect
+    let c = lt_must_id(lo, "c").rect
+    let h = lt_must_id(lo, "h").rect
+    let p = lt_must_id(lo, "p").rect
+    let q = lt_must_id(lo, "q").rect
+    let plain = q.y - p.y
+    // Half of each border goes to the cells on either side: the 4px (3pt) <thead> border puts
+    // 1.5pt in the header row and 1.5pt in row A; each 2px (1.5pt) row border 0.75pt per side.
+    assert lt_approx(a.y - h.y, plain + 1.5, 0.01)
+    assert lt_approx(a.h, plain + 1.5 + 0.75, 0.01)
+    assert lt_approx(b.y - a.y, plain + 2.25, 0.01)
+    assert lt_approx(c.y - b.y, plain + 1.5, 0.01)
+}

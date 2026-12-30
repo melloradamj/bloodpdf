@@ -3081,7 +3081,7 @@ test "engine warns once per render for each CSS property it does not read" {
     let html = """
     <html><head><style>
       .a { filter: blur(2px); color: oklch(0.5 0.1 200); cursor: pointer; transition: all 1s; -webkit-font-smoothing: antialiased; }
-      .b { filter: none; mask-image: linear-gradient(red, blue); --brand: red; -moz-user-select: none; -webkit-transform: none; }
+      .b { filter: none; shape-outside: circle(50%); --brand: red; -moz-user-select: none; -webkit-transform: none; }
       .c { -webkit-box-reflect: below; user-select: none; print-color-adjust: exact; -webkit-print-color-adjust: exact; will-change: transform; pointer-events: none; text-size-adjust: 100%; -webkit-text-decoration: underline; }
       .d { margin-inline-start: 4px; border-block-end-color: red; inset-inline-end: 0; inline-size: 10px; scroll-margin-top: 4px; }
       svg rect { fill: red }
@@ -3099,7 +3099,7 @@ test "engine warns once per render for each CSS property it does not read" {
     // Page CSS reaches SVG shapes (svg rect { fill }), and an SVG element's style="" fill is read.
     assert u.len() == 6
     assert u[0] == "filter"
-    assert u[1] == "mask-image"
+    assert u[1] == "shape-outside"
     assert u[2] == "-webkit-box-reflect"
     assert u[3] == "writing-mode"
     assert u[4] == "paint-order"
@@ -3125,7 +3125,7 @@ test "engine warns only for unread CSS properties in rules an element matches" {
     <style>
       html { zoom: 1 }
       .one { filter: blur(1px) }
-      .q::before { content: "a"; mask-image: none }
+      .q::before { content: "a"; shape-outside: none }
       li::marker { text-emphasis-style: dot }
       .f::first-letter { hanging-punctuation: first }
       .never::after { content: "b"; backdrop-filter: blur(1px) }
@@ -3137,7 +3137,7 @@ test "engine warns only for unread CSS properties in rules an element matches" {
     assert u.len() == 5
     assert u[0] == "zoom"
     assert u[1] == "filter"
-    assert u[2] == "mask-image"
+    assert u[2] == "shape-outside"
     assert u[3] == "text-emphasis-style"
     assert u[4] == "hanging-punctuation"
 }
@@ -3284,4 +3284,42 @@ test "engine streamed table rows match tr:last-child only at the table's end" {
     assert res.page_count >= 3u32
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "1 0 0 rg") == 1u32
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0 1 0 rg") == 1u32
+}
+
+test "engine fx: background-clip text, text stroke, masks and border-image write their PDF operators without warnings" {
+    let html = """
+    <html><head><style>
+      body { margin: 0 }
+      h1 { font-size: 40px; background: linear-gradient(90deg, red, blue); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent }
+      .st { -webkit-text-stroke: 1px #0000ff; color: #ffffff }
+      .m { width: 100px; height: 50px; background: #c00; -webkit-mask-image: linear-gradient(black, transparent) }
+      .l { width: 100px; height: 50px; background: #c00; mask: linear-gradient(white, black) luminance }
+      .bi { width: 100px; height: 50px; border: 10px solid transparent; border-image: linear-gradient(red, blue) 1 }
+      .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0) }
+    </style></head><body>
+      <h1>Gradient</h1><p class="st">Stroked</p><div class="m"></div><div class="l"></div><div class="bi"></div>
+      <p>Shown<span class="sr">ReaderOnly</span></p>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    for w in res.warnings { assert !w.starts_with("unsupported CSS") }
+    let pdf = res.pdf_bytes.view_of()
+    // The heading's glyphs make a clip (render mode 7) the gradient fills
+    assert engine_test_bytes_contains_ascii(pdf, "BT\n7 Tr\n")
+    assert engine_test_bytes_contains_ascii(pdf, "0 Tr\n")
+    // A blue 0.75pt stroke over the white fill (render mode 2)
+    assert engine_test_bytes_contains_ascii(pdf, "0 0 1 RG 0.75 w 4 M 2 Tr")
+    // An alpha and a luminosity soft mask
+    assert engine_test_bytes_contains_ascii(pdf, "/SMask << /Type /Mask /S /Alpha /G ")
+    assert engine_test_bytes_contains_ascii(pdf, "/SMask << /Type /Mask /S /Luminosity /G ")
+    // The sr-only text is not drawn
+    assert !engine_test_bytes_contains_ascii(pdf, "ReaderOnly")
+}
+
+test "engine fx: a value bloodpdf cannot draw warns" {
+    let res = render_html_to_pdf("<div style=\"width:10px;height:10px;background:red;mask-image:url(#m)\"></div>", RenderOptions.default())
+    let found = for w in res.warnings { if w == "unsupported CSS value: mask-image: url(#id)" { break true } } else { false }
+    assert found
 }

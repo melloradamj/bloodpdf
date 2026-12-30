@@ -1673,6 +1673,58 @@ priv fn svg_collect_clip_ops(
     rule
 }
 
+// The shapes of the SVG <clipPath> with id `id`, as an HTML element's `clip-path: url(#id)` uses
+// them: in CSS px of the element's user space (its reference box's top-left corner is the
+// origin), or with clipPathUnits="objectBoundingBox" in fractions of the reference box (CSS
+// Masking 1 §6.1). None when the document has no <clipPath> with that id. The tag of a child
+// it cannot draw (text, a group) goes into `unsupported`.
+pub fn svg_clip_path_for_html(dom: DomTree, id: str, mut unsupported: str) -> Option<ClipPathSpec> {
+    let found = for i in 0..dom.nodes.len() {
+        if dom.nodes[i].kind == NodeKind.Element && dom.nodes[i].is_svg && dom.nodes[i].data_len > 0 {
+            if svg_get_attr_ci(dom, i.to_u32(), "id") is .Some(eid) {
+                if eid.trim() == id { break i.to_u32() }
+            }
+        }
+    } else {
+        DOM_NONE
+    }
+    if found == DOM_NONE || svg_lower_ascii(dom.node_tag(found)) != "clippath" {
+        return .None
+    }
+    // The outermost <svg> holding it gives the ids a <use> inside may name
+    let root = found
+    let p = dom.node_parent(found)
+    while p is .Some(pid) {
+        if dom.nodes[pid.to_u64()].kind != NodeKind.Element || !dom.nodes[pid.to_u64()].is_svg { break }
+        root = pid
+        p = dom.node_parent(pid)
+    }
+    let defs = svg_collect_defs(dom, root)
+    let cid = dom.first_child(found)
+    while cid != DOM_NONE {
+        if dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+            let ctag = svg_lower_ascii(dom.node_tag(cid))
+            let ttag = if ctag == "use" {
+                if svg_parse_href_id(dom, cid) is .Some(rid) {
+                    if defs.ids.lookup(rid) is .Some(tid) { svg_lower_ascii(dom.node_tag(tid)) } else { "path" }
+                } else {
+                    "path"
+                }
+            } else {
+                ctag.clone()
+            }
+            if !packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;title;desc;", ttag) {
+                unsupported = ttag
+            }
+        }
+        cid = dom.next_sibling(cid)
+    }
+    let bbox = if svg_get_attr_ci(dom, found, "clippathunits") is .Some(u) { u.trim() == "objectBoundingBox" } else { false }
+    let ops: Vec<PathOp> = []
+    let rule = svg_collect_clip_ops(dom, found, Matrix2D.identity(), 100.0, 100.0, 16.0, defs, 0, mut ops)
+    .Some(ClipPathSpec.Path { ops, fill_rule: rule, bbox_units: bbox })
+}
+
 priv fn svg_get_clip_path_id(dom: DomTree, node_id: u32) -> Option<str> {
     if svg_get_attr_ci(dom, node_id, "clip-path") is .Some(cp) {
         if svg_parse_url_ref(cp) is .Some(id) {

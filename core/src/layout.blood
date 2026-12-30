@@ -1494,6 +1494,28 @@ priv fn attach_bg_image(mut state: LayoutState, mut fonts: FontRegistry, mut b: 
             }
         }
     }
+    // The pictures of mask-image layers and of border-image, decoded the same way (an SVG
+    // picture: at the size of the first box, the border box for a mask or border image)
+    if state.styled.pool.styles[sid].fx.is_empty() {
+        return
+    }
+    let n_masks = state.styled.pool.styles[sid].fx[0].masks.len()
+    for k in 0..n_masks {
+        let m = state.styled.pool.styles[sid].fx[0].masks[k].clone()
+        if m.image.img_id == 0u32 && !m.image.url.is_empty() {
+            if bg_layer_picture(mut state, mut fonts, m.image.url, m.size, b.rect.w, b.rect.h) is .Some(id) {
+                state.styled.pool.styles[sid].fx[0].masks[k].image.img_id = id
+            }
+        }
+    }
+    if !state.styled.pool.styles[sid].fx[0].border_image.is_empty() {
+        let bi = state.styled.pool.styles[sid].fx[0].border_image[0].clone()
+        if bi.image.img_id == 0u32 && !bi.image.url.is_empty() {
+            if bg_layer_picture(mut state, mut fonts, bi.image.url, BackgroundSize.auto(), b.rect.w, b.rect.h) is .Some(id) {
+                state.styled.pool.styles[sid].fx[0].border_image[0].image.img_id = id
+            }
+        }
+    }
 }
 
 // The picture of a background layer: a raster image, or an SVG picture drawn at its tile size
@@ -3426,7 +3448,7 @@ priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
         // emits no glyphs for it. Runs live on line boxes (not on the hidden element's own
         // box), so the painter's per-box visibility check cannot see them: give hidden text
         // a fully transparent colour, which every text emitter already skips.
-        color: if s.visibility == Visibility.Hidden { Color.transparent() } else { s.color }
+        color: if s.visibility == Visibility.Hidden { Color.transparent() } else { s.text_paint_color() }
         letter_spacing: s.letter_spacing
         word_spacing: s.word_spacing
         white_space: s.white_space
@@ -3601,7 +3623,7 @@ priv fn push_small_caps_word_atoms(
         let eff_sz = if is_low { blink_small_caps_size_pt(s.font_size) } else { s.font_size }
         let seg_props = extract_inline_props(s)
         seg_props.font_size = eff_sz
-        seg_props.shadow_sid = if s.text_shadows.is_empty() { STYLE_NONE } else { style_id }
+        seg_props.shadow_sid = if s.text_shadows.is_empty() && s.text_stroke_w <= 0.0f32 { STYLE_NONE } else { style_id }
         let seg_ascent = fonts.ascent_pt(font_id, s.font_size)
         let seg_descent = -fonts.descent_pt(font_id, s.font_size)
         let seg_lh = resolve_line_height_for_font(fonts, font_id, s)
@@ -3849,7 +3871,7 @@ priv fn push_text_atoms_impl(
     let space_fs = if s.font_variant == FontVariant.AllSmallCaps { blink_small_caps_size_pt(s.font_size) } else { s.font_size }
     let sp_w = fonts.measure_text(space_font_id, " ", space_fs, s.letter_spacing) + s.word_spacing
     let props = extract_inline_props(s)
-    props.shadow_sid = if s.text_shadows.is_empty() { STYLE_NONE } else { style_id }
+    props.shadow_sid = if s.text_shadows.is_empty() && s.text_stroke_w <= 0.0f32 { STYLE_NONE } else { style_id }
     if reset_vertical_align {
         props.vertical_align = VerticalAlign.Baseline
         props.vertical_align_offset = Length.auto()
@@ -4900,7 +4922,7 @@ priv fn first_line_restyle_atom(mut state: LayoutState, mut fonts: FontRegistry,
     a.descent = descent
     a.line_height = lh
     a.props.font_size = s.font_size
-    a.props.color = if s.visibility == Visibility.Hidden { Color.transparent() } else { s.color }
+    a.props.color = if s.visibility == Visibility.Hidden { Color.transparent() } else { s.text_paint_color() }
     a.props.letter_spacing = s.letter_spacing
     a.props.word_spacing = s.word_spacing
     a.props.text_underline = s.text_underline
@@ -6048,6 +6070,12 @@ priv fn apply_run_text_shadow(mut state: LayoutState, r_idx: u32, shadow_sid: u3
     }
     let sh = state.styled.pool.styles[shadow_sid.to_u64()].text_shadows.clone()
     state.runs.set_run_shadows(r_idx, sh.view_of())
+    // -webkit-text-stroke rides along (InlineTextProps.shadow_sid is set for it too)
+    let sw = state.styled.pool.styles[shadow_sid.to_u64()].text_stroke_w.to_f64()
+    if sw > 0.0 {
+        let sc = state.styled.pool.styles[shadow_sid.to_u64()].text_stroke_color ?? state.styled.pool.styles[shadow_sid.to_u64()].color
+        state.runs.set_run_stroke(r_idx, sw, sc)
+    }
 }
 
 priv fn push_bidi_margin_gap(mut items: Vec<BidiVisItem>, mut owns: Vec<(bool, bool)>, level: u8, width: f64) -> () {
@@ -7205,7 +7233,7 @@ priv fn layout_block_fast_leaf_text(
     let line_h = fm.line_h
     let eff_align = resolve_leaf_text_align(s)
     let font_size = s.font_size
-    let color = s.color
+    let color = s.text_paint_color()
     let letter_spacing = s.letter_spacing
     let run_mark = state.runs.mark()
     let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, font_size, color, content_x, baseline_y, letter_spacing, 0.0, true)
@@ -8889,6 +8917,7 @@ priv fn compute_block_setup(
         && s.font_variant == FontVariant.Normal
         && style_numeric_set(s) == 0u8
         && s.text_shadows.is_empty()
+        && s.text_stroke_w <= 0.0f32
         && s.text_overflow == TextOverflow.Clip
         && s.direction == Direction.Ltr
         && !s.word_break_all
@@ -9394,7 +9423,7 @@ priv fn layout_block_apply_list_marker(
 
     let m_font = fonts.resolve(ms.font_family, ms.font_weight, ms.font_style)
     let cs_fs = ms.font_size
-    let cs_col = ms.color
+    let cs_col = ms.text_paint_color()
     let cs_inside = cs.list_style_inside
     // CSS Lists 3 §3.1: the marker sits on the inline-start side, which is the right in `direction: rtl`
     let m_rtl = cs.direction == Direction.Rtl
@@ -14637,6 +14666,7 @@ priv fn try_layout_plain_table_cell(
         || s.font_variant != FontVariant.Normal
         || style_numeric_set(s) != 0u8
         || !s.text_shadows.is_empty()
+        || s.text_stroke_w > 0.0f32
         || s.text_overflow != TextOverflow.Clip
         || s.direction != Direction.Ltr
         || s.word_break_all
@@ -14688,7 +14718,7 @@ priv fn try_layout_plain_table_cell(
         return .None
     }
     let run_mark = state.runs.mark()
-    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, s.font_size, s.color, content_x, content_y + fm.asc_plus_lead, s.letter_spacing, 0.0, true)
+    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, s.font_size, s.text_paint_color(), content_x, content_y + fm.asc_plus_lead, s.letter_spacing, 0.0, true)
     let text_w = state.runs.run_width(r_idx.to_u64())
     if text_w > cw + 0.01 && s.white_space != WhiteSpace.Nowrap {
         state.runs.rewind(run_mark)
@@ -17662,6 +17692,26 @@ priv fn prepare_numeric_variants(state: LayoutState, mut fonts: FontRegistry) ->
     }
 }
 
+// The styles' rare paint effects ahead of layout: a clip-path: url(#id) becomes the shapes of
+// that SVG <clipPath> (none when there is no such element: Chrome then does not clip), and a
+// value bloodpdf cannot draw warns once, so a caller can render the page another way.
+priv fn prepare_fx_styles(mut state: LayoutState) -> () {
+    for i in 0..state.styled.pool.styles.len() {
+        if state.styled.pool.styles[i].clip_path is ClipPathSpec.Url { id } {
+            let cid = id.clone()
+            let bad: str = ""
+            state.styled.pool.styles[i].clip_path = svg_clip_path_for_html(state.dom, cid, mut bad) ?? ClipPathSpec.None
+            if !bad.is_empty() {
+                push_warning_once(mut state, "unsupported CSS value: clip-path: url(#id) with a <$bad> in the clipPath")
+            }
+        }
+        if !state.styled.pool.styles[i].fx.is_empty() && !state.styled.pool.styles[i].fx[0].unsupported.is_empty() {
+            let u = state.styled.pool.styles[i].fx[0].unsupported.clone()
+            push_warning_once(mut state, "unsupported CSS value: $u")
+        }
+    }
+}
+
 priv fn layout_state_root(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -17669,6 +17719,7 @@ priv fn layout_state_root(
     content_h: f64,
 ) -> LayoutBox {
     prepare_numeric_variants(state, mut fonts)
+    prepare_fx_styles(mut state)
     let body_id = dom_find_body(state.dom)
     let root_box = layout_block_box_inner(
         mut state,

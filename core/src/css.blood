@@ -2528,7 +2528,7 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
 // -webkit- names Chrome still reads as the standard property (Blink's property aliases),
 // checked against Chrome's printed output. Chrome ignores -webkit-text-decoration*, so those
 // are not here.
-const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;perspective;perspective-origin;transform-style;backface-visibility;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphens;"
+const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;perspective;perspective-origin;transform-style;backface-visibility;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphens;background-clip;background-origin;mask;mask-image;mask-size;mask-position;mask-repeat;mask-origin;mask-clip;"
 
 // A declaration's property name with a -webkit- alias replaced by the standard name (lower case).
 priv fn css_webkit_alias(prop: str) -> str {
@@ -2757,7 +2757,7 @@ priv fn css_supports_decl(prop: str, val: str) -> bool {
     if p == "position" {
         return packed_str_has(";static;relative;absolute;fixed;", v)
     }
-    packed_str_has(CSS_DECL_PROPS, p) || packed_str_has(CSS_BDR_PROPS, p)
+    packed_str_has(CSS_DECL_PROPS, p) || packed_str_has(CSS_BDR_PROPS, p) || packed_str_has(CSS_FX_PROPS, p)
         || packed_str_has(";inline-size;block-size;min-inline-size;max-inline-size;min-block-size;max-block-size;", p)
 }
 
@@ -6073,6 +6073,54 @@ priv fn css_join_ws(toks: [str]) -> str {
     out
 }
 
+// The three- and four-value <position> (CSS Values 4 §9.1): keywords each followed by an
+// optional offset from that edge, e.g. `right 10px bottom 20%`. None when `toks` is not one.
+priv fn css_parse_position_offsets(toks: [str], ctx: CssEvalCtx) -> Option<(Length, Length)> {
+    if toks.len() > 4 { return .None }
+    let x: Option<Length> = .None
+    let y: Option<Length> = .None
+    let centers: u32 = 0u32
+    let i: u64 = 0
+    while i < toks.len() {
+        let kw = std.text.ascii_lower_str(toks[i])
+        let k = packed_str_idx(";left;right;top;bottom;center;", kw)
+        if k < 0 { return .None }
+        let off: Option<Length> = if i + 1 < toks.len() && k != 4 && packed_str_idx(";left;right;top;bottom;center;", std.text.ascii_lower_str(toks[i + 1])) < 0 {
+            let .Some(l) = css_len(toks[i + 1], ctx) else { return .None }
+            i += 1
+            .Some(l)
+        } else {
+            .None
+        }
+        i += 1
+        // From the far edge: 100% less the offset
+        let v = if off is .Some(l) {
+            if k == 1 || k == 3 {
+                if l.kind == LengthKind.Percent { Length.percent(100.0 - l.pct) } else { Length.calc(-l.value, 100.0 - l.pct) }
+            } else {
+                l
+            }
+        } else if k == 1 || k == 3 {
+            Length.percent(100.0)
+        } else if k == 4 {
+            Length.percent(50.0)
+        } else {
+            Length.percent(0.0)
+        }
+        if k == 0 || k == 1 {
+            if x.is_some() { return .None }
+            x = .Some(v)
+        } else if k == 2 || k == 3 {
+            if y.is_some() { return .None }
+            y = .Some(v)
+        } else {
+            centers += 1u32
+        }
+    }
+    if centers > 0u32 && x.is_some() && y.is_some() { return .None }
+    .Some((x ?? Length.percent(50.0), y ?? Length.percent(50.0)))
+}
+
 priv fn css_parse_position_2d(raw: str, ctx: CssEvalCtx, default_pct: f64) -> (Length, Length) {
     let toks = css_split_ws_tokens(raw)
     let x = Length.percent(default_pct)
@@ -6086,6 +6134,9 @@ priv fn css_parse_position_2d(raw: str, ctx: CssEvalCtx, default_pct: f64) -> (L
         if t0 == "bottom" { return (Length.percent(50.0), Length.percent(100.0)) }
         if css_parse_pos_axis(toks[0], true, ctx) is .Some(lx) { return (lx, Length.percent(50.0)) }
         return (x, y)
+    }
+    if toks.len() >= 3 {
+        if css_parse_position_offsets(toks.view_of(), ctx) is .Some(xy) { return xy }
     }
     let swap = packed_str_has(";top;bottom;", std.text.ascii_lower_str(toks[0]))
         && packed_str_has(";left;right;center;", std.text.ascii_lower_str(toks[1]))
@@ -6119,6 +6170,57 @@ priv fn css_parse_background_size(raw: str, ctx: CssEvalCtx) -> BackgroundSize {
     BackgroundSize { kind: BackgroundSizeKind.Explicit, width: w, height: h }
 }
 
+// A radius of ellipse(): a length, closest-side (Length.auto()) or farthest-side (Length.none()).
+priv fn css_shape_radius(tl: str, ctx: CssEvalCtx) -> Length {
+    if tl == "farthest-side" { return Length.none() }
+    if tl == "closest-side" { return Length.auto() }
+    parse_length_value(tl, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) ?? Length.auto()
+}
+
+// clip-path: `<basic-shape> || <geometry-box>`, `url(#id)` or none. Returns the shape and the
+// reference box (a box keyword alone is the box itself: inset(0)).
+priv fn css_parse_clip_path_value(raw: str, ctx: CssEvalCtx) -> (ClipPathSpec, u8) {
+    let t = raw.trim()
+    let tl = std.text.ascii_lower_str(t)
+    if tl.starts_with("url(") {
+        let inner = css_strip_quotes(css_slice(t, 4, if t.ends_with(")") { t.len() - 1 } else { t.len() }).trim())
+        let hash = std.text.find(inner, "#") catch { NotFound => inner.len() }
+        if hash + 1 < inner.len() {
+            return (ClipPathSpec.Url { id: css_slice(inner, hash + 1, inner.len()) }, FX_BOX_BORDER)
+        }
+        return (ClipPathSpec.None, FX_BOX_BORDER)
+    }
+    let shape = ClipPathSpec.None
+    let bx = FX_BOX_BORDER
+    let has_box = false
+    for tok in css_split_ws_tokens(t) {
+        let tk = std.text.ascii_lower_str(tok)
+        if css_fx_box_kw(tk) is .Some(b) {
+            if b != FX_BOX_TEXT {
+                bx = b
+                has_box = true
+            }
+        } else if tk.starts_with("path(") && tk.ends_with(")") {
+            let inner = css_slice(tok, 5, tok.len() - 1)
+            let parts = css_split_top_level(inner, ',')
+            let rule = FillRule.NonZero
+            let d: str = ""
+            for part in parts {
+                let pt = part.trim()
+                let pl = std.text.ascii_lower_str(pt)
+                if pl == "evenodd" { rule = FillRule.EvenOdd } else if pl == "nonzero" { rule = FillRule.NonZero } else { d = css_strip_quotes(pt) }
+            }
+            shape = ClipPathSpec.Path { ops: parse_svg_path_d(d), fill_rule: rule, bbox_units: false }
+        } else {
+            shape = css_parse_clip_path(tok, ctx)
+        }
+    }
+    if has_box && shape is ClipPathSpec.None {
+        shape = ClipPathSpec.Inset { top: Length.pt(0.0), right: Length.pt(0.0), bottom: Length.pt(0.0), left: Length.pt(0.0), radii: CornerRadii.zero() }
+    }
+    (shape, bx)
+}
+
 priv fn css_parse_clip_path(raw: str, ctx: CssEvalCtx) -> ClipPathSpec {
     let t = raw.trim()
     let tl = std.text.ascii_lower_str(t)
@@ -6142,14 +6244,20 @@ priv fn css_parse_clip_path(raw: str, ctx: CssEvalCtx) -> ClipPathSpec {
         return ClipPathSpec.None
     }
     if tl.starts_with("circle(") && tl.ends_with(")") {
-        let inner = css_slice(t, 7, t.len() - 1).trim()
+        // A space in front, so `at` with no radius before it is found too
+        let inner_t = css_slice(t, 7, t.len() - 1).trim()
+        let inner = " $inner_t"
         let lower_in = std.text.ascii_lower_str(inner)
         let at_pos = std.text.find(lower_in, " at ") catch { NotFound => inner.len() }
         let r_str = css_slice(inner, 0, at_pos).trim()
-        let radius = if r_str.is_empty() || r_str == "closest-side" {
-            Length.percent(50.0)
+        // closest-side is Length.auto(), farthest-side Length.none() (emit_clip_path)
+        let r_kw = std.text.ascii_lower_str(r_str)
+        let radius = if r_kw.is_empty() || r_kw == "closest-side" {
+            Length.auto()
+        } else if r_kw == "farthest-side" {
+            Length.none()
         } else {
-            parse_length_value(r_str, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) ?? Length.percent(50.0)
+            parse_length_value(r_str, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) ?? Length.auto()
         }
         let (cx, cy) = if at_pos < inner.len() {
             css_parse_position_2d(css_slice(inner, at_pos + 4, inner.len()), ctx, 50.0)
@@ -6159,21 +6267,15 @@ priv fn css_parse_clip_path(raw: str, ctx: CssEvalCtx) -> ClipPathSpec {
         return ClipPathSpec.Circle { radius, cx, cy }
     }
     if tl.starts_with("ellipse(") && tl.ends_with(")") {
-        let inner = css_slice(t, 8, t.len() - 1).trim()
+        // A space in front, so `at` with no radius before it is found too
+        let inner_t = css_slice(t, 8, t.len() - 1).trim()
+        let inner = " $inner_t"
         let lower_in = std.text.ascii_lower_str(inner)
         let at_pos = std.text.find(lower_in, " at ") catch { NotFound => inner.len() }
         let r_str = css_slice(inner, 0, at_pos).trim()
-        let rtoks = css_split_ws_tokens(r_str)
-        let rx = if !rtoks.is_empty() {
-            parse_length_value(rtoks[0], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) ?? Length.percent(50.0)
-        } else {
-            Length.percent(50.0)
-        }
-        let ry = if rtoks.len() >= 2 {
-            parse_length_value(rtoks[1], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) ?? Length.percent(50.0)
-        } else {
-            rx
-        }
+        let rtoks = css_split_ws_tokens(std.text.ascii_lower_str(r_str))
+        let rx = if !rtoks.is_empty() { css_shape_radius(rtoks[0], ctx) } else { Length.auto() }
+        let ry = if rtoks.len() >= 2 { css_shape_radius(rtoks[1], ctx) } else { rx }
         let (cx, cy) = if at_pos < inner.len() {
             css_parse_position_2d(css_slice(inner, at_pos + 4, inner.len()), ctx, 50.0)
         } else {
@@ -6601,6 +6703,9 @@ priv fn css_apply_bg_shorthand(mut style: ComputedStyle, val: str, v_lower: str,
     let sizes: Vec<BackgroundSize> = []
     let positions: Vec<BackgroundPosition> = []
     let repeats: Vec<BackgroundRepeat> = []
+    // background-origin / -clip of each layer: one box keyword is both, two are origin then clip
+    let origins: Vec<u8> = []
+    let clips: Vec<u8> = []
     let color = Color.transparent()
     if layers.is_empty() || packed_str_has(";none;transparent;", v_lower) {
         images.push(BgLayerImage {})
@@ -6617,12 +6722,18 @@ priv fn css_apply_bg_shorthand(mut style: ComputedStyle, val: str, v_lower: str,
         let pos_toks: Vec<str> = []
         let size_toks: Vec<str> = []
         let rep_toks: Vec<str> = []
+        let boxes: Vec<u8> = []
         let img = BgLayerImage {}
         let after_slash = false
         for tok in css_split_ws_tokens(css_space_top_level_slashes(layer)) {
             let tl = std.text.ascii_lower_str(tok)
             if tl == "/" {
                 after_slash = true
+                continue
+            }
+            if packed_str_has(";border-box;padding-box;content-box;text;", tl) {
+                if css_fx_box_kw(tl) is .Some(b) { boxes.push(b) }
+                after_slash = false
                 continue
             }
             if tl.contains("gradient(") || tl.starts_with("url(") {
@@ -6658,8 +6769,16 @@ priv fn css_apply_bg_shorthand(mut style: ComputedStyle, val: str, v_lower: str,
         }
         sizes.push(if size_toks.is_empty() { BackgroundSize.auto() } else { css_parse_background_size(css_join_ws(size_toks.view_of()), ctx) })
         repeats.push(css_parse_bg_repeat(css_join_ws(rep_toks.view_of())) ?? BackgroundRepeat.repeat())
+        let o = if boxes.is_empty() || boxes[0] == FX_BOX_TEXT { FX_BOX_PADDING } else { boxes[0] }
+        origins.push(o)
+        clips.push(if boxes.len() >= 2 { boxes[1] } else if boxes.len() == 1 { boxes[0] } else { FX_BOX_BORDER })
     }
     style.background_color = color
+    if !style.fx.is_empty() || !css_fx_all(origins.view_of(), FX_BOX_PADDING) || !css_fx_all(clips.view_of(), FX_BOX_BORDER) {
+        css_fx_ensure(mut style)
+        style.fx[0].bg_origin = origins
+        style.fx[0].bg_clip = clips
+    }
     let first = true
     let more_i: Vec<BgLayerImage> = []
     for img in move images {
@@ -6680,6 +6799,517 @@ priv fn css_apply_bg_shorthand(mut style: ComputedStyle, val: str, v_lower: str,
     style.bg_more_sizes = move more_s
     style.bg_more_positions = move more_p
     style.bg_more_repeats = move more_r
+}
+
+// ============================================================================
+// Rare paint effects (ComputedStyle.fx): background-clip / -origin, mask-*, clip, border-image,
+// and -webkit-text-fill-color / -webkit-text-stroke
+// ============================================================================
+
+const CSS_FX_PROPS: str = ";background-clip;background-origin;mask;mask-image;mask-size;mask-position;mask-repeat;mask-origin;mask-clip;mask-mode;mask-composite;-webkit-mask-composite;clip;border-image;border-image-source;border-image-slice;border-image-width;border-image-outset;border-image-repeat;-webkit-text-fill-color;-webkit-text-stroke;-webkit-text-stroke-width;-webkit-text-stroke-color;"
+
+// The style's StyleFx, made when it has none.
+priv fn css_fx_ensure(mut style: ComputedStyle) {
+    if style.fx.is_empty() { style.fx.push(StyleFx {}) }
+}
+
+// A box keyword of background-clip / -origin, mask-clip / -origin or clip-path; None if `tl` is
+// not one. SVG's fill-box is the content box and stroke-box / view-box the border box of a CSS
+// box (CSS Masking 1 §8.1).
+priv fn css_fx_box_kw(tl: str) -> Option<u8> {
+    match packed_str_idx(";border-box;padding-box;content-box;text;margin-box;fill-box;stroke-box;view-box;", tl) {
+        0 => .Some(FX_BOX_BORDER)
+        1 => .Some(FX_BOX_PADDING)
+        2 => .Some(FX_BOX_CONTENT)
+        3 => .Some(FX_BOX_TEXT)
+        4 => .Some(FX_BOX_MARGIN)
+        5 => .Some(FX_BOX_CONTENT)
+        6 | 7 => .Some(FX_BOX_BORDER)
+        _ => .None
+    }
+}
+
+// A comma list of box keywords (background-clip and the like); None when one is not a box.
+priv fn css_fx_box_list(v_lower: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for it in css_split_top_level(v_lower, ',') {
+        let .Some(b) = css_fx_box_kw(it.trim()) else { return .None }
+        out.push(b)
+    }
+    if out.is_empty() { return .None }
+    .Some(out)
+}
+
+// Whether every item of a per-layer list is `dflt` (the list then changes nothing).
+priv fn css_fx_all(v: [u8], dflt: u8) -> bool {
+    for b in v {
+        if b != dflt { return false }
+    }
+    true
+}
+
+// The image of a mask or border-image layer: like a background layer's, but a url(#id) (an SVG
+// <mask> element) is noted as unsupported.
+priv fn css_fx_layer_image(val: str, current: Color, ctx: CssEvalCtx, mut unsupported: str) -> Option<BgLayerImage> {
+    let lower = std.text.ascii_lower_str(val.trim())
+    if lower.starts_with("url(") {
+        let inner = css_strip_quotes(css_slice(lower, 4, if lower.ends_with(")") { lower.len() - 1 } else { lower.len() }).trim())
+        if inner.starts_with("#") {
+            unsupported = "mask-image: url(#id)"
+            return .Some(BgLayerImage {})
+        }
+    }
+    css_parse_bg_layer_image(val, current, ctx)
+}
+
+// mask-mode / mask-composite keywords of one layer
+priv fn css_fx_composite_kw(tl: str) -> Option<u8> {
+    match packed_str_idx(";add;subtract;intersect;exclude;source-over;source-out;source-in;xor;", tl) {
+        0 | 4 => .Some(0u8)
+        1 | 5 => .Some(1u8)
+        2 | 6 => .Some(2u8)
+        3 | 7 => .Some(3u8)
+        _ => .None
+    }
+}
+
+// The mask layers' list, grown to `n` layers. A new layer repeats the size, position and the
+// like of the layers before it (the longhand lists repeat over the layers, CSS Masking 1 §7.2),
+// with no image; the first one has the initial values.
+priv fn css_fx_masks_len(mut style: ComputedStyle, n: u64) {
+    css_fx_ensure(mut style)
+    let had = style.fx[0].masks.len()
+    while style.fx[0].masks.len() < n {
+        let k = style.fx[0].masks.len()
+        if had > 0 {
+            let m = style.fx[0].masks[k % had].clone()
+            m.image = BgLayerImage {}
+            style.fx[0].masks.push(m)
+        } else {
+            style.fx[0].masks.push(MaskLayer {
+                image: BgLayerImage {}
+                size: BackgroundSize.auto()
+                position: BackgroundPosition.zero()
+                repeat: BackgroundRepeat.repeat()
+            })
+        }
+    }
+}
+
+// The `mask` shorthand (CSS Masking 1 §7.10): a comma list of layers, each
+// `<mask-reference> || <position> [ / <bg-size> ] || <repeat-style> || <geometry-box> ||
+// [ <geometry-box> | no-clip ] || <compositing-operator> || <masking-mode>`.
+priv fn css_apply_mask_shorthand(mut style: ComputedStyle, val: str, v_lower: str, ctx: CssEvalCtx) {
+    css_fx_ensure(mut style)
+    let unsupported: str = ""
+    let layers: Vec<MaskLayer> = []
+    if v_lower != "none" {
+        for layer in css_split_top_level(val, ',') {
+            let m = MaskLayer {
+                image: BgLayerImage {}
+                size: BackgroundSize.auto()
+                position: BackgroundPosition.zero()
+                repeat: BackgroundRepeat.repeat()
+            }
+            let pos_toks: Vec<str> = []
+            let size_toks: Vec<str> = []
+            let rep_toks: Vec<str> = []
+            let boxes: Vec<u8> = []
+            let after_slash = false
+            for tok in css_split_ws_tokens(css_space_top_level_slashes(layer)) {
+                let tl = std.text.ascii_lower_str(tok)
+                if tl == "/" {
+                    after_slash = true
+                    continue
+                }
+                if tl.contains("gradient(") || tl.starts_with("url(") {
+                    if css_fx_layer_image(tok, style.color, ctx, mut unsupported) is .Some(img) { m.image = img }
+                    after_slash = false
+                    continue
+                }
+                let is_len = css_len(tok, ctx).is_some()
+                if packed_str_has(";repeat;repeat-x;repeat-y;no-repeat;space;round;", tl) {
+                    rep_toks.push(tl.clone())
+                    after_slash = false
+                } else if after_slash && size_toks.len() < 2u64 && (is_len || packed_str_has(";cover;contain;auto;", tl)) {
+                    size_toks.push(tok.clone())
+                } else if !after_slash && (is_len || packed_str_has(";left;right;top;bottom;center;", tl)) {
+                    pos_toks.push(tok.clone())
+                } else if css_fx_box_kw(tl) is .Some(b) {
+                    boxes.push(b)
+                    after_slash = false
+                } else if tl == "no-clip" {
+                    boxes.push(255u8)
+                    after_slash = false
+                } else if css_fx_composite_kw(tl) is .Some(c) {
+                    m.composite = c
+                    after_slash = false
+                } else if tl == "luminance" {
+                    m.luminance = true
+                    after_slash = false
+                } else {
+                    after_slash = false
+                }
+            }
+            if !pos_toks.is_empty() {
+                let (bx, by) = css_parse_position_2d(css_join_ws(pos_toks.view_of()), ctx, 0.0)
+                m.position = BackgroundPosition { x: bx, y: by }
+            }
+            if !size_toks.is_empty() { m.size = css_parse_background_size(css_join_ws(size_toks.view_of()), ctx) }
+            if css_parse_bg_repeat(css_join_ws(rep_toks.view_of())) is .Some(r) { m.repeat = r }
+            if !boxes.is_empty() {
+                m.origin = if boxes[0] == 255u8 { FX_BOX_BORDER } else { boxes[0] }
+                m.clip = if boxes.len() >= 2 { boxes[1] } else { boxes[0] }
+            }
+            layers.push(move m)
+        }
+    }
+    // A layer list of only `none` images masks nothing
+    let any = for l in layers { if l.image.linear.is_some() || l.image.radial.is_some() || l.image.conic.is_some() || !l.image.url.is_empty() { break true } } else { false }
+    style.fx[0].masks = if any { move layers } else { [] }
+    if !unsupported.is_empty() { style.fx[0].unsupported = unsupported }
+}
+
+// clip: rect(top, right, bottom, left) (CSS 2.1 §11.1.2; also space-separated): an inset of
+// the border box; `auto` is the box's own edge.
+priv fn css_parse_clip_rect(v_lower: str, ctx: CssEvalCtx) -> ClipPathSpec {
+    if !v_lower.starts_with("rect(") || !v_lower.ends_with(")") {
+        return ClipPathSpec.None
+    }
+    let inner = css_slice(v_lower, 5, v_lower.len() - 1)
+    let parts = css_split_top_level(inner, ',')
+    let toks: Vec<str> = if parts.len() == 4 { parts } else { css_split_ws_tokens(inner) }
+    if toks.len() != 4 {
+        return ClipPathSpec.None
+    }
+    let vals: Vec<Option<f64>> = []
+    for t in toks {
+        let tt = t.trim()
+        if tt == "auto" {
+            vals.push(.None)
+        } else if css_pt(tt, ctx) is .Some(v) {
+            vals.push(.Some(v))
+        } else {
+            return ClipPathSpec.None
+        }
+    }
+    let top = if vals[0] is .Some(v) { Length.pt(v) } else { Length.pt(0.0) }
+    let right = if vals[1] is .Some(v) { Length.calc(-v, 100.0) } else { Length.pt(0.0) }
+    let bottom = if vals[2] is .Some(v) { Length.calc(-v, 100.0) } else { Length.pt(0.0) }
+    let left = if vals[3] is .Some(v) { Length.pt(v) } else { Length.pt(0.0) }
+    ClipPathSpec.Inset { top, right, bottom, left, radii: CornerRadii.zero() }
+}
+
+// One border-image side list of 1-4 values ("1 2" = top/bottom 1, left/right 2), expanded to 4.
+priv fn css_fx_4(toks: [str]) -> Option<Vec<str>> {
+    if toks.is_empty() || toks.len() > 4 { return .None }
+    let (a, b, c, d) = css_4side_idxs(toks.len())
+    .Some([toks[a].clone(), toks[b].clone(), toks[c].clone(), toks[d].clone()])
+}
+
+// border-image-slice: 1-4 numbers or percentages, and `fill`.
+priv fn css_apply_border_image_slice(mut bi: BorderImage, v_lower: str) -> bool {
+    let nums: Vec<str> = []
+    let fill = false
+    for t in css_split_ws_tokens(v_lower) {
+        if t == "fill" { fill = true } else { nums.push(t.clone()) }
+    }
+    let .Some(four) = css_fx_4(nums.view_of()) else { return false }
+    let slice: Vec<f64> = []
+    let pct: u8 = 0u8
+    for i in 0u64..4u64 {
+        let t = four[i]
+        if t.ends_with("%") {
+            let .Some(v) = css_parse_f64(css_slice(t, 0, t.len() - 1)) else { return false }
+            slice.push(std.f64.max(0.0, v))
+            pct = pct | (1u8 << i.to_u8())
+        } else {
+            let .Some(v) = css_parse_f64(t) else { return false }
+            slice.push(std.f64.max(0.0, v))
+        }
+    }
+    bi.slice = slice
+    bi.slice_pct = pct
+    bi.fill = fill
+    true
+}
+
+// border-image-width (auto allowed) / border-image-outset: 1-4 lengths, percentages (width) or
+// numbers (multiples of the border width: their bit in the returned mask).
+priv fn css_parse_border_image_lens(v_lower: str, ctx: CssEvalCtx, allow_auto: bool) -> Option<(Vec<Length>, u8)> {
+    let toks = css_split_ws_tokens(v_lower)
+    let .Some(four) = css_fx_4(toks.view_of()) else { return .None }
+    let out: Vec<Length> = []
+    let num: u8 = 0u8
+    for i in 0u64..4u64 {
+        let t = four[i]
+        if t == "auto" && allow_auto {
+            out.push(Length.auto())
+        } else if css_parse_f64(t) is .Some(n) {
+            out.push(Length.pt(std.f64.max(0.0, n)))
+            num = num | (1u8 << i.to_u8())
+        } else if css_len(t, ctx) is .Some(l) {
+            if l.kind == LengthKind.Percent && !allow_auto { return .None }
+            out.push(l)
+        } else {
+            return .None
+        }
+    }
+    .Some((out, num))
+}
+
+priv fn css_parse_border_image_repeat(v_lower: str) -> Option<BackgroundRepeat> {
+    let toks = css_split_ws_tokens(v_lower)
+    if toks.is_empty() || toks.len() > 2 { return .None }
+    let ks: Vec<RepeatStyle> = []
+    for t in toks {
+        ks.push(match packed_str_idx(";stretch;repeat;round;space;", t) {
+            0 => RepeatStyle.NoRepeat
+            1 => RepeatStyle.Repeat
+            2 => RepeatStyle.Round
+            3 => RepeatStyle.Space
+            _ => return .None
+        })
+    }
+    .Some(BackgroundRepeat { x: ks[0], y: if ks.len() == 2 { ks[1] } else { ks[0] } })
+}
+
+// The style's border-image, made with the initial values when it has none.
+priv fn css_fx_border_image(mut style: ComputedStyle) -> BorderImage {
+    css_fx_ensure(mut style)
+    if style.fx[0].border_image.is_empty() { BorderImage.initial() } else { style.fx[0].border_image[0].clone() }
+}
+
+priv fn css_fx_set_border_image(mut style: ComputedStyle, move bi: BorderImage) {
+    css_fx_ensure(mut style)
+    style.fx[0].border_image = [bi]
+}
+
+// The border-image shorthand: `<source> || <slice> [ / <width> | / <width>? / <outset> ]? ||
+// <repeat>`; what it leaves out goes back to its initial value.
+priv fn css_apply_border_image_shorthand(mut style: ComputedStyle, val: str, v_lower: str, ctx: CssEvalCtx) {
+    let bi = BorderImage.initial()
+    if v_lower == "none" {
+        css_fx_set_border_image(mut style, bi)
+        return
+    }
+    // Groups split at top-level slashes: slice [/ width [/ outset]]
+    let groups: Vec<Vec<str>> = [[]]
+    let rep_toks: Vec<str> = []
+    let unsupported: str = ""
+    for tok in css_split_ws_tokens(css_space_top_level_slashes(val)) {
+        let tl = std.text.ascii_lower_str(tok)
+        if tl == "/" {
+            groups.push([])
+            continue
+        }
+        if tl.contains("gradient(") || tl.starts_with("url(") {
+            if css_fx_layer_image(tok, style.color, ctx, mut unsupported) is .Some(img) { bi.image = img } else { return }
+            continue
+        }
+        if packed_str_has(";stretch;repeat;round;space;", tl) {
+            rep_toks.push(tl.clone())
+            continue
+        }
+        let gi = groups.len() - 1
+        groups[gi].push(tl.clone())
+    }
+    if !groups[0].is_empty() && !css_apply_border_image_slice(mut bi, css_join_ws(groups[0].view_of())) { return }
+    if groups.len() >= 2 && !groups[1].is_empty() {
+        let .Some((w, n)) = css_parse_border_image_lens(css_join_ws(groups[1].view_of()), ctx, true) else { return }
+        bi.width = w
+        bi.width_num = n
+    }
+    if groups.len() >= 3 && !groups[2].is_empty() {
+        let .Some((o, n)) = css_parse_border_image_lens(css_join_ws(groups[2].view_of()), ctx, false) else { return }
+        bi.outset = o
+        bi.outset_num = n
+    }
+    if !rep_toks.is_empty() {
+        let .Some(r) = css_parse_border_image_repeat(css_join_ws(rep_toks.view_of())) else { return }
+        bi.repeat = r
+    }
+    css_fx_set_border_image(mut style, bi)
+}
+
+// -webkit-text-stroke-width: a length or thin / medium / thick (1px, 3px, 5px in Blink).
+priv fn css_text_stroke_width(tl: str, ctx: CssEvalCtx) -> Option<f64> {
+    match packed_str_idx(";thin;medium;thick;", tl) {
+        0 => .Some(0.75)
+        1 => .Some(2.25)
+        2 => .Some(3.75)
+        _ => if css_pt(tl, ctx) is .Some(v) { if v >= 0.0 { .Some(v) } else { .None } } else { .None }
+    }
+}
+
+// The properties of CSS_FX_PROPS (true when `prop` is one of them).
+priv fn css_apply_fx_declaration(mut style: ComputedStyle, prop: str, val: str, v_lower: str, ctx: CssEvalCtx) -> bool {
+    let pid = packed_str_idx(CSS_FX_PROPS, prop)
+    if pid < 0 { return false }
+    match pid {
+        0 | 1 => {
+            let .Some(list) = css_fx_box_list(v_lower) else { return true }
+            // background-origin: text is not a value
+            if pid == 1 && list.contains(FX_BOX_TEXT) { return true }
+            css_fx_ensure(mut style)
+            if pid == 0 { style.fx[0].bg_clip = list } else { style.fx[0].bg_origin = list }
+        }
+        2 => css_apply_mask_shorthand(mut style, val, v_lower, ctx)
+        3 => {
+            let unsupported: str = ""
+            let imgs: Vec<BgLayerImage> = []
+            for layer in css_split_top_level(val, ',') {
+                let .Some(img) = css_fx_layer_image(layer, style.color, ctx, mut unsupported) else { return true }
+                imgs.push(move img)
+            }
+            let any = for im in imgs { if im.linear.is_some() || im.radial.is_some() || im.conic.is_some() || !im.url.is_empty() { break true } } else { false }
+            css_fx_ensure(mut style)
+            if !unsupported.is_empty() { style.fx[0].unsupported = unsupported.clone() }
+            if !any {
+                style.fx[0].masks = []
+                return true
+            }
+            css_fx_masks_len(mut style, imgs.len())
+            style.fx[0].masks.truncate(imgs.len())
+            let i: u64 = 0
+            for im in move imgs {
+                style.fx[0].masks[i].image = im
+                i += 1
+            }
+            if !unsupported.is_empty() { style.fx[0].unsupported = unsupported }
+        }
+        // mask-size / -position / -repeat / -origin / -clip / -mode / -composite: per layer, the
+        // list repeating over the layers mask-image gives (CSS Masking 1 §7.2). Set before
+        // mask-image, they wait in layers with no image.
+        4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 => {
+            let items = css_split_top_level(val, ',')
+            if items.is_empty() { return true }
+            css_fx_ensure(mut style)
+            let n = std.num.max(items.len(), style.fx[0].masks.len())
+            css_fx_masks_len(mut style, n)
+            for i in 0..n {
+                let it = items[i % items.len()].trim()
+                let tl = std.text.ascii_lower_str(it)
+                match pid {
+                    4 => style.fx[0].masks[i].size = css_parse_background_size(it, ctx)
+                    5 => {
+                        let (bx, by) = css_parse_position_2d(it, ctx, 0.0)
+                        style.fx[0].masks[i].position = BackgroundPosition { x: bx, y: by }
+                    }
+                    6 => { if css_parse_bg_repeat(it) is .Some(r) { style.fx[0].masks[i].repeat = r } }
+                    7 => { if css_fx_box_kw(tl) is .Some(b) { if b != FX_BOX_TEXT { style.fx[0].masks[i].origin = b } } }
+                    8 => {
+                        if tl == "no-clip" { style.fx[0].masks[i].clip = 255u8 }
+                        else if css_fx_box_kw(tl) is .Some(b) { if b != FX_BOX_TEXT { style.fx[0].masks[i].clip = b } }
+                    }
+                    9 => style.fx[0].masks[i].luminance = tl == "luminance"
+                    _ => { if css_fx_composite_kw(tl) is .Some(c) { style.fx[0].masks[i].composite = c } }
+                }
+            }
+        }
+        12 => {
+            css_fx_ensure(mut style)
+            style.fx[0].clip_rect = css_parse_clip_rect(v_lower, ctx)
+        }
+        13 => css_apply_border_image_shorthand(mut style, val, v_lower, ctx)
+        14 => {
+            let bi = css_fx_border_image(mut style)
+            let unsupported: str = ""
+            let .Some(img) = css_fx_layer_image(val, style.color, ctx, mut unsupported) else { return true }
+            bi.image = img
+            css_fx_set_border_image(mut style, bi)
+        }
+        15 => {
+            let bi = css_fx_border_image(mut style)
+            if css_apply_border_image_slice(mut bi, v_lower) { css_fx_set_border_image(mut style, bi) }
+        }
+        16 | 17 => {
+            let bi = css_fx_border_image(mut style)
+            if css_parse_border_image_lens(v_lower, ctx, pid == 16) is .Some((l, n)) {
+                if pid == 16 { bi.width = l; bi.width_num = n } else { bi.outset = l; bi.outset_num = n }
+                css_fx_set_border_image(mut style, bi)
+            }
+        }
+        18 => {
+            let bi = css_fx_border_image(mut style)
+            if css_parse_border_image_repeat(v_lower) is .Some(r) {
+                bi.repeat = r
+                css_fx_set_border_image(mut style, bi)
+            }
+        }
+        19 => {
+            if v_lower == "currentcolor" { style.text_fill = .None }
+            else if css_parse_color_with_current(val, style.color) is .Some(c) { style.text_fill = .Some(c) }
+        }
+        20 => {
+            let w: Option<f64> = .None
+            let c: Option<Color> = .None
+            let ok = true
+            for tok in css_split_ws_tokens(val) {
+                let tl = std.text.ascii_lower_str(tok)
+                if w.is_none() && css_text_stroke_width(tl, ctx) is .Some(v) {
+                    w = .Some(v)
+                } else if tl == "currentcolor" {
+                    c = .None
+                } else if css_parse_color_with_current(tok, style.color) is .Some(cc) {
+                    c = .Some(cc)
+                } else {
+                    ok = false
+                }
+            }
+            if ok {
+                style.text_stroke_w = (w ?? 0.0).to_f32()
+                style.text_stroke_color = c
+            }
+        }
+        21 => { if css_text_stroke_width(v_lower, ctx) is .Some(v) { style.text_stroke_w = v.to_f32() } }
+        _ => {
+            if v_lower == "currentcolor" { style.text_stroke_color = .None }
+            else if css_parse_color_with_current(val, style.color) is .Some(c) { style.text_stroke_color = .Some(c) }
+        }
+    }
+    true
+}
+
+// After the cascade: clip applies to absolutely positioned boxes only (CSS 2.1 §11.1.2), and a
+// StyleFx with nothing left in it goes.
+priv fn css_finish_fx(mut style: ComputedStyle) {
+    if style.fx.is_empty() { return }
+    if style.position != Position.Absolute && style.position != Position.Fixed {
+        style.fx[0].clip_rect = ClipPathSpec.None
+    }
+    // Mask layers set by mask-size and the like but with no image are not layers
+    let any_img = for l in style.fx[0].masks { if l.image.linear.is_some() || l.image.radial.is_some() || l.image.conic.is_some() || !l.image.url.is_empty() { break true } } else { false }
+    if !any_img { style.fx[0].masks = [] }
+    // The layers combine all by add (one mask) or all by intersect (a mask each); subtract,
+    // exclude, a mix of operators, or luminance and alpha layers added together are not drawn
+    let nm = style.fx[0].masks.len()
+    if nm >= 2 {
+        let op = style.fx[0].masks[0].composite
+        let mixed = false
+        for i in 0..(nm - 1) {
+            if style.fx[0].masks[i].composite != op { mixed = true }
+        }
+        let lum = style.fx[0].masks[0].luminance
+        let mixed_mode = for l in style.fx[0].masks { if l.luminance != lum { break true } } else { false }
+        if op == 1u8 || op == 3u8 || mixed {
+            style.fx[0].unsupported = "mask-composite"
+        } else if op == 0u8 && mixed_mode {
+            style.fx[0].unsupported = "mask-mode (luminance and alpha layers)"
+        }
+    }
+    if css_fx_all(style.fx[0].bg_clip.view_of(), FX_BOX_BORDER) { style.fx[0].bg_clip = [] }
+    if css_fx_all(style.fx[0].bg_origin.view_of(), FX_BOX_PADDING) { style.fx[0].bg_origin = [] }
+    if !style.fx[0].border_image.is_empty() {
+        let im = style.fx[0].border_image[0].image
+        if im.linear.is_none() && im.radial.is_none() && im.conic.is_none() && im.url.is_empty() { style.fx[0].border_image = [] }
+    }
+    let f = style.fx[0]
+    if f.bg_clip.is_empty() && f.bg_origin.is_empty() && f.masks.is_empty() && f.clip_rect is ClipPathSpec.None
+        && f.clip_path_box == FX_BOX_BORDER && f.border_image.is_empty() && f.unsupported.is_empty()
+    {
+        style.fx = []
+    }
 }
 
 priv fn css_apply_grid_end_line(mut gp: GridPlacement, lower: str, allow_neg_one: bool) {
@@ -6870,6 +7500,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
     {
         return
     }
+    if css_apply_fx_declaration(mut style, prop, val, v_lower, ctx) { return }
     let pid = packed_str_idx(CSS_DECL_PROPS, prop)
     if pid < 0 { return }
     match pid {
@@ -6981,7 +7612,13 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             style.transforms = ops
             style.transform_3d = (style.transform_3d & TF3D_PERSPECTIVE) | f
         }
-        42 => { let (ox, oy) = css_parse_position_2d(val, ctx, 50.0); style.transform_origin = TransformOrigin { x: ox, y: oy } }
+        42 => {
+            // The third value of transform-origin is a z offset, not part of a <position>
+            let to = css_split_ws_tokens(val)
+            let xy = if to.len() >= 3 { css_join_ws(to.view_of()[0..2]) } else { val.clone() }
+            let (ox, oy) = css_parse_position_2d(xy, ctx, 50.0)
+            style.transform_origin = TransformOrigin { x: ox, y: oy }
+        }
         43 => {
             if v_lower == "currentcolor" { style.color = parent.color }
             else if parse_color(val) is .Some(c) { style.color = c }
@@ -7286,7 +7923,14 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             }
         }
         120 => { let (ox, oy) = css_parse_position_2d(val, ctx, 50.0); style.object_position = ObjectPosition { x: ox, y: oy } }
-        121 => style.clip_path = css_parse_clip_path(val, ctx)
+        121 => {
+            let (shape, bx) = css_parse_clip_path_value(val, ctx)
+            style.clip_path = shape
+            if bx != FX_BOX_BORDER || !style.fx.is_empty() {
+                css_fx_ensure(mut style)
+                style.fx[0].clip_path_box = bx
+            }
+        }
         122 => match packed_str_idx(";bottom;top;", v_lower) { 0 => style.caption_side = CaptionSide.Bottom, 1 => style.caption_side = CaptionSide.Top, _ => {} }
         123 => {
             if v_lower == "auto" { style.column_count = 0 }
@@ -7697,6 +8341,9 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.hyphens_none = parent.hyphens_none
     s.overflow_wrap_break = parent.overflow_wrap_break
     s.text_underline_offset = parent.text_underline_offset
+    s.text_fill = parent.text_fill
+    s.text_stroke_w = parent.text_stroke_w
+    s.text_stroke_color = parent.text_stroke_color
     if !parent.svg_props.is_empty() {
         s.svg_props = parent.svg_props.clone()
     }
@@ -8080,6 +8727,7 @@ priv fn css_apply_matched_list(
         style.word_spacing = style.word_spacing_pct / 100.0 * style.font_size
     }
     css_resolve_webkit_box(mut style)
+    css_finish_fx(mut style)
     defined_custom_props
 }
 
@@ -9943,7 +10591,7 @@ pub fn css_prop_is_read(prop: str, svg: bool) -> bool {
         // and -webkit-text-decoration*, which Chrome does not draw either.
         let base = css_slice(p, 8, p.len())
         return packed_str_has(CSS_NO_PAPER_PROPS, base) || base.starts_with("transition") || base.starts_with("user-select")
-            || packed_str_has(CSS_DECL_PROPS, p)
+            || packed_str_has(CSS_DECL_PROPS, p) || packed_str_has(CSS_FX_PROPS, p)
     }
     if packed_str_has(CSS_NO_PAPER_PROPS, p) && !p.starts_with("text-decoration") {
         return true
@@ -9952,7 +10600,7 @@ pub fn css_prop_is_read(prop: str, svg: bool) -> bool {
         return true
     }
     let r = css_resolve_logical_prop(p, false)
-    if packed_str_has(CSS_DECL_PROPS, r) || packed_str_has(CSS_BDR_PROPS, r) {
+    if packed_str_has(CSS_DECL_PROPS, r) || packed_str_has(CSS_BDR_PROPS, r) || packed_str_has(CSS_FX_PROPS, r) {
         return true
     }
     svg && packed_str_has(SVG_PROP_NAMES, p)

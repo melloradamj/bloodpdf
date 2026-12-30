@@ -3102,3 +3102,41 @@ test "engine warns for unread CSS properties in the late rows of a streamed tabl
     assert u[0] == "zoom"
     assert u[1] == "hanging-punctuation"
 }
+
+priv fn engine_test_count_prefix(res: RenderResult, prefix: str) -> u64 {
+    let n: u64 = 0
+    for w in res.warnings {
+        if w.starts_with(prefix) { n += 1 }
+    }
+    n
+}
+
+test "engine warns once for 3D transforms a flat page does not show" {
+    // Flat 3D, the individual transform properties and the 3D helpers read without a warning.
+    let flat = """
+    <html><head><style>
+      .a { transform: translate3d(10px, 0, 0) rotateZ(5deg) scale3d(1, 1, 2); translate: 4px 0; rotate: 3deg; scale: 1.1 }
+      .b { transform: translateZ(0); -webkit-backface-visibility: hidden; backface-visibility: hidden }
+      .c { perspective: 600px; perspective-origin: 50% 50%; transform-style: preserve-3d; -webkit-perspective: 600px }
+      .c > div { transform: rotate(4deg) }
+      .d { transform: perspective(1px) translateZ(0) }
+    </style></head><body><div class="a">a</div><div class="b">b</div><div class="c"><div>c</div></div><div class="d">d</div></body></html>
+    """
+    let r0 = render_html_to_pdf(flat, RenderOptions.default())
+    assert engine_test_count_prefix(r0, "unsupported CSS value: ") == 0u64
+    assert engine_test_unsupported(r0).is_empty()
+    // A 3D rotation: one warning for the render.
+    let rot = """
+    <html><head><style>.card { transform: rotateY(180deg) } .x { rotate: x 40deg } .m { transform: rotate3d(1, 0, 0, 30deg) }</style></head>
+    <body><div class="card">a</div><div class="card">b</div><div class="x">c</div><div class="m">d</div></body></html>
+    """
+    let r1 = render_html_to_pdf(rot, RenderOptions.default())
+    assert engine_test_count_prefix(r1, "unsupported CSS value: ") == 1u64
+    // A move along z with a perspective property brings the box nearer.
+    let near = """
+    <html><head><style>.p { perspective: 400px } .p > div { transform: translateZ(60px) }</style></head>
+    <body><div class="p"><div>near</div></div></body></html>
+    """
+    let r2 = render_html_to_pdf(near, RenderOptions.default())
+    assert engine_test_count_prefix(r2, "unsupported CSS value: ") == 1u64
+}

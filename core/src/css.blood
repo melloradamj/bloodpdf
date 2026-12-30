@@ -2480,7 +2480,7 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
 // -webkit- names Chrome still reads as the standard property (Blink's property aliases),
 // checked against Chrome's printed output. Chrome ignores -webkit-text-decoration*, so those
 // are not here.
-const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphens;"
+const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;perspective;perspective-origin;transform-style;backface-visibility;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphens;"
 
 // A declaration's property name with a -webkit- alias replaced by the standard name (lower case).
 priv fn css_webkit_alias(prop: str) -> str {
@@ -5418,12 +5418,60 @@ priv fn css_parse_text_shadows(raw: str, current_color: Color, ctx: CssEvalCtx) 
     .Some(out)
 }
 
-priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
+// A translation length: (pt, % of the border box).
+priv fn css_transform_len_opt(arg: str, ctx: CssEvalCtx) -> Option<(f64, f64)> {
+    if css_len(arg, ctx) is .Some(l) {
+        if l.kind == LengthKind.Pt { return .Some((l.value, 0.0)) }
+        if l.kind == LengthKind.Percent { return .Some((0.0, l.pct)) }
+        if l.kind == LengthKind.Calc { return .Some((l.value, l.pct)) }
+    }
+    .None
+}
+
+priv fn css_transform_len(arg: str, ctx: CssEvalCtx) -> (f64, f64) {
+    css_transform_len_opt(arg, ctx) ?? (0.0, 0.0)
+}
+
+// A scale factor: a number or a percentage (CSS Transforms 2).
+priv fn css_scale_factor(arg: str) -> Option<f64> {
+    let t = arg.trim()
+    if t.ends_with("%") {
+        if css_parse_f64(css_slice(t, 0, t.len() - 1)) is .Some(v) { return .Some(v / 100.0) }
+        return .None
+    }
+    css_parse_f64(t)
+}
+
+// A z length in pt (0 when it does not parse): z takes no percentage.
+priv fn css_transform_z(arg: str, ctx: CssEvalCtx) -> f64 {
+    if css_len(arg, ctx) is .Some(l) {
+        if l.kind == LengthKind.Pt || l.kind == LengthKind.Calc { return l.value }
+    }
+    0.0
+}
+
+// A rotation about the axis (x, y, z) by deg: the 2D rotation when the axis is the z axis (or
+// the angle 0), else .None (real 3D). A zero axis rotates nothing.
+priv fn css_rotate_axis_deg(x: f64, y: f64, z: f64, deg: f64) -> Option<f64> {
+    if deg == 0.0 || (x == 0.0 && y == 0.0 && z == 0.0) { return .Some(0.0) }
+    if x != 0.0 || y != 0.0 { return .None }
+    .Some(if z < 0.0 { -deg } else { deg })
+}
+
+// The ops of a transform value, and its TF3D_* bits. 3D functions that stay flat on paper (a
+// page is the z = 0 plane, seen with no perspective) become their 2D forms: translate3d and
+// translateZ drop z, scale3d and scaleZ drop the z factor, rotateZ and rotate3d about the z
+// axis rotate, a matrix3d whose 3D parts are identity is its 2D matrix. Functions that only
+// move or scale along z add an identity op, so the box is still transformed.
+priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> (Vec<TransformOp>, u8) {
     let ops: Vec<TransformOp> = []
+    let flags: u8 = 0u8
     let t = raw.trim()
     if std.text.ascii_lower_str(t) == "none" || t.is_empty() {
-        return ops
+        return (ops, flags)
     }
+    // perspective() seen: a later move along z changes the picture.
+    let persp = false
     let n = t.len()
     let i: u64 = 0
     while i < n {
@@ -5440,69 +5488,200 @@ priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
         }
         i += 1
         let a_start = i
-        while i < n && t.byte(i) != ')' {
+        // The closing bracket of this function: the arguments may hold calc(...).
+        let depth: u32 = 0
+        while i < n && (t.byte(i) != ')' || depth > 0u32) {
+            if t.byte(i) == '(' { depth += 1u32 } else if t.byte(i) == ')' { depth -= 1u32 }
             i += 1
         }
         let inner = css_slice(t, a_start, i)
         if i < n { i += 1 }
         let args = css_split_top_level(inner, ',')
-        match packed_str_idx(";translate;translatex;translatey;scale;scalex;scaley;rotate;skew;skewx;skewy;matrix;", fname) {
+        match packed_str_idx(";translate;translatex;translatey;scale;scalex;scaley;rotate;skew;skewx;skewy;matrix;translate3d;translatez;scale3d;scalez;rotatez;rotate3d;matrix3d;rotatex;rotatey;perspective;", fname) {
             0 => if !args.is_empty() {
-                let tx: f64 = 0.0; let tx_pct: f64 = 0.0
-                if css_len(args[0], ctx) is .Some(l) {
-                    if l.kind == LengthKind.Pt { tx = l.value }
-                    else if l.kind == LengthKind.Percent { tx_pct = l.pct }
-                    else if l.kind == LengthKind.Calc { tx = l.value; tx_pct = l.pct }
-                }
-                let ty: f64 = 0.0; let ty_pct: f64 = 0.0
-                if args.len() >= 2 {
-                    if css_len(args[1], ctx) is .Some(l) {
-                        if l.kind == LengthKind.Pt { ty = l.value }
-                        else if l.kind == LengthKind.Percent { ty_pct = l.pct }
-                        else if l.kind == LengthKind.Calc { ty = l.value; ty_pct = l.pct }
-                    }
-                }
+                let (tx, tx_pct) = css_transform_len(args[0], ctx)
+                let (ty, ty_pct): (f64, f64) = if args.len() >= 2 { css_transform_len(args[1], ctx) } else { (0.0, 0.0) }
                 ops.push(TransformOp.Translate { x: tx, y: ty, x_pct: tx_pct, y_pct: ty_pct })
             }
             1 => if !args.is_empty() {
-                if css_len(args[0], ctx) is .Some(l) {
-                    if l.kind == LengthKind.Pt { ops.push(TransformOp.Translate { x: l.value, y: 0.0 }) }
-                    else if l.kind == LengthKind.Percent { ops.push(TransformOp.Translate { x: 0.0, y: 0.0, x_pct: l.pct, y_pct: 0.0 }) }
-                    else if l.kind == LengthKind.Calc { ops.push(TransformOp.Translate { x: l.value, y: 0.0, x_pct: l.pct, y_pct: 0.0 }) }
+                if css_transform_len_opt(args[0], ctx) is .Some((tx, tx_pct)) {
+                    ops.push(TransformOp.Translate { x: tx, y: 0.0, x_pct: tx_pct, y_pct: 0.0 })
                 }
             }
             2 => if !args.is_empty() {
-                if css_len(args[0], ctx) is .Some(l) {
-                    if l.kind == LengthKind.Pt { ops.push(TransformOp.Translate { x: 0.0, y: l.value }) }
-                    else if l.kind == LengthKind.Percent { ops.push(TransformOp.Translate { x: 0.0, y: 0.0, x_pct: 0.0, y_pct: l.pct }) }
-                    else if l.kind == LengthKind.Calc { ops.push(TransformOp.Translate { x: 0.0, y: l.value, x_pct: 0.0, y_pct: l.pct }) }
+                if css_transform_len_opt(args[0], ctx) is .Some((ty, ty_pct)) {
+                    ops.push(TransformOp.Translate { x: 0.0, y: ty, x_pct: 0.0, y_pct: ty_pct })
                 }
             }
             3 => if !args.is_empty() {
-                if css_parse_f64(args[0]) is .Some(sx) {
-                    let sy = if args.len() >= 2 { css_parse_f64(args[1]) ?? sx } else { sx }
+                if css_scale_factor(args[0]) is .Some(sx) {
+                    let sy = if args.len() >= 2 { css_scale_factor(args[1]) ?? sx } else { sx }
                     ops.push(TransformOp.Scale { x: sx, y: sy })
                 }
             }
-            4 => if !args.is_empty() { if css_parse_f64(args[0]) is .Some(sx) { ops.push(TransformOp.Scale { x: sx, y: 1.0 }) } }
-            5 => if !args.is_empty() { if css_parse_f64(args[0]) is .Some(sy) { ops.push(TransformOp.Scale { x: 1.0, y: sy }) } }
-            6 => if !args.is_empty() { if css_parse_angle_deg(args[0]) is .Some(deg) { ops.push(TransformOp.Rotate { deg }) } }
+            4 => if !args.is_empty() { if css_scale_factor(args[0]) is .Some(sx) { ops.push(TransformOp.Scale { x: sx, y: 1.0 }) } }
+            5 => if !args.is_empty() { if css_scale_factor(args[0]) is .Some(sy) { ops.push(TransformOp.Scale { x: 1.0, y: sy }) } }
+            6 | 15 => if !args.is_empty() { if css_transform_angle(args[0]) is .Some(deg) { ops.push(TransformOp.Rotate { deg }) } }
             7 => if !args.is_empty() {
-                if css_parse_angle_deg(args[0]) is .Some(dx) { ops.push(TransformOp.SkewX { deg: dx }) }
-                if args.len() >= 2 { if css_parse_angle_deg(args[1]) is .Some(dy) { ops.push(TransformOp.SkewY { deg: dy }) } }
+                if css_transform_angle(args[0]) is .Some(dx) { ops.push(TransformOp.SkewX { deg: dx }) }
+                if args.len() >= 2 { if css_transform_angle(args[1]) is .Some(dy) { ops.push(TransformOp.SkewY { deg: dy }) } }
             }
-            8 => if !args.is_empty() { if css_parse_angle_deg(args[0]) is .Some(deg) { ops.push(TransformOp.SkewX { deg }) } }
-            9 => if !args.is_empty() { if css_parse_angle_deg(args[0]) is .Some(deg) { ops.push(TransformOp.SkewY { deg }) } }
+            8 => if !args.is_empty() { if css_transform_angle(args[0]) is .Some(deg) { ops.push(TransformOp.SkewX { deg }) } }
+            9 => if !args.is_empty() { if css_transform_angle(args[0]) is .Some(deg) { ops.push(TransformOp.SkewY { deg }) } }
             10 => if args.len() >= 6 {
                 let a = css_parse_f64(args[0]) ?? 1.0; let b = css_parse_f64(args[1]) ?? 0.0
                 let c = css_parse_f64(args[2]) ?? 0.0; let d = css_parse_f64(args[3]) ?? 1.0
                 let e = css_parse_f64(args[4]) ?? 0.0; let f = css_parse_f64(args[5]) ?? 0.0
-                ops.push(TransformOp.Matrix { m: Matrix2D { a, b, c, d, e, f } })
+                // e and f are px.
+                ops.push(TransformOp.Matrix { m: Matrix2D { a, b, c, d, e: e * 0.75, f: f * 0.75 } })
+            }
+            11 => if args.len() == 3 {
+                let (tx, tx_pct) = css_transform_len(args[0], ctx)
+                let (ty, ty_pct) = css_transform_len(args[1], ctx)
+                if css_transform_z(args[2], ctx) != 0.0 {
+                    flags = flags | TF3D_Z_MOVE
+                    if persp { flags = flags | TF3D_UNSUPPORTED }
+                }
+                ops.push(TransformOp.Translate { x: tx, y: ty, x_pct: tx_pct, y_pct: ty_pct })
+            }
+            12 => if args.len() == 1 {
+                if css_transform_z(args[0], ctx) != 0.0 {
+                    flags = flags | TF3D_Z_MOVE
+                    if persp { flags = flags | TF3D_UNSUPPORTED }
+                }
+                ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
+            }
+            13 => if args.len() == 3 {
+                if css_scale_factor(args[0]) is .Some(sx) {
+                    ops.push(TransformOp.Scale { x: sx, y: css_scale_factor(args[1]) ?? sx })
+                }
+            }
+            14 => if args.len() == 1 { ops.push(TransformOp.Scale { x: 1.0, y: 1.0 }) }
+            16 => if args.len() == 4 {
+                let ax = css_parse_f64(args[0]) ?? 0.0
+                let ay = css_parse_f64(args[1]) ?? 0.0
+                let az = css_parse_f64(args[2]) ?? 0.0
+                if css_transform_angle(args[3]) is .Some(deg) {
+                    if css_rotate_axis_deg(ax, ay, az, deg) is .Some(d2) {
+                        ops.push(TransformOp.Rotate { deg: d2 })
+                    } else {
+                        flags = flags | TF3D_UNSUPPORTED
+                    }
+                }
+            }
+            17 => if args.len() == 16 {
+                let v: Vec<f64> = []
+                for k in 0..16u64 {
+                    v.push(css_parse_f64(args[k]) ?? 0.0)
+                }
+                // Column-major: v[0..4] is the first column. Flat when z does not reach x, y or
+                // w and nothing is in perspective; v[10] scales z and v[14] moves along z.
+                if v[2] == 0.0 && v[3] == 0.0 && v[6] == 0.0 && v[7] == 0.0 && v[8] == 0.0
+                    && v[9] == 0.0 && v[11] == 0.0 && v[15] == 1.0
+                {
+                    if v[14] != 0.0 {
+                        flags = flags | TF3D_Z_MOVE
+                        if persp { flags = flags | TF3D_UNSUPPORTED }
+                    }
+                    ops.push(TransformOp.Matrix { m: Matrix2D { a: v[0], b: v[1], c: v[4], d: v[5], e: v[12] * 0.75, f: v[13] * 0.75 } })
+                } else {
+                    flags = flags | TF3D_UNSUPPORTED
+                }
+            }
+            18 | 19 => if args.len() == 1 {
+                if css_transform_angle(args[0]) is .Some(deg) {
+                    if deg == 0.0 {
+                        ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
+                    } else {
+                        flags = flags | TF3D_UNSUPPORTED
+                    }
+                }
+            }
+            20 => if args.len() == 1 {
+                // perspective(d) changes nothing until something moves along z after it.
+                if std.text.ascii_lower_str(args[0]) != "none" { persp = true }
+                ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
             }
             _ => {}
         }
     }
-    ops
+    (ops, flags)
+}
+
+// An angle in degrees, also as calc() (Tailwind v4 writes `rotate: calc(45deg * -1)`).
+priv fn css_transform_angle(s: str) -> Option<f64> {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t.starts_with("calc(") && t.ends_with(")") {
+        let rel: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+        return css_color_calc(css_slice(t, 5, t.len() - 1), "", rel.view_of())
+    }
+    css_parse_angle_deg(t)
+}
+
+priv fn css_individual_transform_none(v: str) -> bool {
+    let t = std.text.ascii_lower_str(v.trim())
+    t.is_empty() || t == "none" || t == "initial" || t == "unset" || t == "inherit" || t == "revert" || t == "revert-layer"
+}
+
+// The translate, rotate and scale properties (CSS Transforms 2 §5; Tailwind v4's utilities):
+// ops that come before transform's, in the order translate, rotate, scale, around
+// transform-origin, and their TF3D_* bits. A rotation about the x or y axis is real 3D.
+priv fn css_parse_individual_transforms(tr: str, ro: str, sc: str, ctx: CssEvalCtx) -> (Vec<TransformOp>, u8) {
+    let ops: Vec<TransformOp> = []
+    let flags: u8 = 0u8
+    if !css_individual_transform_none(tr) {
+        let toks = css_split_ws_tokens(tr.trim())
+        if !toks.is_empty() && toks.len() <= 3 {
+            let (tx, tx_pct) = css_transform_len(toks[0], ctx)
+            let (ty, ty_pct): (f64, f64) = if toks.len() >= 2 { css_transform_len(toks[1], ctx) } else { (0.0, 0.0) }
+            if toks.len() == 3 && css_transform_z(toks[2], ctx) != 0.0 {
+                flags = flags | TF3D_Z_MOVE
+            }
+            ops.push(TransformOp.Translate { x: tx, y: ty, x_pct: tx_pct, y_pct: ty_pct })
+        }
+    }
+    if !css_individual_transform_none(ro) {
+        let toks = css_split_ws_tokens(std.text.ascii_lower_str(ro.trim()))
+        // <angle> | [x | y | z | <number>{3}] && <angle>
+        let axis: Vec<f64> = [0.0, 0.0, 1.0]
+        let deg: Option<f64> = .None
+        if toks.len() == 1 {
+            deg = css_transform_angle(toks[0])
+        } else if toks.len() == 2 {
+            let ki = if toks[0] == "x" || toks[0] == "y" || toks[0] == "z" { 0u64 } else { 1u64 }
+            let kw = toks[ki].clone()
+            if kw == "x" { axis = [1.0, 0.0, 0.0] } else if kw == "y" { axis = [0.0, 1.0, 0.0] } else if kw != "z" { axis = [] }
+            deg = css_transform_angle(toks[1u64 - ki])
+        } else if toks.len() == 4 {
+            let first_is_num = css_parse_f64(toks[0]).is_some()
+            let a0: u64 = if first_is_num { 0u64 } else { 1u64 }
+            let nums: Vec<f64> = []
+            for k in a0..a0 + 3u64 {
+                if css_parse_f64(toks[k]) is .Some(v) { nums.push(v) }
+            }
+            axis = nums
+            deg = css_transform_angle(toks[if first_is_num { 3u64 } else { 0u64 }])
+        }
+        if axis.len() == 3 {
+            if deg is .Some(d) {
+                if css_rotate_axis_deg(axis[0], axis[1], axis[2], d) is .Some(d2) {
+                    ops.push(TransformOp.Rotate { deg: d2 })
+                } else {
+                    flags = flags | TF3D_UNSUPPORTED
+                }
+            }
+        }
+    }
+    if !css_individual_transform_none(sc) {
+        let toks = css_split_ws_tokens(sc.trim())
+        if !toks.is_empty() && toks.len() <= 3 {
+            if css_scale_factor(toks[0]) is .Some(sx) {
+                let sy = if toks.len() >= 2 { css_scale_factor(toks[1]) ?? sx } else { sx }
+                ops.push(TransformOp.Scale { x: sx, y: sy })
+            }
+        }
+    }
+    (ops, flags)
 }
 
 // font-variant / font-variant-caps: the caps part. Petite caps are synthesized like small caps
@@ -6565,7 +6744,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -6668,7 +6847,11 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         38 => css_apply_bg_repeat_list(mut style, val)
         39 => css_apply_bg_shorthand(mut style, val, v_lower, ctx)
         40 => style.box_shadows = css_parse_box_shadows(val, style.color, ctx)
-        41 => style.transforms = css_parse_transforms(val, ctx)
+        41 => {
+            let (ops, f) = css_parse_transforms(val, ctx)
+            style.transforms = ops
+            style.transform_3d = (style.transform_3d & TF3D_PERSPECTIVE) | f
+        }
         42 => { let (ox, oy) = css_parse_position_2d(val, ctx, 50.0); style.transform_origin = TransformOrigin { x: ox, y: oy } }
         43 => {
             if v_lower == "currentcolor" { style.color = parent.color }
@@ -7065,6 +7248,14 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 let uri = css_extract_url_image(val)
                 if !uri.is_empty() { style.list_style_image_url = uri }
             }
+        }
+        // translate / rotate / scale (164..166) are put in front of transform's ops once the
+        // cascade is done (css_apply_matched_list). perspective-origin, transform-style and
+        // backface-visibility (168..170) change nothing on a flat page: they only act on 3D
+        // content, which warns.
+        167 => {
+            let rest = style.transform_3d & (TF3D_UNSUPPORTED | TF3D_Z_MOVE)
+            style.transform_3d = if v_lower == "none" || v_lower == "initial" || v_lower == "unset" { rest } else { rest | TF3D_PERSPECTIVE }
         }
         _ => {}
     }
@@ -7629,6 +7820,9 @@ priv fn css_apply_matched_list(
         parent_font_size: parent.font_size
         ch_pt: style.font_size * ch_mult
     }
+    let ind_translate = ""
+    let ind_rotate = ""
+    let ind_scale = ""
     for i in 0..matched.len() {
         let p = matched[i].property.clone()
         if p.starts_with("--") || packed_str_has(";font-size;font-family;color;direction;", p) {
@@ -7642,9 +7836,26 @@ priv fn css_apply_matched_list(
             let saved_fs = style.font_size
             css_apply_declaration(mut style, parent, p, val, ctx)
             style.font_size = saved_fs
+        } else if p == "translate" {
+            ind_translate = val
+        } else if p == "rotate" {
+            ind_rotate = val
+        } else if p == "scale" {
+            ind_scale = val
         } else {
             css_apply_declaration(mut style, parent, p, val, ctx)
         }
+    }
+    // translate, rotate and scale come before transform's functions (CSS Transforms 2 §6.1).
+    if !ind_translate.is_empty() || !ind_rotate.is_empty() || !ind_scale.is_empty() {
+        let (pre, f) = css_parse_individual_transforms(ind_translate, ind_rotate, ind_scale, ctx)
+        if !pre.is_empty() {
+            for op in style.transforms {
+                pre.push(op)
+            }
+            style.transforms = pre
+        }
+        style.transform_3d = style.transform_3d | f
     }
     // A percentage word-spacing (own or inherited) follows this element's font-size, like Blink.
     if style.word_spacing_pct != 0.0 {

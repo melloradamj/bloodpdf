@@ -2683,3 +2683,41 @@ test "css layered backgrounds keep every layer and the size, position and repeat
     let ext = css_test_sty(st, tree, "ext")
     assert ext.background_image_url.is_empty() && ext.bg_more_images.len() == 1 && ext.bg_more_images[0].linear is .Some(_)
 }
+
+test "css -webkit- aliases Chrome still reads are the standard properties" {
+    let html = """
+        <html><head><style>
+        #a { -webkit-transform: rotate(10deg); -webkit-box-shadow: 2px 2px 0 red; -webkit-border-radius: 6px; -webkit-box-sizing: border-box; -webkit-opacity: 0.5 }
+        #b { display: -webkit-flex; -webkit-flex-direction: column; -webkit-justify-content: center; -webkit-flex-wrap: wrap }
+        #c { -webkit-flex: 2; -webkit-order: 3; -webkit-border-top-left-radius: 4px }
+        #d { -webkit-column-count: 3; -webkit-column-gap: 20px; -webkit-column-rule: 2px solid blue }
+        #e { -webkit-text-decoration: underline; -webkit-text-decoration-line: line-through }
+        #f { display: -webkit-inline-flex }
+        @supports (-webkit-transform: none) { #g { color: #00ff00 } }
+        #h { -webkit-transform: rotate(5deg); transform: none }
+        </style></head><body>
+        <div id="a">a</div><div id="b"><div id="c">c</div></div><div id="d">d</div><p id="e">e</p><span id="f">f</span><p id="g">g</p><div id="h">h</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.transforms.len() == 1
+    assert a.box_shadows.len() == 1
+    assert css_test_approx(a.border_radius.tl, 4.5)
+    assert a.box_sizing == BoxSizing.BorderBox
+    assert css_test_approx(a.opacity, 0.5)
+    let b = css_test_sty(st, tree, "b")
+    assert b.display == Display.Flex && b.flex_direction == FlexDirection.Column && b.flex_wrap == FlexWrap.Wrap
+    assert b.justify_content == JustifyContent.Center
+    let c = css_test_sty(st, tree, "c")
+    assert css_test_approx(c.flex_grow, 2.0) && c.order == 3 && css_test_approx(c.border_radius.tl, 3.0)
+    let d = css_test_sty(st, tree, "d")
+    assert d.column_count == 3u32 && css_test_approx(d.column_gap, 15.0) && css_test_approx(d.column_rule.width, 1.5)
+    // Chrome draws no -webkit-text-decoration*: neither does bloodpdf.
+    assert !css_test_sty(st, tree, "e").text_underline
+    assert css_test_sty(st, tree, "f").display == Display.InlineFlex
+    assert css_test_sty(st, tree, "g").color == Color.rgb(0, 255, 0)
+    // The alias and the standard name are one property: the later declaration wins.
+    assert css_test_sty(st, tree, "h").transforms.is_empty()
+}

@@ -2408,6 +2408,20 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
 // CSS Stylesheet Parser (Rules, @media, @page + margin boxes, @font-face)
 // ============================================================================
 
+// -webkit- names Chrome still reads as the standard property (Blink's property aliases),
+// checked against Chrome's printed output. Chrome ignores -webkit-text-decoration*, so those
+// are not here.
+const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphens;"
+
+// A declaration's property name with a -webkit- alias replaced by the standard name (lower case).
+priv fn css_webkit_alias(prop: str) -> str {
+    if prop.starts_with("-webkit-") {
+        let base = css_slice(prop, 8, prop.len())
+        if packed_str_has(CSS_WEBKIT_ALIASES, base) { return base }
+    }
+    prop.clone()
+}
+
 pub fn parse_inline_declarations(style_attr: str) -> Vec<CssDeclaration> {
     let clean = css_strip_comments(style_attr)
     let decls: Vec<CssDeclaration> = []
@@ -2424,7 +2438,7 @@ pub fn parse_inline_declarations(style_attr: str) -> Vec<CssDeclaration> {
         let prop = if raw_prop.starts_with("--") {
             raw_prop
         } else {
-            std.text.ascii_lower_str(raw_prop)
+            css_webkit_alias(std.text.ascii_lower_str(raw_prop))
         }
         let raw_val = css_slice(trimmed, colon + 1, trimmed.len()).trim()
         if prop.is_empty() || raw_val.is_empty() {
@@ -2613,7 +2627,7 @@ priv fn css_media_matches_print_vp(query: str, vw_pt: f64, vh_pt: f64) -> bool {
 }
 
 priv fn css_supports_decl(prop: str, val: str) -> bool {
-    let p = std.text.ascii_lower_str(prop.trim())
+    let p = css_webkit_alias(std.text.ascii_lower_str(prop.trim()))
     let v = std.text.ascii_lower_str(val.trim())
     if p.is_empty() || v.is_empty() { return false }
     if p.starts_with("--") { return true }
@@ -6508,7 +6522,9 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
     if pid < 0 { return }
     match pid {
         0 => {
-            let d_idx = packed_str_idx(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;table-row-group;table-header-group;table-footer-group;table-row;table-cell;table-column;table-column-group;table-caption;list-item;flow-root;none;inline-table;contents;", v_lower)
+            // `-webkit-flex` / `-webkit-inline-flex`: Chrome's aliases of flex / inline-flex.
+            let d_val = if v_lower == "-webkit-flex" { "flex" } else if v_lower == "-webkit-inline-flex" { "inline-flex" } else { v_lower.clone() }
+            let d_idx = packed_str_idx(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;table-row-group;table-header-group;table-footer-group;table-row;table-cell;table-column;table-column-group;table-caption;list-item;flow-root;none;inline-table;contents;", d_val)
             if d_idx >= 0 {
                 style.display_contents = d_idx == 20
             }

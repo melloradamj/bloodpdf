@@ -5713,6 +5713,19 @@ test "layout: a relatively positioned inline element is drawn at its top / botto
     assert lt_approx(lt_must_id(lo, "p").rect.h, lt_must_id(base, "p").rect.h, 0.01)
 }
 
+// Tailwind's `min-w-full` on a table: an auto-width table is never narrower than its min-width.
+test "layout: an auto-width table grows to its min-width and stays within its max-width" {
+    let html = """
+    <html><body style="margin:0"><div style="width:400pt">
+      <table id="t" style="min-width:100%;border-spacing:0"><tr><td>a</td><td>b</td></tr></table>
+      <table id="u" style="max-width:120pt;border-spacing:0"><tr><td>one two three four five six seven eight nine ten</td></tr></table>
+    </div></body></html>
+    """
+    let lo = lt_run_layout(html, 600.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "t").rect.w, 400.0, 0.01)
+    assert lt_must_id(lo, "u").rect.w <= 120.01
+}
+
 // Tailwind v3's ring is `inset 0 0 0 0px #fff, inset 0 0 0 1px <color>` with ring-inset: the
 // 0px shadow paints nothing and the 1px one is 1px (0.75pt) wide.
 test "paint: an inset box-shadow band is as wide as its spread" {

@@ -13615,7 +13615,19 @@ priv fn layout_table_box_impl(
         let target_w = if table_has_explicit_w {
             std.f64.max(avail_cols_w, guess_min)
         } else {
-            std.f64.clamp(avail_cols_w, guess_min, std.f64.max(guess_min, guess_max))
+            // An auto-width table is as wide as its columns want, within its container, then
+            // within its max-width and min-width (min-width wins; never below the columns'
+            // minimum): Tailwind's `min-w-full` table fills its container.
+            let eff_border = EdgeValues { top: eff_border_t, right: eff_border_r, bottom: eff_border_b, left: eff_border_l }
+            let spacing_all = spacing_h * (num_cols + 1u64).to_f64()
+            let t = std.f64.clamp(avail_cols_w, guess_min, std.f64.max(guess_min, guess_max))
+            if s.max_width.resolve_opt(avail_w) is .Some(mx) {
+                t = std.f64.max(guess_min, std.f64.min(t, to_content_w(s, mx, eff_pad, eff_border) - spacing_all))
+            }
+            if s.min_width.resolve_opt(avail_w) is .Some(mn) {
+                t = std.f64.max(t, to_content_w(s, mn, eff_pad, eff_border) - spacing_all)
+            }
+            t
         }
 
         if target_w <= guess_min + 0.001 {

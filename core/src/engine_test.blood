@@ -3451,3 +3451,84 @@ test "an image in a symbol that an svg borrows from another svg is drawn" {
     // The picture's red square, drawn by its own SVG commands
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "1 0 0 rg")
 }
+
+test "container queries: @container rules and cq units use the container's laid-out size" {
+    let html = """
+        <html><head><style>
+        .c { container-type: inline-size; width: 300px }
+        .w { container: card / inline-size; width: 500px }
+        @container (min-width: 250px) { .a { background: #ff0000 } }
+        @container (min-width: 350px) { .a { background: #0000ff } }
+        @container card (width > 400px) { .b { background: #00ff00 } }
+        @container card (width > 600px) { .b { color: #00ffff } }
+        @container style(--t: x) { .d { background: #ffff00 } }
+        .u { width: 50cqw; height: 10px; background: #ff00ff }
+        </style></head><body>
+        <div class="c"><div class="a">a</div><div class="u"></div></div>
+        <div class="w"><div class="b">b</div></div>
+        <div style="--t: x"><div class="d">d</div></div>
+        </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    // 300px container: (min-width: 250px) holds, (min-width: 350px) does not.
+    assert engine_test_bytes_contains_ascii(b, "1 0 0 rg")
+    assert !engine_test_bytes_contains_ascii(b, "0 0 1 rg")
+    // The named container is 500px wide.
+    assert engine_test_bytes_contains_ascii(b, "0 1 0 rg")
+    assert !engine_test_bytes_contains_ascii(b, "0 1 1 rg")
+    // A style query on the parent's custom property.
+    assert engine_test_bytes_contains_ascii(b, "1 1 0 rg")
+    // 50cqw of the 300px container: 150px = 112.5pt.
+    assert engine_test_bytes_contains_ascii(b, " 112.5 7.5 re")
+}
+
+test "a dark colour scheme on the root element warns" {
+    let opts = RenderOptions.default()
+    let a = render_html_to_pdf("<html style=\"color-scheme: dark\"><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(a.warnings.view_of(), "unsupported CSS value: color-scheme")
+    let b = render_html_to_pdf("<html><head><meta name=\"color-scheme\" content=\"dark\"></head><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(b.warnings.view_of(), "unsupported CSS value: color-scheme")
+    let c = render_html_to_pdf("<html style=\"color-scheme: light dark\"><body><p style=\"color-scheme: dark\">x</p></body></html>", opts)
+    assert !engine_test_warning_prefix(c.warnings.view_of(), "unsupported CSS")
+}
+
+priv fn engine_test_warning_prefix(warnings: [str], prefix: str) -> bool {
+    for w in warnings {
+        if w.starts_with(prefix) { return true }
+    }
+    false
+}
+
+test "cross-fade() warns, in a style sheet and in style=\"\"" {
+    let opts = RenderOptions.default()
+    let a = render_html_to_pdf("<html><head><style>p { background-image: -webkit-cross-fade(url(a.png), url(b.png), 50%) }</style></head><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(a.warnings.view_of(), "unsupported CSS value: cross-fade()")
+    let b = render_html_to_pdf("<html><body><p style=\"background: cross-fade(url(a.png) 30%, url(b.png))\">x</p></body></html>", opts)
+    assert engine_test_warning_prefix(b.warnings.view_of(), "unsupported CSS value: cross-fade()")
+}
+
+test "animations bloodpdf cannot print like Chrome warn" {
+    let opts = RenderOptions.default()
+    let a = render_html_to_pdf("<html><head><style>@keyframes sh { from { box-shadow: 0 0 0 0 #000 } to { box-shadow: 0 0 0 8px #000 } } p { animation: sh 10s linear -5s }</style></head><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(a.warnings.view_of(), "unsupported CSS value: animation of box-shadow")
+    let b = render_html_to_pdf("<html><head><style>@keyframes f { from { opacity: 0 } } p { animation: f 50ms }</style></head><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(b.warnings.view_of(), "unsupported CSS value: animation that starts or ends")
+    let c = render_html_to_pdf("<html><head><style>@keyframes f { from { opacity: 0 } } p { animation: f 1s infinite }</style></head><body><p>x</p></body></html>", opts)
+    assert !engine_test_warning_prefix(c.warnings.view_of(), "unsupported CSS")
+    let d = render_html_to_pdf("<html><head><style>@keyframes t { from { translate: 0 10px } } p { animation: t 1s }</style></head><body><p>x</p></body></html>", opts)
+    assert engine_test_warning_prefix(d.warnings.view_of(), "unsupported CSS value: animation of translate")
+}
+
+test "an open dialog and a marquee warn; a closed dialog is not drawn" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let a = render_html_to_pdf("<html><body><p>a</p><dialog>closed</dialog><p>b</p></body></html>", opts)
+    assert !engine_test_warning_prefix(a.warnings.view_of(), "unsupported HTML element")
+    let b = render_html_to_pdf("<html><body><dialog open>open</dialog></body></html>", opts)
+    assert engine_test_warning_prefix(b.warnings.view_of(), "unsupported HTML element: dialog")
+    let c = render_html_to_pdf("<html><body><marquee>scroll</marquee></body></html>", opts)
+    assert engine_test_warning_prefix(c.warnings.view_of(), "unsupported HTML element: marquee")
+}

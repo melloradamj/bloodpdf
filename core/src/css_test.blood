@@ -3226,3 +3226,206 @@ test "css reads filter, mix-blend-mode, isolation and background-blend-mode" {
     let g = css_test_sty(st, tree, "g")
     assert g.filters.is_empty() && g.paint_fx == 0u8
 }
+
+test "@property registers custom properties: initial value, inherits false, syntax, computed lengths" {
+    let css = """
+        @property --w { syntax: '<length>'; inherits: false; initial-value: 120px; }
+        @property --bad { syntax: '<length>'; inherits: false; initial-value: 30px; }
+        @property --noinit { syntax: '<length>'; inherits: false; }
+        @property --e { syntax: '<length>'; inherits: true; initial-value: 0px; }
+        @property --star { syntax: '*'; inherits: false; }
+        @layer base { @property --lay { syntax: '<color> | none'; inherits: true; initial-value: #00ff00; } }
+        .w { width: var(--w) }
+        .par { --w: 300px }
+        .bad { --bad: red; width: var(--bad, 200px) }
+        .noinit { --noinit: 250px }
+        .noinit div { width: var(--noinit, 50px) }
+        .ep { font-size: 20px; --e: 5em }
+        .ec { font-size: 10px; width: var(--e) }
+        .star { --star: 280px }
+        .starc { width: var(--star, 40px) }
+        .ini { --w: 300px } .ini .w2 { --w: initial; width: var(--w) }
+        #lay { color: var(--lay) }
+        .shadow { --sh: 0 0 0 2px red }
+        .before::before { content: "x"; width: var(--w) }
+    """
+    let html = """
+        <html><body>
+        <div id="a" class="w"></div>
+        <div class="par"><div id="b" class="w"></div></div>
+        <div id="c" class="par w"></div>
+        <div id="d" class="bad"></div>
+        <div class="noinit"><div id="e"></div></div>
+        <div class="ep"><div id="f" class="ec"></div></div>
+        <div class="star"><div id="g" class="starc"></div></div>
+        <div class="ini"><div id="h" class="w2"></div></div>
+        <p id="lay">x</p>
+        <div id="i" class="par before"></div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    // The initial value, also under an element that sets it (inherits: false), and its own value.
+    assert css_test_approx(css_test_sty(st, tree, "a").width.value, 90.0)
+    assert css_test_approx(css_test_sty(st, tree, "b").width.value, 90.0)
+    assert css_test_approx(css_test_sty(st, tree, "c").width.value, 225.0)
+    // A value that does not match the syntax is the initial value (not var()'s fallback).
+    assert css_test_approx(css_test_sty(st, tree, "d").width.value, 22.5)
+    // An @property with no initial value (syntax not "*") is invalid: the property inherits.
+    assert css_test_approx(css_test_sty(st, tree, "e").width.value, 187.5)
+    // A registered <length> computes on the element that sets it: 5em of 20px, not of 10px.
+    assert css_test_approx(css_test_sty(st, tree, "f").width.value, 75.0)
+    // syntax "*" with no initial value: not inherited, so var() takes its fallback.
+    assert css_test_approx(css_test_sty(st, tree, "g").width.value, 30.0)
+    // `initial` is the registered initial value.
+    assert css_test_approx(css_test_sty(st, tree, "h").width.value, 90.0)
+    // @property inside @layer registers too.
+    assert css_test_sty(st, tree, "lay").color == Color.rgb(0, 255, 0)
+    // A pseudo-element does not take its element's non-inheriting registered property.
+    let bi = css_find_id(tree, "i")
+    assert st.before_styles.get_view(bi) is .Some(_)
+    if st.before_styles.get_view(bi) is .Some(bsid) {
+        assert css_test_approx(st.pool.get(bsid.to_owned()).width.value, 90.0)
+    }
+}
+
+test "container query features: min-/max-, range syntax, orientation, aspect-ratio, preludes" {
+    // A 300 x 100 pt container (400 x 133.33px).
+    assert css_cq_eval_feature("min-width: 400px", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    assert css_cq_eval_feature("max-width: 399px", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_FALSE
+    assert css_cq_eval_feature("width > 399px", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    assert css_cq_eval_feature("400px <= width < 500px", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    assert css_cq_eval_feature("500px > inline-size >= 401px", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_FALSE
+    assert css_cq_eval_feature("100pt < height", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_FALSE
+    assert css_cq_eval_feature("orientation: landscape", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    assert css_cq_eval_feature("aspect-ratio > 2/1", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    // em is the container's font size (12pt here: 25em = 300pt).
+    assert css_cq_eval_feature("width >= 25em", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_TRUE
+    assert css_cq_eval_feature("color", 300.0, 100.0, 12.0, 12.0, 600.0, 800.0) == CQ_UNKNOWN
+    assert css_cq_needed_type("(min-width: 1px) and (height > 2px)") == CONTAINER_SIZE
+    assert css_cq_needed_type("style(--x: 1)") == CONTAINER_NONE
+    assert css_cq_needed_type("(width > 1px) or style(--x)") == CONTAINER_INLINE_SIZE
+    assert css_parse_container_prelude("card (min-width: 1px)") == .Some(("card", "(min-width: 1px)"))
+    assert css_parse_container_prelude("not (min-width: 1px)") == .Some(("", "not (min-width: 1px)"))
+    assert css_parse_container_type("inline-size") == .Some(CONTAINER_INLINE_SIZE)
+    assert css_parse_container_type("bogus") is .None
+    assert css_parse_container_names("a b") == .Some("a b")
+    assert css_parse_container_names("none") == .Some("")
+}
+
+test "light-dark(), contrast-color(), system colours and color-scheme as Chrome prints them" {
+    // Chrome prints in the light scheme.
+    assert parse_color("light-dark(#ffcc00, #003366)") == .Some(Color.rgb(255, 204, 0))
+    assert parse_color("contrast-color(#1e3a8a)") == .Some(Color.rgb(255, 255, 255))
+    assert parse_color("contrast-color(#fde68a)") == .Some(Color.rgb(0, 0, 0))
+    assert parse_color("contrast-color(#757575)") == .Some(Color.rgb(255, 255, 255))
+    assert parse_color("contrast-color(#767676)") == .Some(Color.rgb(0, 0, 0))
+    // Chrome does not support device-cmyk(): the declaration is invalid.
+    assert parse_color("device-cmyk(0 0.8 1 0)") is .None
+    assert parse_color("Canvas") == .Some(Color.rgb(255, 255, 255))
+    assert parse_color("ButtonFace") == .Some(Color.rgb(239, 239, 239))
+    assert parse_color("LinkText") == .Some(Color.rgb(0, 0, 238))
+    assert parse_color("Highlight") == .Some(Color.rgba(0, 65, 198, 204))
+    assert parse_color("GrayText") == .Some(Color.rgb(128, 128, 128))
+    let html = """
+        <html><body>
+        <div id="l" style="background: light-dark(#ffcc00, #003366)">l</div>
+        <div style="color-scheme: dark"><p id="d" style="background: light-dark(#ffcc00, #003366); color: CanvasText">d</p>
+        <p id="c" style="background: Canvas; color: LinkText">c</p></div>
+        <div style="color-scheme: light dark"><p id="ld" style="background: light-dark(#ffcc00, #003366)">x</p></div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_sty(st, tree, "l").background_color == Color.rgb(255, 204, 0)
+    // color-scheme: dark (inherited) picks the dark colours.
+    assert css_test_sty(st, tree, "d").background_color == Color.rgb(0, 51, 102)
+    assert css_test_sty(st, tree, "d").color == Color.rgb(255, 255, 255)
+    assert css_test_sty(st, tree, "c").background_color == Color.rgb(18, 18, 18)
+    assert css_test_sty(st, tree, "c").color == Color.rgb(158, 158, 255)
+    // `light dark`: the light preference wins.
+    assert css_test_sty(st, tree, "ld").background_color == Color.rgb(255, 204, 0)
+}
+
+test "image-set() picks the image Chrome prints: 1x, a supported type, else the largest" {
+    assert css_resolve_image_set("image-set(url(a.png) 1x, url(b.png) 2x)") == "url(a.png)"
+    assert css_resolve_image_set("-webkit-image-set(url(b.png) 2x, url(a.png) 1x)") == "url(a.png)"
+    assert css_resolve_image_set("image-set(\"a.png\" 1x)") == "url(\"a.png\")"
+    assert css_resolve_image_set("image-set(url(a.png) 0.5x, url(b.png) 1.5x, url(c.png) 3x)") == "url(b.png)"
+    assert css_resolve_image_set("image-set(url(a.png) 0.5x, url(b.png) 0.75x)") == "url(b.png)"
+    assert css_resolve_image_set("image-set(url(a.png) 1dppx, url(b.png) 192dpi)") == "url(a.png)"
+    assert css_resolve_image_set("image-set(url(a.foo) type(\"image/foo\"), url(b.png) type(\"image/png\"))") == "url(b.png)"
+    assert css_resolve_image_set("image-set(linear-gradient(red, blue) 1x, url(b.png) 2x) no-repeat") == "linear-gradient(red, blue) no-repeat"
+    assert css_resolve_image_set("url(x.png)") == "url(x.png)"
+    let tree = parse_html("<html><body><div id=\"a\" style=\"background-image: image-set(url(bloodpdf://mr-img-0) 1x, url(bloodpdf://mr-img-1) 2x)\">x</div></body></html>")
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_sty(st, tree, "a").background_image_url == "bloodpdf://mr-img-0"
+}
+
+test "animations print at time 0: first keyframe, fill modes, delays, directions, interpolation" {
+    let css = """
+        @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+        @keyframes grow { from { width: 50px } to { width: 300px } }
+        @keyframes toonly { to { background-color: #00aa00 } }
+        @keyframes col { 0% { color: #ffff00 } 50% { color: #00ffff } 100% { color: #ffffff } }
+        @-webkit-keyframes slide { from { transform: translateX(100px) } to { transform: none } }
+        div { background-color: #cc0000 }
+        #a1 { animation: fade 10s }
+        #a2 { animation: fade 10s 5s }
+        #a3 { animation: fade 10s 5s backwards }
+        #a4 { animation: fade 10s linear -5s }
+        #a5 { animation: fade 10s paused }
+        #a9 { animation: grow 10s linear -5s }
+        #a10 { animation: toonly 10s linear -5s }
+        #a11 { animation: fade 10s reverse }
+        #a12 { animation: col 10s linear -5s }
+        #a13 { animation: fade 10s steps(4) -5s }
+        #a14 { animation-name: fade; animation-duration: 10s; animation-delay: 2s; animation-fill-mode: both }
+        #a16 { animation: fade 10s infinite alternate -15s linear }
+        #a17 { animation: nosuch 10s }
+        #a18 { animation: fade 0s }
+        #a19 { -webkit-animation: slide 10s }
+        #a20 { animation: fade 10s -20s forwards }
+    """
+    let html = """
+        <html><body>
+        <div id="a1">x</div><div id="a2">x</div><div id="a3">x</div><div id="a4">x</div><div id="a5">x</div>
+        <div id="a9">x</div><div id="a10">x</div><div id="a11">x</div><div id="a12">x</div><div id="a13">x</div>
+        <div id="a14">x</div><div id="a16">x</div><div id="a17">x</div><div id="a18">x</div><div id="a19">x</div>
+        <div id="a20">x</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_approx(css_test_sty(st, tree, "a1").opacity, 0.0)
+    // A positive delay with no backwards fill: no effect yet.
+    assert css_test_approx(css_test_sty(st, tree, "a2").opacity, 1.0)
+    assert css_test_approx(css_test_sty(st, tree, "a3").opacity, 0.0)
+    // A negative delay starts it part way.
+    assert css_test_approx(css_test_sty(st, tree, "a4").opacity, 0.5)
+    assert css_test_approx(css_test_sty(st, tree, "a5").opacity, 0.0)
+    assert css_test_approx(css_test_sty(st, tree, "a9").width.value, 131.25)
+    // A missing 0% keyframe is the element's own value.
+    assert css_test_sty(st, tree, "a10").background_color == Color.rgb(102, 85, 0)
+    assert css_test_approx(css_test_sty(st, tree, "a11").opacity, 1.0)
+    assert css_test_sty(st, tree, "a12").color == Color.rgb(0, 255, 255)
+    assert css_test_approx(css_test_sty(st, tree, "a13").opacity, 0.5)
+    assert css_test_approx(css_test_sty(st, tree, "a14").opacity, 0.0)
+    assert css_test_approx(css_test_sty(st, tree, "a16").opacity, 0.5)
+    assert css_test_approx(css_test_sty(st, tree, "a17").opacity, 1.0)
+    // A 0s animation has ended at time 0 (no forwards fill: no effect).
+    assert css_test_approx(css_test_sty(st, tree, "a18").opacity, 1.0)
+    assert css_test_sty(st, tree, "a19").transforms.len() == 1u64
+    // Ended with a forwards fill: the last keyframe.
+    assert css_test_approx(css_test_sty(st, tree, "a20").opacity, 1.0)
+}
+
+test "cq units with no container are the small viewport's" {
+    let l = parse_length_value("10cqw", 12.0, 12.0, 600.0, 800.0)
+    assert l is .Some(_)
+    if l is .Some(v) { assert css_test_approx(v.value, 60.0) }
+    let h = parse_length_value("10cqb", 12.0, 12.0, 600.0, 800.0)
+    if h is .Some(v) { assert css_test_approx(v.value, 80.0) } else { assert false }
+    let m = parse_length_value("10cqmax", 12.0, 12.0, 600.0, 800.0)
+    if m is .Some(v) { assert css_test_approx(v.value, 80.0) } else { assert false }
+}

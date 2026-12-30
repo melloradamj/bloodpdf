@@ -310,6 +310,8 @@ pub struct DocumentMeta {
     pub subject: str
     pub creator: str
     pub producer: str
+    // <meta name="color-scheme" content="...">
+    pub color_scheme: str = ""
 }
 
 pub fn DocumentMeta.default() -> DocumentMeta {
@@ -1394,6 +1396,8 @@ pub struct CssRule {
     pub declarations: Vec<CssDeclaration>
     pub order: u32
     pub layer: u32 = 0
+    // The @container condition the rule sits in: an index + 1 into Stylesheet.containers (0: none)
+    pub container: u32 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -1512,10 +1516,55 @@ pub struct FontFaceRule {
     pub src_bytes: Vec<u8>
 }
 
+// A custom property registered by @property (CSS Properties and Values API 1 §3)
+pub struct PropertyRule {
+    pub name: str
+    pub syntax: str
+    pub inherits: bool
+    // The initial value; empty with has_initial false: the guaranteed-invalid value (syntax "*")
+    pub initial: str
+    pub has_initial: bool
+}
+
+// An @container rule's condition: the container name it asks for (empty: any container) and the
+// query text, inside the condition `parent` (an index + 1 into the same list, 0: none) when
+// @container rules nest.
+pub struct ContainerCond {
+    pub name: str
+    pub query: str
+    pub parent: u32
+}
+
+pub const CONTAINER_NONE: u8 = 0u8
+pub const CONTAINER_INLINE_SIZE: u8 = 1u8
+pub const CONTAINER_SIZE: u8 = 2u8
+
+// A query container's content box size (pt) from a layout, by node id: the next styling pass
+// evaluates @container rules and cq units with it.
+@derive(Copy)
+pub struct ContainerSize {
+    pub w: f64
+    pub h: f64
+}
+
+// One keyframe of an @keyframes rule: its offset (0 to 1) and declarations
+pub struct Keyframe {
+    pub offset: f64
+    pub decls: Vec<CssDeclaration>
+}
+
+pub struct KeyframesRule {
+    pub name: str
+    pub frames: Vec<Keyframe>
+}
+
 pub struct Stylesheet {
     pub rules: Vec<CssRule>
     pub page_rules: Vec<PageRule>
     pub font_faces: Vec<FontFaceRule>
+    pub properties: Vec<PropertyRule> = []
+    pub containers: Vec<ContainerCond> = []
+    pub keyframes: Vec<KeyframesRule> = []
 }
 
 pub const LINE_CLAMP_N: u32 = 0x3FFF_FFFFu32
@@ -1732,6 +1781,13 @@ pub struct ComputedStyle {
     // p, h1-h6, ul, ol, dl, menu, dir, blockquote, pre, listing, xmp, plaintext), which Blink
     // drops where it collapses into the start of the body or a table cell.
     pub margin_top_quirk: bool = false
+    // container-type: CONTAINER_NONE (normal), CONTAINER_INLINE_SIZE or CONTAINER_SIZE, and the
+    // container-name idents (space-separated; empty: none)
+    pub container_type: u8 = 0u8
+    pub container_name: str = ""
+    // color-scheme resolves to dark (inherited): light-dark() takes its dark colour and system
+    // colours their dark forms
+    pub dark_scheme: bool = false
     pub text_indent_pct: f64
     // display: contents (with display Inline): the element makes no box of its own; the layout's
     // DOM fixup lays its children out in its place (contents_fixup_dom)
@@ -2334,6 +2390,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.blend_mode != b.blend_mode || a.paint_fx != b.paint_fx
         || a.bg_blend != b.bg_blend
         || !filter_ops_eq(a.filters.view_of(), b.filters.view_of())
+        || a.container_type != b.container_type || a.container_name != b.container_name
+        || a.dark_scheme != b.dark_scheme
     {
         return false
     }

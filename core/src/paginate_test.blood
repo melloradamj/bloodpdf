@@ -2040,6 +2040,18 @@ test "paginate grid item breaks before its last line when only its bottom paddin
     assert !pt_page_contains_text(out2.pages[0], "GL-ONE")
 }
 
+// Widows pull lines to the next page as far as orphans let them: five lines with orphans and
+// widows 3 and room for four break 3 + 2 (Chrome), not 4 + 1.
+test "paginate widows pull lines as far as orphans allow" {
+    let lines = "W-L1<br>W-L2<br>W-L3<br>W-L4<br>W-L5"
+    let html = pt_frag_html("<div style=\"height: 708.96pt\"></div><div style=\"orphans: 3; widows: 3; font-size: 10pt; line-height: 12pt\">$lines</div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "W-L3")
+    assert !pt_page_contains_text(out.pages[0], "W-L4")
+    assert pt_page_contains_text(out.pages[1], "W-L4")
+}
+
 test "paginate bottom-anchored absolute child of a fragmented block lands on its last page" {
     let html = pt_frag_html("<div style=\"position: relative; height: 900pt; border-bottom: 10pt solid #0000ff\"><p>ABS-TOP</p><div style=\"position: absolute; bottom: 20pt; left: 0\"><p>ABS-BOTTOM</p></div></div>")
     let out = pt_run_paginate(html, RenderOptions.default())

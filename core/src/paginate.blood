@@ -3376,12 +3376,16 @@ priv fn Paginator.place_text_block(
             fit = 1u64
         }
 
-        // Enforce widows rule (Blink precedence: if pulling lines for widows would violate orphans, keep orphans here)
+        // Enforce widows rule (Blink precedence: orphans first): pull lines to the next page for
+        // the widows, as many as the orphans let go (measured: 5 lines with orphans and widows 3
+        // break 3 + 2).
         let remaining_after = total_lines - (idx + fit)
         if remaining_after > 0u64 && remaining_after < widows {
             let needed = widows - remaining_after
             if fit > needed && (fit - needed) >= orphans {
                 fit = fit - needed
+            } else if fit > orphans {
+                fit = orphans
             }
         }
 

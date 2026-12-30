@@ -5937,6 +5937,24 @@ test "content after an empty cleared block starts from its top margin edge" {
     assert lt_approx(lt_must_id(lo, "cp").rect.y - (cw.y + cw.h), 4.5, 0.01)
 }
 
+// A fixed-width cell's min-content contribution is its content's, not its width (Blink): in a
+// table too narrow for its columns' widths, fixed columns shrink like the others instead of
+// making the table overflow (and the printed page shrink to fit it).
+test "layout table fixed-width columns shrink to fit a narrower table" {
+    let html = """
+    <html><body style="margin:0;font-family:Helvetica;font-size:12px">
+    <table id="t" style="border-collapse:collapse"><tr><td id="a" style="width:400pt;padding:0">aaa</td><td id="b" style="width:400pt;padding:0">bbb</td></tr></table>
+    <table id="u" style="border-collapse:collapse;width:100%"><tr><td id="c" style="width:28pt;padding:0 6pt;box-sizing:border-box"><span style="display:inline-block;width:12pt;height:12pt"></span></td><td style="padding:0"><div style="width:600pt;height:5pt"></div></td></tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "t").rect.w, 500.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 250.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 250.0, 0.5)
+    // Over-wide content elsewhere: the fixed 28pt column keeps only its content's 24pt.
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 24.0, 0.5)
+}
+
 // Blink takes an empty `clear` block as cleared when the float reaches strictly below the
 // parent's border-box top plus the margins collapsed before it: a float ending exactly there
 // is not cleared (its margins collapse through with the next block's), and the parent's top

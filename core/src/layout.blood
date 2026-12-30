@@ -2138,6 +2138,19 @@ priv fn measure_node_intrinsic(
     node_id: u32,
     depth: u32,
 ) -> IntrinsicWidths {
+    measure_node_intrinsic_impl(state, fonts, node_id, depth, false)
+}
+
+// `content_only`: the widths of the node's content (with its padding, border and margins), not
+// of a width it sets itself: a table cell's min-content contribution (Blink: a fixed-width
+// column still shrinks to its content's min-content in a table too narrow for its widths).
+priv fn measure_node_intrinsic_impl(
+    state: LayoutState,
+    fonts: FontRegistry,
+    node_id: u32,
+    depth: u32,
+    content_only: bool,
+) -> IntrinsicWidths {
     if depth > 48u32 {
         return IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
     }
@@ -2169,7 +2182,7 @@ priv fn measure_node_intrinsic(
     let h_margin = std.f64.max(0.0, margin.left) + std.f64.max(0.0, margin.right)
 
     // Explicit Pt width short-circuits intrinsic width
-    if s.width.kind == LengthKind.Pt {
+    if s.width.kind == LengthKind.Pt && !content_only {
         let cw = to_content_w(s, s.width.value, pad, border)
         let outer = cw + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
@@ -14371,7 +14384,7 @@ priv fn table_cell_col_contrib(
             fixed = if cs.box_sizing == BoxSizing.BorderBox { aw } else { aw + content_box_add }
         }
     }
-    let iw = measure_node_intrinsic(state, fonts, cell.node_id, 0u32)
+    let iw = measure_node_intrinsic_impl(state, fonts, cell.node_id, 0u32, true)
     let collapse_trim = if is_collapse { 0.5 * (cell_bl + cell_br) } else { 0.0 }
     let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim)
     let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim)

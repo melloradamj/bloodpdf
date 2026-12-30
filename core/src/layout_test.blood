@@ -6664,3 +6664,25 @@ test "form controls: flexed and stretched controls fill the box their container 
     let g = lt_must_id(lo, "g")
     assert lt_approx(g.rect.w, 200.0, 0.01) && lt_approx(g.rect.h, 40.0, 0.01)
 }
+
+test "layout inline-block and float are at least as wide as their longest word" {
+    // Shrink-to-fit (CSS 2.1 §10.3.5, §10.3.9): min(max(min-content, available), max-content).
+    // A word wider than the 100pt container makes both boxes overflow it, as in Chrome; they
+    // used to be squeezed to the container with the word sticking out of them.
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica; font-size: 20pt; }
+      .c { width: 100pt; }
+      #ib { display: inline-block; padding: 0 10pt; }
+      #fl { float: left; padding: 0 10pt; }
+    </style></head><body>
+      <div class="c"><div id="ib">Supercalifragilistic word</div></div>
+      <div class="c"><div id="fl">Supercalifragilistic word</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let ib = lt_must_id(lo, "ib").rect
+    let fl = lt_must_id(lo, "fl").rect
+    assert ib.w > 150.0
+    assert lt_approx(ib.w, fl.w, 0.5)
+}

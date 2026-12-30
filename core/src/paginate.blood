@@ -8004,6 +8004,25 @@ priv fn sess_advance_table_page(
     did_rewind
 }
 
+// After a row split across pages the current page holds its last part (and a repeated header):
+// keep the text runs and extras of the page's boxes and drop the rest, as a page break between
+// two rows does (sess_advance_table_page). Without this, a table whose page breaks all fall
+// inside rows (rows of wrapped cells) keeps every row's runs until the end of the document.
+priv fn sess_compact_pools(mut sess: StreamingPaginatorSession) -> () {
+    if !sess.p.stream_active
+        || sess.p.stream_defer_depth != 0u32
+        || sess.p.stream_flushed_up_to != sess.p.cur_page.to_u64()
+        || !sess.p.abs_pending.is_empty()
+        || !sess.p.overflow_pending.is_empty()
+    {
+        return
+    }
+    let pg = sess.p.cur_page.to_u64()
+    let boxes = std.mem.take(mut sess.p.pages[pg].boxes)
+    let _ = compact_box_pools_to_marks(mut boxes, sess.table_run_mark, sess.table_extras_mark, mut sess.p.run_pool, mut sess.p.extras)
+    sess.p.pages[pg].boxes = move boxes
+}
+
 priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
     mut sess: StreamingPaginatorSession,
     move first_row_opt: Option<LayoutBox>,
@@ -8092,6 +8111,8 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
                     let _ = sess_advance_table_page(
                         mut sess, row_brk_after, sess.repeat_tfoot && sess.rows_on_page > 0u64, true, fonts, images.view_of(),
                     )
+                } else if bi + 1u64 == batch_n {
+                    sess_compact_pools(mut sess)
                 }
                 continue
             }
@@ -8507,4 +8528,9 @@ pub fn StreamingPaginatorSession.into_bytes(move sess: StreamingPaginatorSession
 
 pub fn StreamingPaginatorSession.page_count(sess: StreamingPaginatorSession) -> u32 {
     if sess.p.sw is .Some(sw) { sw.page_count() } else { 0u32 }
+}
+
+// The text runs and layout extras the session holds (they stay bounded along a long table).
+pub fn StreamingPaginatorSession.pool_sizes(sess: StreamingPaginatorSession) -> (u64, u64) {
+    (sess.p.run_pool.len(), sess.p.extras.len())
 }

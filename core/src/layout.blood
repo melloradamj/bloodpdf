@@ -464,6 +464,140 @@ pub fn clone_box_tree_pools(
     clone_box_tree_pools_depth(b, mut runs, mut extras, 0u32)
 }
 
+// The text runs and extras at or past the marks that a box tree uses. False if the tree cannot
+// be moved (a box uses runs on both sides of the mark, a multicolumn flow holds boxes of its
+// own, or the tree is deeper than its walk).
+priv fn collect_box_pool_refs(
+    b: LayoutBox,
+    run_mark: u64,
+    extras_mark: u64,
+    extras: [LayoutExtra],
+    mut runs_out: Vec<u32>,
+    mut extras_out: Vec<u32>,
+    depth: u32,
+) -> bool {
+    if b.run_len > 0u16 {
+        let s = b.run_start.to_u64()
+        let e = s + b.run_len.to_u64()
+        if s >= run_mark {
+            for ri in s..e {
+                runs_out.push(ri.to_u32())
+            }
+        } else if e > run_mark {
+            return false
+        }
+    }
+    if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() >= extras_mark {
+        let eidx = b.extra_id.to_u64()
+        if eidx >= extras.len() || !extras[eidx].mc_flow.is_empty() {
+            return false
+        }
+        extras_out.push(b.extra_id)
+    }
+    if b.children.is_empty() {
+        return true
+    }
+    if depth >= MAX_LAYOUT_DEPTH {
+        return false
+    }
+    for i in 0..b.children.len() {
+        if !collect_box_pool_refs(b.children[i], run_mark, extras_mark, extras, mut runs_out, mut extras_out, depth + 1u32) {
+            return false
+        }
+    }
+    true
+}
+
+// Sorts `v` and drops repeated values.
+priv fn sort_dedup_u32(mut v: Vec<u32>) -> () {
+    v.sort()
+    let n = v.len()
+    if n < 2u64 {
+        return
+    }
+    let w: u64 = 1u64
+    for i in 1u64..n {
+        if v[i] != v[w - 1u64] {
+            v[w] = v[i]
+            w += 1u64
+        }
+    }
+    v.truncate(w)
+}
+
+// Index of `x` in the sorted `v` (present).
+priv fn sorted_u32_index(v: [u32], x: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if v[mid] < x {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn remap_box_pool_refs(
+    mut b: LayoutBox,
+    run_mark: u64,
+    kept_runs: [u32],
+    extras_mark: u64,
+    kept_extras: [u32],
+    depth: u32,
+) -> () {
+    if b.run_len > 0u16 && b.run_start.to_u64() >= run_mark {
+        b.run_start = (run_mark + sorted_u32_index(kept_runs, b.run_start)).to_u32()
+    }
+    if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() >= extras_mark {
+        b.extra_id = (extras_mark + sorted_u32_index(kept_extras, b.extra_id)).to_u32()
+    }
+    if depth < MAX_LAYOUT_DEPTH {
+        for child in mut b.children {
+            remap_box_pool_refs(mut child, run_mark, kept_runs, extras_mark, kept_extras, depth + 1u32)
+        }
+    }
+}
+
+// Rewinds the text run pool and the extras to the marks, keeping what `boxes` use past them:
+// that moves down to the marks and the boxes are updated. Returns false, and changes nothing,
+// when the boxes cannot be moved (see collect_box_pool_refs). Every other box that uses runs or
+// extras past the marks must be gone (painted) already.
+pub fn compact_box_pools_to_marks(
+    mut boxes: Vec<LayoutBox>,
+    run_mark: TextRunPoolMark,
+    extras_mark: u64,
+    mut runs: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+) -> bool {
+    let kept_runs: Vec<u32> = []
+    let kept_extras: Vec<u32> = []
+    for i in 0..boxes.len() {
+        if !collect_box_pool_refs(boxes[i], run_mark.run_count, extras_mark, extras.view_of(), mut kept_runs, mut kept_extras, 0u32) {
+            return false
+        }
+    }
+    sort_dedup_u32(mut kept_runs)
+    sort_dedup_u32(mut kept_extras)
+    if extras.len() > extras_mark {
+        let moved: Vec<LayoutExtra> = Vec.with_capacity<LayoutExtra>(kept_extras.len())
+        for i in 0..kept_extras.len() {
+            moved.push(std.mem.replace(mut extras[kept_extras[i].to_u64()], LayoutExtra.empty()))
+        }
+        extras.truncate(extras_mark)
+        for x in move moved {
+            extras.push(move x)
+        }
+    }
+    runs.rewind_keeping(run_mark, kept_runs.view_of())
+    for b in mut boxes {
+        remap_box_pool_refs(mut b, run_mark.run_count, kept_runs.view_of(), extras_mark, kept_extras.view_of(), 0u32)
+    }
+    true
+}
+
 // ============================================================================
 // Helpers: Style Access, Edges, Box-Sizing, Attribute Parsing
 // ============================================================================

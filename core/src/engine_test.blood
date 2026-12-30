@@ -2531,3 +2531,55 @@ test "a streamed row taller than the space left is split across pages like on th
         }
     }
 }
+
+test "a streamed table whose page breaks all split rows keeps its layout pools bounded" {
+    // Rows of wrapped cells are split at every page break. The text runs and layout extras of
+    // the rows were dropped only at a page break between two rows, so such a table kept every
+    // row's runs to the end of the document (26 MB for 2,600 rows of 6 columns).
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<!DOCTYPE html><html><head><style>@page{margin:28pt}</style></head><body><table style=\"width:100%\"><tbody>")
+    for i in 1..401u64 {
+        sb.push_str("<tr>")
+        for k in 0..6u64 {
+            sb.push_str("<td>R")
+            sb.push_u64(i)
+            sb.push_str("C")
+            sb.push_u64(k)
+            sb.push_str(" value ")
+            sb.push_u64(i * 7u64 + k)
+            sb.push_str(" lorem ipsum dolor</td>")
+        }
+        sb.push_str("</tr>")
+    }
+    sb.push_str("</tbody></table><p>TAILP</p></body></html>")
+    let html = sb.into_str_lossy()
+    // Fed in chunks (as the CLI does), the session is looked at after each.
+    let sr = StreamingRenderer.new(opts.clone())
+    let raw = std.bytes.of_str(html)
+    let max_runs: u64 = 0u64
+    let max_extras: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let end = std.num.min(raw.len(), pos + 4096u64)
+        sr.push_html_chunk(raw.view_of()[pos..end])
+        let _ = sr.take_output_chunk()
+        let (runs, extras) = sr.layout_pool_sizes()
+        max_runs = std.num.max(max_runs, runs)
+        max_extras = std.num.max(max_extras, extras)
+        pos = end
+    }
+    assert sr.streamed_table()
+    while sr.finish_step() {
+        let _ = sr.take_output_chunk()
+    }
+    // The 400 rows lay out about 7,000 runs (and as many extras, one per line); a page's worth
+    // is under 300.
+    assert max_runs > 0u64
+    assert max_runs < 2000u64
+    assert max_extras < 2000u64
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "R400C5") == 1u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "TAILP") == 1u32
+}

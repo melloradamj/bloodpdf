@@ -5693,3 +5693,26 @@ test "the anonymous flex item of a flex container's text does not repaint its ba
     }
     assert blue == 1
 }
+
+// CSS Text 3 §5.1: a soft wrap opportunity before and after each atomic inline, even with no
+// space next to it ("text<img>") and next to closing punctuation or U+00A0, as Chrome does. The
+// line used to keep the box and overflow (the page was then scaled down).
+test "a line may break before and after an atomic inline with no space next to it" {
+    let html = """
+    <html><body style="margin:0;font-family:Helvetica;font-size:12px"><div id="d" style="width:60pt">aaaaaaaa<span id="b" style="display:inline-block;width:30pt;height:10pt"></span></div><div id="e" style="width:60pt">aaaaaaaa&nbsp;<img id="i" width="40" height="13" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='13'/%3E"></div><div id="f" style="width:60pt">aa<span id="c" style="display:inline-block;width:30pt;height:10pt"></span><span id="t">.bbbbb</span></div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let d = lt_must_id(lo, "d").rect
+    let b = lt_must_id(lo, "b").rect
+    assert lt_approx(b.x, d.x, 0.01)
+    assert b.y > d.y + 5.0
+    let e = lt_must_id(lo, "e").rect
+    let i = lt_must_id(lo, "i").rect
+    assert lt_approx(i.x, e.x, 0.01)
+    assert i.y > e.y + 5.0
+    // "aa" + box fit; ".bbbbb" goes to the next line
+    let f = lt_must_id(lo, "f").rect
+    let c = lt_must_id(lo, "c").rect
+    assert lt_approx(c.y, f.y, 3.0)
+    assert lt_approx(lt_run_with(lo, ".bbbbb").x, f.x, 0.01)
+}

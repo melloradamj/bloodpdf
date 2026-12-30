@@ -5200,20 +5200,11 @@ priv fn layout_inline_atoms_floats_ex(
                             && nt.byte(2u64) == 0xA0u8
                         !cur_starts_wj && !text.is_empty() && text.byte(text.len() - 1u64) == 45u8
                     }
-                    InlineAtomKind.AtomicBox { .. } => {
-                        match a.kind {
-                            InlineAtomKind.Word { text } => {
-                                if text.is_empty() {
-                                    true
-                                } else {
-                                    let b0 = text.byte(0u64)
-                                    // Don't break before closing punctuation like `.`, `,`, `;`, `:`, `!`, `?`, `)`, `]`
-                                    b0 != 46u8 && b0 != 44u8 && b0 != 59u8 && b0 != 58u8 && b0 != 33u8 && b0 != 63u8 && b0 != 41u8 && b0 != 93u8
-                                }
-                            }
-                            _ => true
-                        }
-                    }
+                    // CSS Text 3 §5.1 (web compatibility): a soft wrap opportunity before and after
+                    // each atomic inline (image, inline-block, inline-flex, inline-table), even next
+                    // to a character that would suppress it. Chrome breaks there before closing
+                    // punctuation, U+00A0 and U+2060 alike.
+                    InlineAtomKind.AtomicBox { .. } => true
                     InlineAtomKind.HardBreak => true
                     // an inline box boundary is no break opportunity
                     InlineAtomKind.Strut { .. } => false
@@ -5221,7 +5212,8 @@ priv fn layout_inline_atoms_floats_ex(
                 // white-space: break-spaces gives a break opportunity after each space, not before
                 // one: a space that does not fit takes the word before it to the next line
                 let cur_is_space = (a.kind is InlineAtomKind.Space { .. }) && a.props.white_space != WhiteSpace.BreakSpaces
-                prev_is_break_after || cur_is_space
+                let cur_is_atomic = a.kind is InlineAtomKind.AtomicBox { .. }
+                prev_is_break_after || cur_is_space || cur_is_atomic
             }
 
             let can_wrap_here = allow_wrap

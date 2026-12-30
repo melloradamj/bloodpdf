@@ -55,6 +55,8 @@ priv struct PageBuilder {
     // content_scale of the page: content_w / content_h are in the scaled-up
     // layout units, content_x / content_y (the margins) are real page points.
     scale: f64
+    // Width of Chrome's page content clip, in page points (page_content_clip); <= 0: content_w
+    clip_w_pt: f64 = 0.0
     boxes: Vec<LayoutBox>
     string_first: Vec<(str, str)>
     string_last: Vec<(str, str)>
@@ -399,6 +401,19 @@ pub fn resolve_page_content_area(
     page_name: str,
     is_blank: bool,
 ) -> (f64, f64) {
+    let (w, h) = resolve_page_area_exact(sheet, options, page_index, page_name, is_blank)
+    (std.f64.max(36.0, blink_ceil_px_pt(w)), std.f64.max(36.0, blink_ceil_px_pt(h)))
+}
+
+// The page area in LayoutUnits, before resolve_page_content_area rounds it up to whole px: the
+// size width/height media queries see (vw/vh use it rounded down).
+pub fn resolve_page_area_exact(
+    sheet: Stylesheet,
+    options: RenderOptions,
+    page_index: u32,
+    page_name: str,
+    is_blank: bool,
+) -> (f64, f64) {
     let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank)
     // A shrunk document (content_scale < 1) is laid out on a page box zoomed
     // by 1/content_scale (Blink PageContainerLayoutAlgorithm: page style with
@@ -415,9 +430,7 @@ pub fn resolve_page_content_area(
     let mb_lu = blink_layout_unit_trunc_pt(raw.margin_bottom * zoom)
     let bw_h = (page_bdr_w(raw.border_left) + page_bdr_w(raw.border_right)) * zoom
     let bw_v = (page_bdr_w(raw.border_top) + page_bdr_w(raw.border_bottom)) * zoom
-    let cw = std.f64.max(36.0, blink_ceil_px_pt(w_lu - ml_lu - mr_lu - bw_h))
-    let ch = std.f64.max(36.0, blink_ceil_px_pt(h_lu - mt_lu - mb_lu - bw_v))
-    (cw, ch)
+    (std.f64.max(36.0, w_lu - ml_lu - mr_lu - bw_h), std.f64.max(36.0, h_lu - mt_lu - mb_lu - bw_v))
 }
 
 // The content scale of the pages, kept in (0, 1]; 1.0 for any value out of range.
@@ -500,6 +513,12 @@ priv fn new_page_builder_named(
     }
     let margin_left_lu = blink_layout_unit_trunc_pt(raw.margin_left)
     let raw_right_x = raw.width - blink_layout_unit_trunc_pt(raw.margin_right)
+    // Chrome clips a shrunk page's content at its page area in LayoutUnits (not rounded up to
+    // whole px as the layout's), drawn scaled and truncated to a LayoutUnit in page space: for
+    // A4 with 14 mm margins at 1.5x, 517.99 pt, not 518 pt (matches 69% of 331 measured paper,
+    // margin and scale sets, the rest within 1/64 px)
+    let (area_w, _) = resolve_page_area_exact(sheet, options, page_index, page_name, is_blank)
+    let clip_w_pt = blink_layout_unit_trunc_pt(area_w * scale)
     PageBuilder {
         content_x: spec.margin_left + page_bdr_w(spec.border_left)
         content_y: spec.margin_top + page_bdr_w(spec.border_top)
@@ -508,6 +527,7 @@ priv fn new_page_builder_named(
         margin_left_lu
         raw_right_x
         scale
+        clip_w_pt
         spec
         page_name: page_name.clone()
         is_blank
@@ -673,7 +693,7 @@ priv fn page_content_clip(pb: PageBuilder) -> Rect {
     let far: f64 = 1.0e9
     // A shrunk page shows the document only up to its (wider) page area's right edge: content
     // wider than the largest shrink is cut there, and Skia drops the glyphs past it.
-    let w = if pb.scale < 1.0 { pb.content_w } else { far }
+    let w = if pb.scale >= 1.0 { far } else if pb.clip_w_pt > 0.0 { pb.clip_w_pt / pb.scale } else { pb.content_w }
     Rect { x: pb.content_x, y: pb.content_y, w, h: far }
 }
 
@@ -7502,9 +7522,11 @@ priv fn paint_clip_intersect(c: Rect, r: Rect) -> Rect {
 }
 
 // Does the box [x0, x1] x [y0, y1] touch the clip? (Skia: SkRect::intersects.)
-// An empty clip (clip: rect(0, 0, 0, 0)) touches nothing, as in Skia.
+// An empty clip (clip: rect(0, 0, 0, 0)) touches nothing, as in Skia. Edges that meet within
+// rounding (a glyph's flat top exactly on the clip's bottom edge) do not touch.
 priv fn paint_clip_touches(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
-    !paint_clip_active(c) || (c.w > 0.0 && c.h > 0.0 && x0 < c.x + c.w && x1 > c.x && y0 < c.y + c.h && y1 > c.y)
+    let e: f64 = 1.0e-3
+    !paint_clip_active(c) || (c.w > 0.0 && c.h > 0.0 && x0 < c.x + c.w - e && x1 > c.x + e && y0 < c.y + c.h - e && y1 > c.y + e)
 }
 
 priv fn paint_clip_contains_box(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
@@ -7528,13 +7550,14 @@ priv fn run_conservative_ink(fonts: FontRegistry, font_id: u32, font_size: f64, 
     (x - left - slack, y - top - slack, x + std.f64.max(0.0, width) + right + slack, y + bot + slack)
 }
 
-// Drops a run entirely outside the clip (None) or trims it to the glyphs from the first to the
-// last one whose ink box touches the clip. Glyphs without ink (spaces) count by their origin.
-// Inked glyphs between those whose ink misses the clip are left out too (their advance goes
-// into the kerning before them), as Chrome (Skia) leaves out every glyph outside the clip, so
-// the text layer holds only what can be seen ("G-26" cut through by a clip reads "G 26").
-// Runs that cannot be analysed per glyph (Standard 14 fonts, mark offsets, ActualText) are
-// only dropped when their conservative box misses the clip.
+// Drops a run entirely outside the clip (None), or keeps only its glyphs whose ink box touches the
+// clip: Skia (SkPDFDevice) tests each glyph at its place in layout, so a line cut by a clip edge
+// along it keeps only the letters that reach over the edge (copied text has gaps, as in Chrome).
+// The run is trimmed to the first and last kept glyph and the dropped glyphs between them become
+// spacing. Glyphs without ink (spaces) count by their origin. The test uses the layout advances
+// (subset_glyph_layout_adv), which the PDF's /W widths only round. Runs that cannot be analysed
+// per glyph (Standard 14 fonts, mark offsets, ActualText) are only dropped when their
+// conservative box misses the clip.
 priv fn cull_run_to_clip(move run: TextRun, clip: Rect, fonts: FontRegistry) -> Option<TextRun> {
     if !paint_clip_active(clip) {
         return .Some(run)
@@ -7563,85 +7586,72 @@ priv fn cull_run_to_clip(move run: TextRun, clip: Rect, fonts: FontRegistry) -> 
     if run.word_spacing != 0.0 && !ws_on {
         return .Some(run)
     }
+    // pens: where each glyph is drawn (the /W advances); the hit test uses the layout place
     let pens: Vec<f64> = Vec.with_capacity<f64>(n + 1)
     let advs: Vec<f64> = Vec.with_capacity<f64>(n)
-    let shown: Vec<bool> = Vec.with_capacity<bool>(n)
+    let hits: Vec<bool> = Vec.with_capacity<bool>(n)
     let pen = run.x
+    let lpen = run.x
     let first: u64 = n
     let last: u64 = 0
     for i in 0..n {
         let .Some(gi) = fonts.subset_glyph_ink(run.font_id, run.gids[i]) else { return .Some(run) }
         pens.push(pen)
-        advs.push(gi.adv * k)
         let hit = if gi.has_ink {
-            paint_clip_touches(clip, pen + gi.x0 * k, run.y - gi.y1 * k, pen + gi.x1 * k, run.y - gi.y0 * k)
+            paint_clip_touches(clip, lpen + gi.x0 * k, run.y - gi.y1 * k, lpen + gi.x1 * k, run.y - gi.y0 * k)
         } else {
-            paint_clip_contains_point(clip, pen, run.y)
+            paint_clip_contains_point(clip, lpen, run.y)
         }
-        shown.push(hit || !gi.has_ink)
+        hits.push(hit)
         if hit {
             if first == n { first = i }
             last = i
         }
-        pen = pen + gi.adv * k + run.letter_spacing
+        let la = fonts.subset_glyph_layout_adv(run.font_id, run.gids[i], fs)
+        let step = gi.adv * k + run.letter_spacing
+        let lstep = (if la >= 0.0 { la } else { gi.adv * k }) + run.letter_spacing
+        advs.push(gi.adv)
+        pen = pen + step
+        lpen = lpen + lstep
         if i + 1 < n {
-            if i < run.kerns.len() { pen = pen + run.kerns[i] * k }
-            if ws_on && text_cps[i] == 32u32 { pen = pen + run.word_spacing }
+            let extra = (if i < run.kerns.len() { run.kerns[i] * k } else { 0.0 })
+                + (if ws_on && text_cps[i] == 32u32 { run.word_spacing } else { 0.0 })
+            pen = pen + extra
+            lpen = lpen + extra
         }
     }
     pens.push(pen)
     if first == n {
         return .None
     }
-    // (run.text is often not kept with the run: then the glyphs alone carry the text)
-    let hidden_inside = false
-    if text_matches || run.text.is_empty() {
-        for i in first..(last + 1) {
-            if !shown[i] { hidden_inside = true }
-        }
-    }
-    if first == 0 && last + 1 == n && !hidden_inside {
+    // (only where each glyph is one character of the text, which loses the same characters, or
+    // where the run keeps no text: the PDF's /ToUnicode maps its glyphs)
+    let holes = (text_matches || run.text.is_empty()) && for i in first..(last + 1) {
+        if !hits[i] { break true }
+    } else { false }
+    if first == 0 && last + 1 == n && !holes {
         return .Some(run)
     }
+    // Kept glyphs; a dropped glyph's advance (with its spacing) goes into the kern after the
+    // kept glyph before it, so the glyphs after it stay in place
     let gids: Vec<u16> = Vec.with_capacity<u16>(last + 1 - first)
     let kerns: Vec<f64> = []
-    if hidden_inside {
-        // Keep the glyphs that show; each kept glyph's kerning moves the next kept one to
-        // where it was (ws_on implies text_matches, so text_cps lines up with the glyphs).
-        let kept_cps: Vec<u32> = Vec.with_capacity<u32>(last + 1 - first)
-        let prev: u64 = n
-        for i in first..(last + 1) {
-            if !shown[i] {
-                continue
-            }
-            if prev < n {
-                let ws_prev = if ws_on && text_cps[prev] == 32u32 { run.word_spacing } else { 0.0 }
-                let gap = pens[i] - pens[prev] - advs[prev] - run.letter_spacing - ws_prev
-                kerns.push(if k > 0.0 { gap / k } else { 0.0 })
-            }
-            gids.push(run.gids[i])
-            if text_matches { kept_cps.push(text_cps[i]) }
-            prev = i
-        }
-        let new_w = pens[last + 1] - pens[first]
-        run.x = pens[first]
-        run.width = new_w
-        run.gids = gids
-        run.kerns = kerns
-        if text_matches { run.text = encode_utf8_codepoints(kept_cps) }
-        return .Some(run)
-    }
+    let kept: Vec<u32> = []
+    let any_kern = !run.kerns.is_empty() || holes
     for i in first..(last + 1) {
+        if !hits[i] && holes {
+            let gap = advs[i] + (if k > 0.0 { run.letter_spacing / k } else { 0.0 })
+                + (if ws_on && text_cps[i] == 32u32 && k > 0.0 { run.word_spacing / k } else { 0.0 })
+                + (if i < run.kerns.len() { run.kerns[i] } else { 0.0 })
+            let kl = kerns.len()
+            if kl > 0 { kerns[kl - 1] = kerns[kl - 1] + gap }
+            continue
+        }
         gids.push(run.gids[i])
-        if i < run.kerns.len() { kerns.push(run.kerns[i]) }
+        if any_kern { kerns.push(if i < run.kerns.len() { run.kerns[i] } else { 0.0 }) }
+        if text_matches { kept.push(text_cps[i]) }
     }
-    let text = if text_matches {
-        let kept: Vec<u32> = Vec.with_capacity<u32>(last + 1 - first)
-        for i in first..(last + 1) { kept.push(text_cps[i]) }
-        encode_utf8_codepoints(kept)
-    } else {
-        run.text.clone()
-    }
+    let text = if text_matches { encode_utf8_codepoints(kept) } else { run.text.clone() }
     let new_w = pens[last + 1] - pens[first]
     run.x = pens[first]
     run.width = new_w

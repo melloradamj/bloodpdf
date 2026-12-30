@@ -146,6 +146,10 @@ priv struct Paginator {
     // The current page was started by a forced break: the next box keeps its top margin
     // (CSS Fragmentation 3 §5.2; margins after unforced breaks are truncated).
     after_forced_break: bool
+    // Where the last slice of a monolithic box taller than a page ended (page, y): the gap
+    // before the box after it is truncated there, as after a break (Chrome).
+    mono_slice_page: u32 = 0xFFFFFFFFu32
+    mono_slice_y: f64 = -1.0
     depth: u32
     root_dir: Direction
     canvas_bg: Color
@@ -2059,6 +2063,9 @@ priv fn Paginator.place_block_end_inset(mut p: Paginator, bot: f64) -> () {
 // Fragmentation 3 §5.2), but a gap that runs past the page end still moves the next box to the
 // next page, as in Chrome.
 priv fn Paginator.apply_flow_gap(mut p: Paginator, gap: f64, next_h: f64, next_top_margin: f64) -> () {
+    if p.cur_page == p.mono_slice_page && std.f64.abs(p.cursor_y - p.mono_slice_y) < 0.001 && gap > 0.0 {
+        return
+    }
     if p.page_is_empty {
         p.keep_margin_after_forced_break(next_top_margin)
         return
@@ -2220,6 +2227,12 @@ priv fn Paginator.place_atomic(mut p: Paginator, move box: LayoutBox, x_offset: 
     if box.rect.h > rem + FRAG_EPS && !p.page_is_empty {
         p.advance_page()
     }
+    // Monolithic content taller than the page: Chrome slices it at each page end and prints
+    // the rest on the next pages; what follows comes after its end there.
+    if box.rect.h > p.remaining_h() + FRAG_EPS && p.page_is_empty && p.page_content_h() > 1.0 {
+        p.place_sliced_monolithic(move box, x_offset)
+        return
+    }
     // In-flow content overflowing the box past the page end continues on the next page.
     let page_end_y = box.rect.y + p.remaining_h()
     if box.rect.h <= p.remaining_h() + FRAG_EPS
@@ -2246,6 +2259,68 @@ priv fn Paginator.place_atomic(mut p: Paginator, move box: LayoutBox, x_offset: 
         p.page_is_empty = false
     }
     let _ = page_h
+}
+
+// Places a monolithic box taller than the space left on an empty page as one slice per page:
+// each a copy of the box moved up by what the pages before it showed, in a box clipping it to
+// that page's share (wide enough to keep what overflows it sideways), as Chrome prints it.
+priv fn Paginator.place_sliced_monolithic(mut p: Paginator, move box: LayoutBox, x_offset: f64) -> () {
+    let total = box.rect.h
+    let clip_st = ComputedStyle.default()
+    clip_st.overflow = Overflow.Hidden
+    let clip_sid = p.style_pool.intern(move clip_st)
+    let clip_eid = p.edge_pool.intern(BoxEdges { margin: EdgeValues.zero(), padding: EdgeValues.zero(), border: EdgeValues.zero() })
+    let side: f64 = 10000.0
+    let done = 0.0
+    let first = true
+    let first_page = p.cur_page
+    let guard = 0u32
+    let src: Option<LayoutBox> = .Some(move box)
+    while guard < 4096u32 {
+        guard = guard + 1u32
+        let rem = p.remaining_h()
+        let take = std.f64.min(rem, total - done)
+        let is_last = done + take >= total - FRAG_EPS || rem <= 0.0
+        let piece = if is_last {
+            if std.mem.take(mut src) is .Some(b) { b } else { break }
+        } else if src is .Some(b) {
+            clone_box_tree_pools(b, mut p.run_pool, mut p.extras)
+        } else {
+            break
+        }
+        let page_idx = p.cur_page
+        let dx = p.page_origin_x() + x_offset
+        let top_y = p.page_origin_y() + p.cursor_y
+        let dy = top_y - done - piece.rect.y
+        shift_box_tree_pools(mut piece, dx, dy, mut p.run_pool, mut p.extras)
+        if first {
+            record_subtree_metadata(mut p, piece, page_idx)
+        }
+        let clip = LayoutBox {
+            kind: BoxKind.Block
+            flags: 0u8
+            style_id: clip_sid
+            edges_id: clip_eid
+            extra_id: BOX_EXTRA_NONE
+            rect: Rect { x: piece.rect.x - side, y: top_y, w: piece.rect.w + side * 2.0, h: take }
+            run_start: 0u32
+            run_len: 0u16
+            children: [move piece]
+        }
+        p.pages[page_idx.to_u64()].boxes.push(move clip)
+        p.page_is_empty = false
+        first = false
+        done = done + take
+        if is_last {
+            p.cursor_y = p.cursor_y + take
+            if p.cur_page != first_page {
+                p.mono_slice_page = p.cur_page
+                p.mono_slice_y = p.cursor_y
+            }
+            break
+        }
+        p.advance_page()
+    }
 }
 
 priv fn wrap_box_slots(move boxes: Vec<LayoutBox>) -> Vec<Option<LayoutBox>> {

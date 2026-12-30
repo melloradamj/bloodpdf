@@ -1988,6 +1988,28 @@ test "paginate table: a header too tall to repeat stays on the page, the rows go
     assert pt_page_contains_text(out2.pages[1], "SMALL-HEAD") && pt_page_contains_text(out2.pages[1], "ROW-A")
 }
 
+// Monolithic content taller than a page is sliced at the page end and continues on the next
+// page, and what follows starts after its end there with its top margin truncated (Chrome).
+test "paginate picture taller than a page is sliced across pages" {
+    let pic = lt_make_rgb_png_data_uri(4u32, 4u32)
+    let html = pt_frag_html("<p>MONO-INTRO</p><img src=\"$pic\" style=\"display: block; width: 100pt; height: 1000pt\"><p style=\"margin-top: 20pt\">MONO-AFTER</p>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert pt_page_images(out.pages[0]).is_empty()
+    let i1 = pt_page_images(out.pages[1])
+    let i2 = pt_page_images(out.pages[2])
+    assert i1.len() == 1u64 && i2.len() == 1u64
+    let top = 42.52
+    let page_h = out.pages[1].height - 2.0 * 42.52
+    // Page 2 shows its first page_h, page 3 the rest (the same picture moved up by page_h)
+    assert pt_approx(i1[0].y, top, 0.5) && pt_approx(i1[0].h, 1000.0, 0.5)
+    assert pt_approx(i2[0].y, top - page_h, 0.5)
+    let .Some(after) = pt_page_find_text_run(out.pages[2], "MONO-AFTER") else { assert false; return }
+    // after the 243pt left of the picture, without its 20pt top margin
+    let rest = 1000.0 - page_h
+    assert after.y > top + rest && after.y < top + rest + 12.0
+}
+
 test "paginate bottom-anchored absolute child of a fragmented block lands on its last page" {
     let html = pt_frag_html("<div style=\"position: relative; height: 900pt; border-bottom: 10pt solid #0000ff\"><p>ABS-TOP</p><div style=\"position: absolute; bottom: 20pt; left: 0\"><p>ABS-BOTTOM</p></div></div>")
     let out = pt_run_paginate(html, RenderOptions.default())

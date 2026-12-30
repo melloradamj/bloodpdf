@@ -57,6 +57,16 @@ priv fn html_is_void_element(tag_lower: str) -> bool {
     packed_str_has(";area;base;br;col;embed;hr;img;input;link;meta;param;source;track;wbr;", tag_lower)
 }
 
+// The CSS of an SVG <style>: in foreign content a <![CDATA[ ... ]]> section is text, so the
+// markers are not part of the style sheet (Chrome reads the rules inside).
+priv fn html_svg_css_text(move css: str) -> str {
+    if css.contains("<![CDATA[") {
+        css.replace("<![CDATA[", "").replace("]]>", "")
+    } else {
+        css
+    }
+}
+
 priv fn html_is_raw_text_element(tag_lower: str) -> bool {
     tag_lower == "style" || tag_lower == "script"
 }
@@ -1928,14 +1938,14 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                             if pushed_to_open {
                                 p.builder.push_text_bytes_range(sub, 0, sub.len(), false)
                             }
-                            p.builder.styles.push(move sub)
+                            p.builder.styles.push(html_svg_css_text(move sub))
                         } else {
                             if pushed_to_open {
                                 p.builder.push_text_bytes_range(input, pos, raw_end, false)
                             }
                             if !html_range_is_blank(input, pos, raw_end) {
                                 let raw_v: view str = input[pos..raw_end]
-                                p.builder.styles.push(html_exact_copy(raw_v))
+                                p.builder.styles.push(html_svg_css_text(html_exact_copy(raw_v)))
                             }
                         }
                     }

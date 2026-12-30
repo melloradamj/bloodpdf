@@ -187,6 +187,8 @@ priv struct LayoutState {
     // that child's node and the style of the block with the ::first-line
     fl_target: u32 = 0xFFFF_FFFFu32
     fl_origin_sid: u32 = 0
+    // Ids of the document's SVG elements, for an <svg> that uses another one's (svg.blood)
+    svg_doc_ids: SvgDocIds = SvgDocIds.new()
     edge_mru_a: BoxEdges
     edge_mru_a_id: u32
     edge_mru_b: BoxEdges
@@ -2224,7 +2226,10 @@ priv fn layout_svg_element(
 
     // Render SVG at local (0, 0, cw, ch); paginate.blood translates via Matrix2D.translate!
     let target = Rect { x: 0.0, y: 0.0, w: cw, h: ch }
-    let cmds = render_svg_node(state.dom, node_id, target, mut fonts, s.color)
+    let cmds = render_svg_node_in_page(
+        state.dom, node_id, target, mut fonts, s.color,
+        state.styled.node_style.view_of(), state.styled.pool.styles.view_of(), mut state.svg_doc_ids,
+    )
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
     let box_h = ch + pad.top + pad.bottom + border.top + border.bottom

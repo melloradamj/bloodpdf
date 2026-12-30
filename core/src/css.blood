@@ -6413,7 +6413,120 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.word_break_keep_all = parent.word_break_keep_all
     s.hyphens_none = parent.hyphens_none
     s.overflow_wrap_break = parent.overflow_wrap_break
+    if !parent.svg_props.is_empty() {
+        s.svg_props = parent.svg_props.clone()
+    }
     s
+}
+
+// The SVG properties svg.blood draws (SVG_PROP_NAMES there), and `font`, which goes to it as its
+// computed longhands.
+const CSS_SVG_PROPS: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;font;"
+// The inherited SVG-only properties: an HTML element passes them on to an <svg> inside it
+// (color and the fonts reach the SVG through the computed style).
+const CSS_SVG_INHERITED: str = ";fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;fill-opacity;stroke-opacity;text-anchor;dominant-baseline;"
+
+priv fn css_svg_font_longhands(style: ComputedStyle) -> str {
+    let st = match style.font_style { FontStyle.Italic => "italic", FontStyle.Oblique => "oblique", _ => "normal" }
+    let w = style.font_weight.to_u64()
+    let px = style.font_size * (4.0 / 3.0)
+    let fams: str = ""
+    for i in 0..style.font_family.len() {
+        if i > 0 { fams.push(",") }
+        fams.push(style.font_family[i])
+    }
+    "font-style:$st;font-weight:$w;font-size:${px}px;font-family:$fams;"
+}
+
+// Fills style.svg_props from the element's sorted matched declarations (see ComputedStyle.svg_props).
+// The UA sheet is left out (it styles HTML), and on SVG elements so is style="", which svg.blood
+// reads itself.
+priv fn css_collect_svg_props(
+    mut style: ComputedStyle,
+    matched: [CssMatchedDecl],
+    is_svg: bool,
+    tree: DomTree,
+    node_id: u32,
+    node_props: CssNodePropStore,
+) {
+    if is_svg {
+        let out: str = ""
+        for i in 0..matched.len() {
+            let tier = matched[i].priority_tier
+            if (tier != 2 && tier != 4) || !packed_str_has(CSS_SVG_PROPS, matched[i].property) {
+                continue
+            }
+            let val = css_resolve_var_chain_depth(matched[i].value, tree, node_id, node_props, 0).trim()
+            if val.is_empty() || val.contains(";") {
+                continue
+            }
+            if tier == 4 { out.push("!") }
+            let p = matched[i].property.clone()
+            let b0 = val.byte(0)
+            if p == "font" || (p == "font-size" && ((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z'))) {
+                // The shorthand and the size keywords go as the values the cascade computed.
+                out.push(css_svg_font_longhands(style))
+            } else {
+                out.push("$p:$val;")
+            }
+        }
+        style.svg_props = out
+        return
+    }
+    let own = for i in 0..matched.len() {
+        if matched[i].priority_tier >= 2 && matched[i].priority_tier <= 5 && packed_str_has(CSS_SVG_INHERITED, matched[i].property) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !own {
+        return
+    }
+    // One value per property: the inherited ones, then this element's in cascade order.
+    let names: Vec<str> = []
+    let vals: Vec<str> = []
+    let inherited = style.svg_props.split(";")
+    for i in 0..inherited.len() {
+        let d = inherited[i]
+        let colon = for k in 0..d.len() {
+            if d.byte(k) == ':' { break k }
+        } else {
+            d.len()
+        }
+        if colon < d.len() {
+            names.push(d[0..colon].clone())
+            vals.push(d[colon + 1..d.len()].clone())
+        }
+    }
+    for i in 0..matched.len() {
+        let tier = matched[i].priority_tier
+        if tier < 2 || tier > 5 || !packed_str_has(CSS_SVG_INHERITED, matched[i].property) {
+            continue
+        }
+        let val = css_resolve_var_chain_depth(matched[i].value, tree, node_id, node_props, 0).trim()
+        if val.is_empty() || val.contains(";") {
+            continue
+        }
+        let at = for k in 0..names.len() {
+            if names[k] == matched[i].property { break k }
+        } else {
+            names.len()
+        }
+        if at < names.len() {
+            vals[at] = val
+        } else {
+            names.push(matched[i].property.clone())
+            vals.push(val)
+        }
+    }
+    let out: str = ""
+    for k in 0..names.len() {
+        let n = names[k].clone()
+        let v = vals[k].clone()
+        out.push("$n:$v;")
+    }
+    style.svg_props = out
 }
 
 // Style of an anonymous box (CSS 2.1 §17.2.1, CSS Display 3 §2.2, CSS Grid 1 §6.1) generated
@@ -7528,6 +7641,9 @@ priv fn css_compute_single_element(
 
     let computed = base
     let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+    if node.is_svg || !computed.svg_props.is_empty() || !matched_main.is_empty() {
+        css_collect_svg_props(mut computed, matched_main.view_of(), node.is_svg, tree, node_id, node_props)
+    }
     if tree.quirks && css_tag_has_quirky_margins(tree.node_tag(node_id)) {
         computed.margin_top_quirk = css_margin_top_from_ua(matched_main.view_of())
     }

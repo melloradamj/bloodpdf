@@ -2860,3 +2860,72 @@ test "a long table in a document without a body tag streams" {
         }
     }
 }
+
+priv fn engine_test_svg_pdf(html: str) -> Vec<u8> {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    render_html_to_pdf(html, opts).pdf_bytes
+}
+
+test "page style sheet rules reach the shapes of an inline svg" {
+    // svg.blood read only attributes and style="", so a class rule drew a black circle
+    let b = engine_test_svg_pdf("<style>.ic{fill:#f00;stroke:#00f;stroke-width:4px}</style><svg width=\"80\" height=\"80\"><circle class=\"ic\" cx=\"40\" cy=\"40\" r=\"30\"/></svg>")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 0 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 0 1 RG")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "3 w")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "0 0 0 rg")
+}
+
+test "svg cascade: presentation attribute < style sheet < style attribute < important" {
+    let b = engine_test_svg_pdf("<style>svg .a{fill:#0f0} .b{fill:#0ff !important}</style><svg width=\"100\" height=\"40\"><rect class=\"a\" fill=\"#000\" width=\"10\" height=\"10\"/><rect class=\"a\" style=\"fill:#f0f\" x=\"20\" width=\"10\" height=\"10\"/><rect class=\"b\" style=\"fill:#ff0\" x=\"40\" width=\"10\" height=\"10\"/></svg>")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 1 0 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 1 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 1 1 rg")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "1 1 0 rg")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "0 0 0 rg")
+}
+
+test "svg shapes inherit fill and color set on the html around the svg" {
+    let b = engine_test_svg_pdf("<style>.w{fill:#0ff;color:#f0f}.cc{fill:currentColor}</style><div class=\"w\"><svg width=\"100\" height=\"40\"><rect width=\"10\" height=\"10\"/><circle class=\"cc\" cx=\"30\" cy=\"5\" r=\"5\"/></svg></div>")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 1 1 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 1 rg")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "0 0 0 rg")
+}
+
+test "a style element inside the svg and display none from the sheet" {
+    let b = engine_test_svg_pdf("<svg width=\"100\" height=\"40\"><style>.in{fill:#f00}.gone{display:none}</style><rect class=\"in\" width=\"10\" height=\"10\"/><rect class=\"gone\" fill=\"#00f\" x=\"20\" width=\"10\" height=\"10\"/></svg>")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 0 rg")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "0 0 1 rg")
+    // A CDATA section in the SVG <style> is text: its rules apply
+    let cd = engine_test_svg_pdf("<svg width=\"100\" height=\"40\"><style><![CDATA[ .cd{fill:#0f0} ]]></style><rect class=\"cd\" width=\"10\" height=\"10\"/></svg>")
+    assert engine_test_bytes_contains_ascii(cd.view_of(), "0 1 0 rg")
+}
+
+test "svg text takes the font size of the html around it and the sheet's text-anchor" {
+    // 30px text in a 300px wide svg, centred on x=150 by a sheet rule
+    let html = "<style>p{font-size:30px}.t{text-anchor:middle;fill:#f00}</style><p><svg width=\"300\" height=\"40\"><text class=\"t\" x=\"150\" y=\"30\">WWW</text></svg></p>"
+    let b = engine_test_svg_pdf(html)
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 0 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), " 22.5 Tf")
+}
+
+test "an svg uses a symbol, gradient and clip path of another svg (icon sprite)" {
+    // Ids were looked up only inside the same <svg>, so these drew nothing
+    let sprite = "<svg style=\"display:none\"><symbol id=\"s\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"#0f0\"/></symbol></svg>"
+    let b = engine_test_svg_pdf("$sprite<svg width=\"20\" height=\"20\"><use href=\"#s\"/></svg>")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 1 0 rg")
+    let defs = "<svg width=\"0\" height=\"0\"><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#f00\"/><stop offset=\"1\" stop-color=\"#00f\"/></linearGradient><clipPath id=\"c\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></clipPath></svg>"
+    let g = engine_test_svg_pdf("$defs<svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg>")
+    assert engine_test_bytes_contains_ascii(g.view_of(), "/ShadingType 2")
+    // The clip path adds a clip (W n) to the one of the svg's box
+    let clipped = engine_test_svg_pdf("$defs<svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"#ff0\" clip-path=\"url(#c)\"/></svg>")
+    let unclipped = engine_test_svg_pdf("$defs<svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"#ff0\" clip-path=\"url(#none)\"/></svg>")
+    assert engine_test_bytes_contains_ascii(clipped.view_of(), "1 1 0 rg")
+    assert engine_test_count_ascii(clipped.view_of(), "W n") == engine_test_count_ascii(unclipped.view_of(), "W n") + 1u32
+}
+
+test "a gradient in a display none svg paints nothing, like Chrome" {
+    let hidden = "<svg style=\"display:none\"><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#f00\"/><stop offset=\"1\" stop-color=\"#00f\"/></linearGradient></svg>"
+    let b = engine_test_svg_pdf("$hidden<svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg>")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "/ShadingType")
+}

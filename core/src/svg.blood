@@ -815,7 +815,39 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_w: f64) {
     }
 }
 
-priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64) {
+// Applies the style sheets' declarations of an element (ComputedStyle.svg_props: "prop:value;",
+// "!" before an important one): the normal ones or the important ones, `color` first so that
+// currentColor in the others is this element's color.
+priv fn svg_apply_sheet_props(mut st: SvgState, props: str, vb_w: f64, important: bool) {
+    if props.is_empty() {
+        return
+    }
+    let decls = props.split(";")
+    for pass in 0..2 {
+        for i in 0..decls.len() {
+            let d = decls[i]
+            let imp = d.starts_with("!")
+            if imp != important {
+                continue
+            }
+            let body = if imp { d[1..d.len()] } else { d }
+            let colon = for k in 0..body.len() {
+                if body.byte(k) == 58 { break k }
+            } else {
+                body.len()
+            }
+            if colon >= body.len() {
+                continue
+            }
+            let prop = body[0..colon]
+            if (prop == "color") == (pass == 0) {
+                svg_apply_prop(mut st, prop, body[colon + 1..body.len()], vb_w)
+            }
+        }
+    }
+}
+
+priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64, defs: SvgDefs) {
     // 1. Apply 'color' first so 'currentColor' on fill/stroke resolves correctly
     if svg_get_attr_ci(dom, node_id, "color") is .Some(cv) {
         svg_apply_prop(mut st, "color", cv, vb_w)
@@ -837,7 +869,10 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
             i += 1
         }
     }
-    // 3. Apply inline style="..." (higher specificity than presentation attrs)
+    // 3. The page's style sheets (SVG 2 §6.4: presentation attributes < style sheets < style="")
+    let sheet: str = if defs.props.lookup(node_id) is .Some(ps) { ps } else { "" }
+    svg_apply_sheet_props(mut st, sheet, vb_w, false)
+    // 4. Apply inline style="..." (higher specificity than presentation attrs)
     if svg_get_attr_ci(dom, node_id, "style") is .Some(style_str) {
         let decls = svg_parse_inline_style(style_str)
         for i in 0..decls.len() {
@@ -853,6 +888,8 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
             }
         }
     }
+    // 5. Important style sheet declarations beat style=""
+    svg_apply_sheet_props(mut st, sheet, vb_w, true)
 }
 
 priv struct SvgDefs {
@@ -862,6 +899,42 @@ priv struct SvgDefs {
     radial_grads: Vec<RadialGradient>
     clip_paths: Map<str, u32>
     ids: Map<str, u32>
+    // The page's style sheet declarations of the elements (ComputedStyle.svg_props), by node
+    props: Map<u32, str>
+    // The <svg> roots whose ids are collected: the drawn one first, then the ones it points into
+    roots: Vec<u32>
+}
+
+// The ids of the SVG elements of the whole document, so that an <svg> can use a symbol, gradient
+// or clip path of another one (an icon sprite), like Chrome, which looks ids up in the document.
+// Built when first needed and again when the document grew (streamed tables).
+pub struct SvgDocIds {
+    pub built_len: u64
+    pub ids: Map<str, u32>
+}
+
+pub fn SvgDocIds.new() -> SvgDocIds {
+    SvgDocIds { built_len: 0, ids: Map.new<str, u32>() }
+}
+
+priv fn SvgDocIds.ensure(mut d: SvgDocIds, dom: DomTree) {
+    if d.built_len == dom.nodes.len() {
+        return
+    }
+    d.ids = Map.new<str, u32>()
+    for i in 0..dom.nodes.len() {
+        if dom.nodes[i].kind == NodeKind.Element && dom.nodes[i].is_svg && dom.nodes[i].data_len > 0 {
+            let nid = i.to_u32()
+            if svg_get_attr_ci(dom, nid, "id") is .Some(eid) {
+                let t = eid.trim()
+                // The first element with an id wins, as with getElementById
+                if !t.is_empty() && d.ids.lookup(t).is_none() {
+                    d.ids.insert(t, nid)
+                }
+            }
+        }
+    }
+    d.built_len = dom.nodes.len()
 }
 
 priv fn svg_parse_href_id(dom: DomTree, node_id: u32) -> Option<str> {
@@ -926,7 +999,9 @@ priv fn svg_parse_grad_coord(s: str, fallback: f64) -> f64 {
 
 priv const SVG_MAX_DEPTH: u32 = 128
 
-priv fn svg_collect_defs_pass(dom: DomTree, node_id: u32, depth: u32, mut defs: SvgDefs) {
+// paint_ok false: the root is not rendered (display: none), and Chrome then uses none of its
+// gradients and clip paths (they have no layout object); its symbols still work with <use>.
+priv fn svg_collect_defs_pass(dom: DomTree, node_id: u32, depth: u32, paint_ok: bool, mut defs: SvgDefs) {
     if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
         return
     }
@@ -934,29 +1009,33 @@ priv fn svg_collect_defs_pass(dom: DomTree, node_id: u32, depth: u32, mut defs: 
     if dom.nodes[idx].kind != NodeKind.Element {
         return
     }
-    let is_grad = svg_collect_defs_single(dom, node_id, mut defs)
+    let is_grad = svg_collect_defs_single(dom, node_id, paint_ok, mut defs)
     if is_grad {
         return
     }
     let cid = dom.nodes[idx].first_child
     while cid != DOM_NONE {
-        svg_collect_defs_pass(dom, cid, depth + 1, mut defs)
+        svg_collect_defs_pass(dom, cid, depth + 1, paint_ok, mut defs)
         cid = dom.nodes[cid.to_u64()].next_sibling
     }
 }
 
-priv fn svg_collect_defs_single(dom: DomTree, node_id: u32, mut defs: SvgDefs) -> bool {
+priv fn svg_collect_defs_single(dom: DomTree, node_id: u32, paint_ok: bool, mut defs: SvgDefs) -> bool {
+    // The first element with an id wins (getElementById), here and below
     if svg_get_attr_ci(dom, node_id, "id") is .Some(eid) {
         let trimmed = eid.trim()
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && defs.ids.lookup(trimmed).is_none() {
             defs.ids.insert(trimmed, node_id)
         }
     }
     let tag = svg_lower_ascii(dom.node_tag(node_id))
+    if !paint_ok {
+        return tag == "lineargradient" || tag == "radialgradient"
+    }
     if tag == "clippath" {
         if svg_get_attr_ci(dom, node_id, "id") is .Some(cid) {
             let trimmed = cid.trim()
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && defs.clip_paths.lookup(trimmed).is_none() {
                 defs.clip_paths.insert(trimmed, node_id)
             }
         }
@@ -973,7 +1052,8 @@ priv fn svg_collect_defs_single(dom: DomTree, node_id: u32, mut defs: SvgDefs) -
                     }
                 }
             }
-            if !stops.is_empty() {
+            let taken = defs.linear_grad_ids.lookup(gid).is_some() || defs.radial_grad_ids.lookup(gid).is_some()
+            if !stops.is_empty() && !taken {
                 if tag == "lineargradient" {
                     let x1 = if svg_get_attr_ci(dom, node_id, "x1") is .Some(s) { svg_parse_grad_coord(s, 0.0) } else { 0.0 }
                     let y1 = if svg_get_attr_ci(dom, node_id, "y1") is .Some(s) { svg_parse_grad_coord(s, 0.0) } else { 0.0 }
@@ -1010,9 +1090,173 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32) -> SvgDefs {
         radial_grads: []
         clip_paths: Map.new<str, u32>()
         ids: Map.new<str, u32>()
+        props: Map.new<u32, str>()
+        roots: [root_id]
     }
-    svg_collect_defs_pass(dom, root_id, 0, mut defs)
+    svg_collect_defs_pass(dom, root_id, 0, true, mut defs)
     defs
+}
+
+priv fn svg_node_sheet_props(node_id: u32, node_style: [u32], styles: [ComputedStyle]) -> str {
+    let idx = node_id.to_u64()
+    if idx >= node_style.len() {
+        return ""
+    }
+    let sid = node_style[idx].to_u64()
+    if sid < styles.len() { styles[sid].svg_props.clone() } else { "" }
+}
+
+// The style sheet declarations of the elements of one <svg> (see SvgDefs.props).
+priv fn svg_collect_props_pass(dom: DomTree, node_id: u32, depth: u32, node_style: [u32], styles: [ComputedStyle], mut defs: SvgDefs) {
+    if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH || node_style.is_empty() {
+        return
+    }
+    if dom.nodes[node_id.to_u64()].kind != NodeKind.Element {
+        return
+    }
+    let ps = svg_node_sheet_props(node_id, node_style, styles)
+    if !ps.is_empty() {
+        defs.props.insert(node_id, ps)
+    }
+    let cid = dom.nodes[node_id.to_u64()].first_child
+    while cid != DOM_NONE {
+        svg_collect_props_pass(dom, cid, depth + 1, node_style, styles, mut defs)
+        cid = dom.nodes[cid.to_u64()].next_sibling
+    }
+}
+
+// The ids that `v` points at with url(#id) or (when `href`) #id.
+priv fn svg_note_refs(v: str, href: bool, mut out: Vec<str>) {
+    let t = v.trim()
+    if href {
+        if t.starts_with("#") && t.len() > 1 {
+            out.push(t[1..t.len()].clone())
+        }
+        return
+    }
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        if t.byte(i) == 35 && i >= 4 { // '#' after url(
+            let j = i - 1
+            while j > 0 && (t.byte(j) == 32 || t.byte(j) == 34 || t.byte(j) == 39) { j -= 1 }
+            if t.byte(j) == 40 && j >= 3 && svg_lower_ascii(t[j - 3..j]) == "url" {
+                let k = i + 1
+                while k < n && t.byte(k) != 41 && t.byte(k) != 34 && t.byte(k) != 39 && !svg_is_ws(t.byte(k)) { k += 1 }
+                if k > i + 1 { out.push(t[i + 1..k].clone()) }
+                i = k
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn svg_collect_refs(dom: DomTree, node_id: u32, depth: u32, defs: SvgDefs, mut out: Vec<str>) {
+    if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
+        return
+    }
+    let n = dom.nodes[node_id.to_u64()]
+    if n.kind != NodeKind.Element {
+        return
+    }
+    if n.data_len > 0 {
+        let start = n.data_start.to_u64()
+        let end = start + n.data_len.to_u64()
+        let i = start
+        while i < end && i < dom.attrs.len() {
+            let k = svg_lower_ascii(dom.attr_name(i))
+            let v = dom.attr_value(i)
+            if k == "href" || k == "xlink:href" {
+                svg_note_refs(v, true, mut out)
+            } else if v.contains("#") {
+                svg_note_refs(v, false, mut out)
+            }
+            i += 1
+        }
+    }
+    if defs.props.lookup(node_id) is .Some(ps) {
+        if ps.contains("#") { svg_note_refs(ps, false, mut out) }
+    }
+    let cid = n.first_child
+    while cid != DOM_NONE {
+        svg_collect_refs(dom, cid, depth + 1, defs, mut out)
+        cid = dom.nodes[cid.to_u64()].next_sibling
+    }
+}
+
+// A root that is not rendered: display: none on it or on an HTML ancestor.
+priv fn svg_root_hidden(dom: DomTree, root: u32, node_style: [u32], styles: [ComputedStyle]) -> bool {
+    if svg_lower_ascii((svg_get_attr_ci(dom, root, "display") ?? "").trim()) == "none" {
+        return true
+    }
+    let n = root
+    let guard: u32 = 0
+    while n != DOM_NONE && n.to_u64() < dom.nodes.len() && guard < 4096 {
+        if dom.nodes[n.to_u64()].kind == NodeKind.Element && n.to_u64() < node_style.len() {
+            let sid = node_style[n.to_u64()].to_u64()
+            if sid < styles.len() && styles[sid].display == Display.None {
+                return true
+            }
+        }
+        n = dom.nodes[n.to_u64()].parent
+        guard += 1
+    }
+    false
+}
+
+// Ids the drawn <svg> points at but does not hold (an icon sprite, a gradient of another <svg>):
+// adds the <svg> roots that hold them, and those they point into, to `defs`.
+priv fn svg_add_referenced_roots(
+    dom: DomTree,
+    node_style: [u32],
+    styles: [ComputedStyle],
+    mut doc_ids: SvgDocIds,
+    mut defs: SvgDefs,
+) {
+    let next: u64 = 0
+    while next < defs.roots.len() && defs.roots.len() < 32 {
+        let root = defs.roots[next]
+        next += 1
+        let refs: Vec<str> = []
+        svg_collect_refs(dom, root, 0, defs, mut refs)
+        for ri in 0..refs.len() {
+            let r = refs[ri]
+            if defs.ids.lookup(r).is_some() {
+                continue
+            }
+            doc_ids.ensure(dom)
+            let .Some(target) = doc_ids.ids.lookup(r) else { continue }
+            if target.to_u64() >= dom.nodes.len() || (svg_get_attr_ci(dom, target, "id") ?? "").trim() != r {
+                continue
+            }
+            // The outermost <svg> around the target
+            let top = target
+            let guard: u32 = 0
+            while guard < 4096 {
+                let p = dom.nodes[top.to_u64()].parent
+                if p == DOM_NONE || p.to_u64() >= dom.nodes.len() || !dom.nodes[p.to_u64()].is_svg
+                    || dom.nodes[p.to_u64()].kind != NodeKind.Element
+                {
+                    break
+                }
+                top = p
+                guard += 1
+            }
+            let known = for k in 0..defs.roots.len() {
+                if defs.roots[k] == top { break true }
+            } else {
+                false
+            }
+            if known {
+                continue
+            }
+            defs.roots.push(top)
+            let paint_ok = !svg_root_hidden(dom, top, node_style, styles)
+            svg_collect_defs_pass(dom, top, 0, paint_ok, mut defs)
+            svg_collect_props_pass(dom, top, 0, node_style, styles, mut defs)
+        }
+    }
 }
 
 priv fn svg_collect_text_content(dom: DomTree, node_id: u32, depth: u32, mut out: std.bytes.Bytes) {
@@ -1439,7 +1683,7 @@ priv fn svg_render_element(
     }
 
     let st = svg_clone_state(parent_st)
-    svg_apply_node_attrs(mut st, dom, node_id, vb_w)
+    svg_apply_node_attrs(mut st, dom, node_id, vb_w, defs)
     if !st.visible || st.opacity <= 0.0 {
         return
     }
@@ -1490,8 +1734,9 @@ priv fn svg_render_element(
                         if svg_parse_viewbox(dom, target_id) is .Some((svx, svy, svw, svh)) {
                             sym_vb_w = svw
                             sym_vb_h = svh
-                            let dst_w = uw_opt ?? svw
-                            let dst_h = uh_opt ?? svh
+                            // width / height auto: 100% of the viewport (SVG 2 §5.6.2)
+                            let dst_w = uw_opt ?? vb_w
+                            let dst_h = uh_opt ?? vb_h
                             let par = svg_get_attr_ci(dom, target_id, "preserveaspectratio") ?? "xMidYMid meet"
                             let sym_m = svg_viewbox_matrix(
                                 svx, svy, svw, svh, Rect { x: ux, y: uy, w: dst_w, h: dst_h }, par
@@ -1500,7 +1745,7 @@ priv fn svg_render_element(
                         } else if ux != 0.0 || uy != 0.0 {
                             use_st.ctm = Matrix2D.mul(use_st.ctm, Matrix2D.translate(ux, uy))
                         }
-                        svg_apply_node_attrs(mut use_st, dom, target_id, sym_vb_w)
+                        svg_apply_node_attrs(mut use_st, dom, target_id, sym_vb_w, defs)
                         let scid = dom.first_child(target_id)
                         while scid != DOM_NONE {
                             svg_render_element(
@@ -1575,7 +1820,7 @@ priv fn svg_render_element(
                     }
                 } else if child.kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(cid)) == "tspan" {
                     let ts_st = svg_clone_state(st)
-                    svg_apply_node_attrs(mut ts_st, dom, cid, vb_w)
+                    svg_apply_node_attrs(mut ts_st, dom, cid, vb_w, defs)
                     if ts_st.visible && ts_st.opacity > 0.0 {
                         let has_explicit_xy = false
                         if svg_get_attr_ci(dom, cid, "x") is .Some(xs) {
@@ -1640,6 +1885,25 @@ pub fn render_svg_node(
     mut reg: FontRegistry,
     inherited_color: Color,
 ) -> Vec<DrawCommand> {
+    let no_styles: Vec<ComputedStyle> = []
+    let no_ids: Vec<u32> = []
+    let doc_ids = SvgDocIds.new()
+    render_svg_node_in_page(dom, svg_node_id, target, mut reg, inherited_color, no_ids.view_of(), no_styles.view_of(), mut doc_ids)
+}
+
+// An inline <svg> of a page: the page's style sheets reach its elements (node_style and styles:
+// the styled tree; empty for a standalone SVG picture), its text takes the font of the HTML around
+// it, and it may use ids of the other <svg> elements of the document.
+pub fn render_svg_node_in_page(
+    dom: DomTree,
+    svg_node_id: u32,
+    target: Rect,
+    mut reg: FontRegistry,
+    inherited_color: Color,
+    node_style: [u32],
+    styles: [ComputedStyle],
+    mut doc_ids: SvgDocIds,
+) -> Vec<DrawCommand> {
     let cmds: Vec<DrawCommand> = []
     if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 {
         return cmds
@@ -1655,9 +1919,25 @@ pub fn render_svg_node(
     let base_ctm = svg_viewbox_matrix(vb_x, vb_y, vb_w, vb_h, target, par)
 
     let defs = svg_collect_defs(dom, svg_node_id)
-
     let root_st = svg_default_state(base_ctm, inherited_color)
-    svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w)
+    if !node_style.is_empty() {
+        svg_collect_props_pass(dom, svg_node_id, 0, node_style, styles, mut defs)
+        svg_add_referenced_roots(dom, node_style, styles, mut doc_ids, mut defs)
+        // Inherited from the HTML around the <svg>: its font, and the SVG properties set there
+        let idx = svg_node_id.to_u64()
+        if idx < node_style.len() && node_style[idx].to_u64() < styles.len() {
+            let rs = styles[node_style[idx].to_u64()]
+            if !rs.font_family.is_empty() { root_st.font_family = rs.font_family.clone() }
+            if rs.font_size > 0.0 { root_st.font_size = rs.font_size * (4.0 / 3.0) }
+            root_st.font_weight = rs.font_weight
+            root_st.font_style = rs.font_style
+        }
+        let parent = dom.nodes[idx].parent
+        if parent != DOM_NONE && parent.to_u64() < dom.nodes.len() && !dom.nodes[parent.to_u64()].is_svg {
+            svg_apply_sheet_props(mut root_st, svg_node_sheet_props(parent, node_style, styles), vb_w, false)
+        }
+    }
+    svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, defs)
     if !root_st.visible || root_st.opacity <= 0.0 {
         return cmds
     }

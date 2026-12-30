@@ -2860,3 +2860,165 @@ test "a long table in a document without a body tag streams" {
         }
     }
 }
+
+priv fn engine_test_svg_pdf(html: str) -> Vec<u8> {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    render_html_to_pdf(html, opts).pdf_bytes
+}
+
+test "page style sheet rules reach the shapes of an inline svg" {
+    // svg.blood read only attributes and style="", so a class rule drew a black circle
+    let b = engine_test_svg_pdf("<style>.ic{fill:#f00;stroke:#00f;stroke-width:4px}</style><svg width=\"80\" height=\"80\"><circle class=\"ic\" cx=\"40\" cy=\"40\" r=\"30\"/></svg>")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 0 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 0 1 RG")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "3 w")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "0 0 0 rg")
+}
+
+test "svg cascade: presentation attribute < style sheet < style attribute < important" {
+    let b = engine_test_svg_pdf("<style>svg .a{fill:#0f0} .b{fill:#0ff !important}</style><svg width=\"100\" height=\"40\"><rect class=\"a\" fill=\"#000\" width=\"10\" height=\"10\"/><rect class=\"a\" style=\"fill:#f0f\" x=\"20\" width=\"10\" height=\"10\"/><rect class=\"b\" style=\"fill:#ff0\" x=\"40\" width=\"10\" height=\"10\"/></svg>")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 1 0 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 1 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 1 1 rg")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "1 1 0 rg")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "0 0 0 rg")
+}
+
+test "svg shapes inherit fill and color set on the html around the svg" {
+    let b = engine_test_svg_pdf("<style>.w{fill:#0ff;color:#f0f}.cc{fill:currentColor}</style><div class=\"w\"><svg width=\"100\" height=\"40\"><rect width=\"10\" height=\"10\"/><circle class=\"cc\" cx=\"30\" cy=\"5\" r=\"5\"/></svg></div>")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 1 1 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 1 rg")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "0 0 0 rg")
+}
+
+test "a style element inside the svg and display none from the sheet" {
+    let b = engine_test_svg_pdf("<svg width=\"100\" height=\"40\"><style>.in{fill:#f00}.gone{display:none}</style><rect class=\"in\" width=\"10\" height=\"10\"/><rect class=\"gone\" fill=\"#00f\" x=\"20\" width=\"10\" height=\"10\"/></svg>")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 0 rg")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "0 0 1 rg")
+    // A CDATA section in the SVG <style> is text: its rules apply
+    let cd = engine_test_svg_pdf("<svg width=\"100\" height=\"40\"><style><![CDATA[ .cd{fill:#0f0} ]]></style><rect class=\"cd\" width=\"10\" height=\"10\"/></svg>")
+    assert engine_test_bytes_contains_ascii(cd.view_of(), "0 1 0 rg")
+}
+
+test "svg text takes the font size of the html around it and the sheet's text-anchor" {
+    // 30px text in a 300px wide svg, centred on x=150 by a sheet rule
+    let html = "<style>p{font-size:30px}.t{text-anchor:middle;fill:#f00}</style><p><svg width=\"300\" height=\"40\"><text class=\"t\" x=\"150\" y=\"30\">WWW</text></svg></p>"
+    let b = engine_test_svg_pdf(html)
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 0 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), " 22.5 Tf")
+}
+
+test "an svg uses a symbol, gradient and clip path of another svg (icon sprite)" {
+    // Ids were looked up only inside the same <svg>, so these drew nothing
+    let sprite = "<svg style=\"display:none\"><symbol id=\"s\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"#0f0\"/></symbol></svg>"
+    let b = engine_test_svg_pdf("$sprite<svg width=\"20\" height=\"20\"><use href=\"#s\"/></svg>")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 1 0 rg")
+    let defs = "<svg width=\"0\" height=\"0\"><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#f00\"/><stop offset=\"1\" stop-color=\"#00f\"/></linearGradient><clipPath id=\"c\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></clipPath></svg>"
+    let g = engine_test_svg_pdf("$defs<svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg>")
+    assert engine_test_bytes_contains_ascii(g.view_of(), "/ShadingType 2")
+    // The clip path adds a clip (W n) to the one of the svg's box
+    let clipped = engine_test_svg_pdf("$defs<svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"#ff0\" clip-path=\"url(#c)\"/></svg>")
+    let unclipped = engine_test_svg_pdf("$defs<svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"#ff0\" clip-path=\"url(#none)\"/></svg>")
+    assert engine_test_bytes_contains_ascii(clipped.view_of(), "1 1 0 rg")
+    assert engine_test_count_ascii(clipped.view_of(), "W n") == engine_test_count_ascii(unclipped.view_of(), "W n") + 1u32
+}
+
+test "a gradient in a display none svg paints nothing, like Chrome" {
+    let hidden = "<svg style=\"display:none\"><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#f00\"/><stop offset=\"1\" stop-color=\"#00f\"/></linearGradient></svg>"
+    let b = engine_test_svg_pdf("$hidden<svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg>")
+    assert !engine_test_bytes_contains_ascii(b.view_of(), "/ShadingType")
+}
+
+test "svg image draws a data uri or registered picture, decoded and embedded once" {
+    // <image> drew nothing
+    let png = engine_test_make_png_uri()
+    let b = engine_test_svg_pdf("<svg width=\"100\" height=\"50\"><image href=\"$png\" x=\"10\" y=\"10\" width=\"20\" height=\"20\"/><image xlink:href=\"$png\" x=\"40\" y=\"10\" width=\"40\" height=\"20\" preserveAspectRatio=\"none\"/></svg><img src=\"$png\" width=\"8\" height=\"8\">")
+    assert engine_test_count_ascii(b.view_of(), "/Subtype /Image") == 2u32 // the picture and its /SMask
+    assert engine_test_count_ascii(b.view_of(), "/Im1 Do") == 3u32
+    // A 2x2px picture in a 20x20 box: scaled to 15pt
+    assert engine_test_bytes_contains_ascii(b.view_of(), "10 0 0 10 ")
+
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_tiny_bmp()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let reg = render_html_to_pdf_with_registries("<svg width=\"100\" height=\"50\"><image href=\"bloodpdf://pic\" width=\"40\" height=\"20\"/></svg>", opts, mut fonts, mut imgs)
+    assert reg.warnings.is_empty()
+    assert engine_test_count_ascii(reg.pdf_bytes.view_of(), "/Im1 Do") == 1u32
+}
+
+test "svg pattern fill is a pdf tiling pattern" {
+    // <pattern> fills drew nothing
+    let html = "<svg width=\"200\" height=\"100\"><defs><pattern id=\"p\" width=\"20\" height=\"20\" patternUnits=\"userSpaceOnUse\"><circle cx=\"10\" cy=\"10\" r=\"5\" fill=\"#f00\"/></pattern><pattern id=\"o\" width=\"0.25\" height=\"0.5\"><rect width=\"5\" height=\"5\" fill=\"#00f\"/></pattern></defs><rect width=\"100\" height=\"100\" fill=\"url(#p)\" stroke=\"#0f0\"/><rect x=\"100\" width=\"80\" height=\"40\" fill=\"url(#o)\"/></svg>"
+    let b = engine_test_svg_pdf(html)
+    assert engine_test_count_ascii(b.view_of(), "/PatternType 1") == 2u32
+    // 20px tiles (objectBoundingBox: a quarter of 80px by half of 40px), drawn at 0.75pt a px
+    assert engine_test_count_ascii(b.view_of(), "/XStep 20 /YStep 20") == 2u32
+    assert engine_test_bytes_contains_ascii(b.view_of(), "/Matrix [0.75 0 0 0.75 ")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "/Pattern cs /P0 scn")
+    // The tile content and the stroke over the fill
+    assert engine_test_bytes_contains_ascii(b.view_of(), "1 0 0 rg")
+    assert engine_test_bytes_contains_ascii(b.view_of(), "0 1 0 RG")
+    let (missing, _, _) = rc_check_pdf(b.view_of())
+    assert missing.is_empty()
+
+    // In a streamed table the forms go to the shared /XObject dict
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let foot = "<tfoot><tr><td>FOOTA <svg width=\"20\" height=\"20\"><pattern id=\"q\" width=\"4\" height=\"4\" patternUnits=\"userSpaceOnUse\"><rect width=\"2\" height=\"2\"/></pattern><rect width=\"20\" height=\"20\" fill=\"url(#q)\"/></svg></td><td>x</td></tr></tfoot>"
+    let res = render_html_to_pdf(engine_test_streamed_tfoot_table(300u64, "", foot), opts)
+    assert res.page_count >= 3u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/PatternType 1") == res.page_count
+    let (missing2, pages2, _) = rc_check_pdf(res.pdf_bytes.view_of())
+    assert pages2 == res.page_count
+    assert missing2.is_empty()
+}
+
+priv fn engine_test_svg_warnings(html: str) -> Vec<str> {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    render_html_to_pdf(html, opts).warnings
+}
+
+priv fn engine_test_has_warning(ws: [str], w: str) -> bool {
+    for i in 0..ws.len() {
+        if ws[i] == w { return true }
+    }
+    false
+}
+
+test "an svg element the engine does not draw gives a warning; title, desc, metadata and defs do not" {
+    // Such elements were skipped silently, so a caller could not send the page elsewhere
+    let ok = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><title>t</title><desc>d</desc><metadata>m</metadata><defs><linearGradient id=\"g\"><stop offset=\"0\"/></linearGradient></defs><style>.a{fill:red}</style><g><rect class=\"a\" width=\"5\" height=\"5\"/><text x=\"1\" y=\"9\">a<tspan>b</tspan></text></g></svg>")
+    assert ok.is_empty()
+    let ws = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><mask id=\"m\"><rect width=\"5\" height=\"5\" fill=\"#fff\"/></mask><mask id=\"m2\"/><filter id=\"f\"><feGaussianBlur stdDeviation=\"2\"/></filter><rect width=\"9\" height=\"9\" mask=\"url(#m)\" filter=\"url(#f)\"/><text><textPath href=\"#p\">x</textPath></text><foreignObject width=\"5\" height=\"5\"></foreignObject></svg>")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: mask")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: filter")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: feGaussianBlur")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: textPath")
+    assert engine_test_has_warning(ws.view_of(), "unsupported SVG element: foreignObject")
+    let fo = engine_test_svg_warnings("<svg width=\"20\" height=\"20\"><foreignObject width=\"5\" height=\"5\"><div>x</div></foreignObject></svg>")
+    assert fo.len() == 1u64
+    // Once per element name
+    let n = for i in 0..ws.len() {
+        if ws[i] == "unsupported SVG element: mask" {
+            break i
+        }
+    } else {
+        0u64
+    }
+    for i in n + 1..ws.len() {
+        assert ws[i] != "unsupported SVG element: mask"
+    }
+    // A symbol of another svg that the page uses, and an SVG picture in <img>
+    let used = engine_test_svg_warnings("<svg style=\"display:none\"><symbol id=\"s\"><marker id=\"mk\"/><path d=\"M0 0h5v5z\"/></symbol><symbol id=\"unused\"><switch/></symbol></svg><svg width=\"20\" height=\"20\"><use href=\"#s\"/></svg>")
+    assert engine_test_has_warning(used.view_of(), "unsupported SVG element: marker")
+    assert !engine_test_has_warning(used.view_of(), "unsupported SVG element: switch")
+    let img = engine_test_svg_warnings("<img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Canimate attributeName='x'/%3E%3C/svg%3E\">")
+    assert engine_test_has_warning(img.view_of(), "unsupported SVG element: animate")
+    // A standalone SVG picture's <style> is not applied (no page cascade)
+    let st = engine_test_svg_warnings("<img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Cstyle%3Er%7Bfill:red%7D%3C/style%3E%3C/svg%3E\">")
+    assert engine_test_has_warning(st.view_of(), "unsupported SVG element: style")
+}

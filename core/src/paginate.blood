@@ -7567,6 +7567,8 @@ priv fn box_tree_needs_writer_objects(
                         if path.fill_gradient.is_some() || path.fill_radial_gradient.is_some() {
                             return true
                         }
+                    } else if extras[eidx].svg_commands[si] is DrawCommand.FillPattern { .. } {
+                        return true
                     }
                 }
             }

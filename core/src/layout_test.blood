@@ -5264,3 +5264,18 @@ test "layout quirks mode drops quirky UA margins collapsing into the body or a c
     assert lt_approx(lt_must_id(q2, "cp").rect.y, lt_must_id(q2, "c").rect.y, 0.01)
     assert lt_approx(lt_must_id(s2, "cp").rect.y, lt_must_id(s2, "c").rect.y + 12.0, 0.01)
 }
+
+test "an svg with width 0 and height 0 takes no space; one with no size is 300 x 150" {
+    // width="0" fell back to a 100pt box (sprite / defs holders took space)
+    let lo = lt_run_layout("<div id=\"a\"><svg id=\"z\" width=\"0\" height=\"0\" style=\"display:block\"><defs></defs></svg></div><svg id=\"n\" style=\"display:block\"></svg><div id=\"w\" style=\"width:200px\"><svg id=\"v\" viewBox=\"0 0 10 5\" style=\"display:block\"></svg></div><svg id=\"c\" width=\"0\" height=\"20\" style=\"display:block\"></svg>", 500.0, 800.0)
+    let z = lt_must_id(lo, "z").rect
+    assert z.w == 0.0 && z.h == 0.0
+    assert lt_must_id(lo, "a").rect.h == 0.0
+    let n = lt_must_id(lo, "n").rect
+    assert std.f64.abs(n.w - 225.0) < 0.01 && std.f64.abs(n.h - 112.5) < 0.01
+    // viewBox only: the containing block's width, the viewBox's ratio
+    let v = lt_must_id(lo, "v").rect
+    assert std.f64.abs(v.w - 150.0) < 0.01 && std.f64.abs(v.h - 75.0) < 0.01
+    let c = lt_must_id(lo, "c").rect
+    assert c.w == 0.0 && std.f64.abs(c.h - 15.0) < 0.01
+}

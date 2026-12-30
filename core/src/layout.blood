@@ -187,6 +187,8 @@ priv struct LayoutState {
     // that child's node and the style of the block with the ::first-line
     fl_target: u32 = 0xFFFF_FFFFu32
     fl_origin_sid: u32 = 0
+    // Ids of the document's SVG elements, for an <svg> that uses another one's (svg.blood)
+    svg_doc_ids: SvgDocIds = SvgDocIds.new()
     edge_mru_a: BoxEdges
     edge_mru_a_id: u32
     edge_mru_b: BoxEdges
@@ -1798,7 +1800,14 @@ priv fn measure_node_intrinsic(
     // Inline <svg>
     if is_svg_tag(tag, node.is_svg) {
         let sz = svg_intrinsic_size(state.dom, node_id)
-        let w = if sz.has_width && sz.width > 0.0 { sz.width } else { 100.0 }
+        // width="0" is no width; no size and no viewBox: the 300 x 150 default
+        let w = if sz.has_width || (sz.has_height && sz.has_viewbox) {
+            sz.width
+        } else if !sz.has_viewbox && sz.width_frac <= 0.0 {
+            225.0
+        } else {
+            100.0
+        }
         let outer = w + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
     }
@@ -2218,13 +2227,38 @@ priv fn layout_svg_element(
     let css_h = s.height.resolve_opt(avail_h)
     let eff_w: Option<f64> = if css_w is .Some(v) { .Some(to_content_w(s, v, pad, border)) } else { .None }
     let eff_h: Option<f64> = if css_h is .Some(v) { .Some(to_content_h(s, v, pad, border)) } else { .None }
-    let nat_w = if sz.has_width && sz.width > 0.0 { sz.width } else { 100.0 }
-    let nat_h = if sz.has_height && sz.height > 0.0 { sz.height } else { nat_w / ar }
+    // The size from the width / height attributes (an outer <svg>'s are its CSS width / height,
+    // SVG 2 §8.2): width="0" makes no box; a missing one is auto: with a viewBox the width fills
+    // the containing block and the height follows the viewBox's ratio, without one the size is
+    // the 300 x 150 default (CSS 2 §10.3.2).
+    let inner_w = std.f64.max(0.0, avail_w - pad.left - pad.right - border.left - border.right)
+    let nat_w = if sz.has_width || (sz.has_height && sz.has_viewbox) {
+        sz.width
+    } else if sz.width_frac > 0.0 {
+        sz.width_frac * inner_w
+    } else if sz.has_viewbox {
+        inner_w
+    } else {
+        225.0
+    }
+    let nat_h = if sz.has_height {
+        sz.height
+    } else if sz.has_viewbox && ar > 0.001 {
+        nat_w / ar
+    } else {
+        112.5
+    }
     let (cw, ch) = resolve_replaced_size(s, forced_outer_w, eff_w, eff_h, css_h, nat_w, nat_h, ar, avail_w, avail_h, pad, border)
 
     // Render SVG at local (0, 0, cw, ch); paginate.blood translates via Matrix2D.translate!
     let target = Rect { x: 0.0, y: 0.0, w: cw, h: ch }
-    let cmds = render_svg_node(state.dom, node_id, target, mut fonts, s.color)
+    let images = Map.new<u32, SvgImageRef>()
+    layout_svg_images(mut state, node_id, 0u32, mut images)
+    let cmds = render_svg_node_in_page(
+        state.dom, node_id, target, mut fonts, s.color,
+        state.styled.node_style.view_of(), state.styled.pool.styles.view_of(), mut state.svg_doc_ids, move images,
+        mut state.warnings,
+    )
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
     let box_h = ch + pad.top + pad.bottom + border.top + border.bottom
@@ -2238,6 +2272,93 @@ priv fn layout_svg_element(
     }
     attach_node_metadata(mut state, mut b, node_id, inherited_href)
     b
+}
+
+// The picture of a src / href (DOM text src_s..src_e): a data: URI or a registered
+// `bloodpdf://name` image, decoded once per document (state.image_cache), or SVG markup.
+// Returns (image id, svg markup, natural width, natural height); sizes in pt, 100 if unknown.
+priv fn layout_resolve_image_src(mut state: LayoutState, src_s: u64, src_e: u64) -> (Option<u32>, Option<str>, f64, f64) {
+    let img_id_opt: Option<u32> = .None
+    let svg_markup_opt: Option<str> = .None
+    let nat_w: f64 = 100.0
+    let nat_h: f64 = 100.0
+    if src_e <= src_s {
+        return (img_id_opt, svg_markup_opt, nat_w, nat_h)
+    }
+    let src_key = if src_e - src_s <= 4096u64 {
+        let src_v: view str = state.dom.text_buf[src_s..src_e]
+        state.ext_images.named_key(src_v) ?? image_cache_key_of_dom_text(state.dom, src_s, src_e)
+    } else {
+        image_cache_key_of_dom_text(state.dom, src_s, src_e)
+    }
+    if state.image_cache.get_view(src_key) is .Some(cached_id) {
+        let cid = cached_id.to_owned()
+        img_id_opt = .Some(cid)
+        for i in 0..state.images.len() {
+            if state.images[i].id == cid {
+                nat_w = state.images[i].width.to_f64() * 0.75
+                nat_h = state.images[i].height.to_f64() * 0.75
+                break
+            }
+        }
+    } else {
+        let next_id = (state.images.len() + 1u64).to_u32()
+        let decoded_res: Option<DataUriPayload> = try {
+            resolve_dom_text_src(mut state, next_id, src_s, src_e)?
+        } catch {
+            PdfError { message } => {
+                state.warnings.push("img decode failed: $message")
+                .None
+            }
+        }
+        if decoded_res is .Some(payload) {
+            match payload {
+                DataUriPayload.Image { image } => {
+                    nat_w = std.f64.max(1.0, image.width.to_f64() * 0.75)
+                    nat_h = std.f64.max(1.0, image.height.to_f64() * 0.75)
+                    let assigned_id = image.id
+                    state.image_cache.insert(move src_key, assigned_id)
+                    state.images.push(move image)
+                    img_id_opt = .Some(assigned_id)
+                }
+                DataUriPayload.Svg { source } => {
+                    svg_markup_opt = .Some(source)
+                }
+                DataUriPayload.Font { .. } | DataUriPayload.Raw { .. } => ()
+            }
+        } else if src_e - src_s <= 4096u64 {
+            let src_t = state.dom.text_buf[src_s..src_e].clone()
+            warn_unregistered_image(mut state, src_t)
+        }
+    }
+    (img_id_opt, svg_markup_opt, nat_w, nat_h)
+}
+
+// The pictures of the <image> elements of an inline <svg> (SVG 2 §5.7), by node.
+priv fn layout_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut out: Map<u32, SvgImageRef>) {
+    if node_id.to_u64() >= state.dom.nodes.len() || depth > 128u32 {
+        return
+    }
+    let n = state.dom.nodes[node_id.to_u64()]
+    if n.kind != NodeKind.Element {
+        return
+    }
+    if std.text.eq_ignore_ascii_case(state.dom.node_tag(node_id), "image") {
+        let (hs, he) = state.dom.node_attr_range(node_id, "href")
+        let (src_s, src_e) = if he > hs { (hs, he) } else { state.dom.node_attr_range(node_id, "xlink:href") }
+        let (id_opt, svg_opt, nat_w, nat_h) = layout_resolve_image_src(mut state, src_s, src_e)
+        if id_opt is .Some(iid) {
+            out.insert(node_id, SvgImageRef { image_id: iid, width: nat_w / 0.75, height: nat_h / 0.75, svg: "" })
+        } else if svg_opt is .Some(markup) {
+            out.insert(node_id, SvgImageRef { image_id: 0u32, width: 0.0, height: 0.0, svg: markup })
+        }
+        return
+    }
+    let cid = n.first_child
+    while cid != DOM_NONE {
+        layout_svg_images(mut state, cid, depth + 1u32, mut out)
+        cid = state.dom.nodes[cid.to_u64()].next_sibling
+    }
 }
 
 priv fn layout_img_element(
@@ -2256,59 +2377,7 @@ priv fn layout_img_element(
     let margin = resolve_margin(s, avail_w)
 
     let (src_s, src_e) = state.dom.node_attr_range(node_id, "src")
-    let img_id_opt: Option<u32> = .None
-    let svg_markup_opt: Option<str> = .None
-    let nat_w = 100.0
-    let nat_h = 100.0
-
-    if src_e > src_s {
-        let src_key = if src_e - src_s <= 4096u64 {
-            let src_v: view str = state.dom.text_buf[src_s..src_e]
-            state.ext_images.named_key(src_v) ?? image_cache_key_of_dom_text(state.dom, src_s, src_e)
-        } else {
-            image_cache_key_of_dom_text(state.dom, src_s, src_e)
-        }
-        if state.image_cache.get_view(src_key) is .Some(cached_id) {
-            let cid = cached_id.to_owned()
-            img_id_opt = .Some(cid)
-            for i in 0..state.images.len() {
-                if state.images[i].id == cid {
-                    nat_w = state.images[i].width.to_f64() * 0.75
-                    nat_h = state.images[i].height.to_f64() * 0.75
-                    break
-                }
-            }
-        } else {
-            let next_id = (state.images.len() + 1u64).to_u32()
-            let decoded_res: Option<DataUriPayload> = try {
-                resolve_dom_text_src(mut state, next_id, src_s, src_e)?
-            } catch {
-                PdfError { message } => {
-                    state.warnings.push("img decode failed: $message")
-                    .None
-                }
-            }
-            if decoded_res is .Some(payload) {
-                match payload {
-                    DataUriPayload.Image { image } => {
-                        nat_w = std.f64.max(1.0, image.width.to_f64() * 0.75)
-                        nat_h = std.f64.max(1.0, image.height.to_f64() * 0.75)
-                        let assigned_id = image.id
-                        state.image_cache.insert(move src_key, assigned_id)
-                        state.images.push(move image)
-                        img_id_opt = .Some(assigned_id)
-                    }
-                    DataUriPayload.Svg { source } => {
-                        svg_markup_opt = .Some(source)
-                    }
-                    DataUriPayload.Font { .. } | DataUriPayload.Raw { .. } => ()
-                }
-            } else if src_e - src_s <= 4096u64 {
-                let src_t = state.dom.text_buf[src_s..src_e].clone()
-                warn_unregistered_image(mut state, src_t)
-            }
-        }
-    }
+    let (img_id_opt, svg_markup_opt, nat_w, nat_h) = layout_resolve_image_src(mut state, src_s, src_e)
 
     let ar = if s.aspect_ratio > 0.001 {
         s.aspect_ratio
@@ -2387,7 +2456,7 @@ priv fn layout_img_element(
     let svg_cmds: Vec<DrawCommand> = []
     let kind = BoxKind.Image
     if svg_markup_opt is .Some(markup) {
-        svg_cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, mut fonts, s.color)
+        svg_cmds = render_svg_str_noting(markup, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, mut fonts, s.color, mut state.warnings)
         kind = BoxKind.Svg
     }
 

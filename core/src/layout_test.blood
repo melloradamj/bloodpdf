@@ -1298,7 +1298,7 @@ test "layout visuals border-radius box-shadow linear-gradient opacity and transf
                     saw_opacity = true
                 }
             }
-            DrawCommand.BeginOpacityGroup { alpha } => {
+            DrawCommand.BeginOpacityGroup { alpha, .. } => {
                 if lt_approx(alpha, 0.75, 0.02) {
                     saw_opacity = true
                 }

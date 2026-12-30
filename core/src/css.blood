@@ -2528,7 +2528,7 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
 // -webkit- names Chrome still reads as the standard property (Blink's property aliases),
 // checked against Chrome's printed output. Chrome ignores -webkit-text-decoration*, so those
 // are not here.
-const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;perspective;perspective-origin;transform-style;backface-visibility;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphens;"
+const CSS_WEBKIT_ALIASES: str = ";transform;transform-origin;perspective;perspective-origin;transform-style;backface-visibility;box-shadow;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;box-sizing;flex;flex-direction;flex-wrap;flex-flow;flex-grow;flex-shrink;flex-basis;order;justify-content;align-items;align-self;align-content;column-count;column-gap;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;column-span;opacity;background-size;clip-path;font-feature-settings;hyphens;filter;backdrop-filter;"
 
 // A declaration's property name with a -webkit- alias replaced by the standard name (lower case).
 priv fn css_webkit_alias(prop: str) -> str {
@@ -5405,6 +5405,144 @@ priv fn css_parse_grid_placement(raw: str) -> GridPlacement {
     GridPlacement { start, span, end: end_val }
 }
 
+// A <blend-mode> (mix-blend-mode also takes plus-lighter) as BLEND_*.
+priv fn css_parse_blend_mode(v_lower: str, mix: bool) -> Option<u8> {
+    if v_lower == "initial" || v_lower == "unset" { return .Some(BLEND_NORMAL) }
+    let i = packed_str_idx(";normal;multiply;screen;overlay;darken;lighten;color-dodge;color-burn;hard-light;soft-light;difference;exclusion;hue;saturation;color;luminosity;plus-lighter;", v_lower)
+    if i < 0 || (i == 16 && !mix) { return .None }
+    .Some(i.to_u8())
+}
+
+// background-blend-mode: a list of <blend-mode> as ComputedStyle.bg_blend packs it (5 bits
+// each, the first in the low bits, the count in bits 28..30); a list longer than 5 keeps its
+// first 5.
+priv fn css_parse_bg_blend_list(v_lower: str) -> Option<u32> {
+    let bits: u32 = 0u32
+    let n: u32 = 0u32
+    for item in css_split_top_level(v_lower, ',') {
+        let .Some(m) = css_parse_blend_mode(item, false) else { return .None }
+        if n < 5u32 {
+            bits = bits | (m.to_u32() << (n * 5u32))
+            n += 1u32
+        }
+    }
+    if n == 0u32 { return .None }
+    if bits == 0u32 { return .Some(0u32) }
+    .Some(bits | (n << 28u32))
+}
+
+// A filter amount: <number> or <percentage>, none = 1; .None when negative or not a number.
+priv fn css_filter_amount(arg: str) -> Option<f64> {
+    let t = arg.trim()
+    if t.is_empty() { return .Some(1.0) }
+    let v_opt: Option<f64> = if t.ends_with("%") {
+        match css_parse_f64(css_slice(t, 0, t.len() - 1)) { .Some(p) => .Some(p / 100.0), .None => .None }
+    } else {
+        css_parse_f64(t)
+    }
+    let .Some(v) = v_opt else { return .None }
+    if v < 0.0 { return .None }
+    .Some(v)
+}
+
+// The colour matrix of grayscale / sepia / saturate / hue-rotate / invert / brightness /
+// contrast (Filter Effects 1 §13.2 and the feColorMatrix definitions it points to).
+priv fn css_filter_matrix(name: str, v: f64) -> ColorMatrix {
+    match packed_str_idx(";grayscale;sepia;saturate;hue-rotate;invert;brightness;contrast;", name) {
+        0 => {
+            let s = 1.0 - std.f64.min(v, 1.0)
+            ColorMatrix { m: [
+                0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s, 0.0,
+                0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s, 0.0,
+                0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s, 0.0,
+            ] }
+        }
+        1 => {
+            let s = 1.0 - std.f64.min(v, 1.0)
+            ColorMatrix { m: [
+                0.393 + 0.607 * s, 0.769 - 0.769 * s, 0.189 - 0.189 * s, 0.0,
+                0.349 - 0.349 * s, 0.686 + 0.314 * s, 0.168 - 0.168 * s, 0.0,
+                0.272 - 0.272 * s, 0.534 - 0.534 * s, 0.131 + 0.869 * s, 0.0,
+            ] }
+        }
+        2 => ColorMatrix { m: [
+            0.213 + 0.787 * v, 0.715 - 0.715 * v, 0.072 - 0.072 * v, 0.0,
+            0.213 - 0.213 * v, 0.715 + 0.285 * v, 0.072 - 0.072 * v, 0.0,
+            0.213 - 0.213 * v, 0.715 - 0.715 * v, 0.072 + 0.928 * v, 0.0,
+        ] }
+        3 => {
+            let rad = v * 0.017453292519943295
+            let c = std.f64.cos(rad)
+            let s = std.f64.sin(rad)
+            ColorMatrix { m: [
+                0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0,
+                0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0,
+                0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0,
+            ] }
+        }
+        4 => {
+            let a = std.f64.min(v, 1.0)
+            let d = 1.0 - 2.0 * a
+            ColorMatrix { m: [d, 0.0, 0.0, a, 0.0, d, 0.0, a, 0.0, 0.0, d, a] }
+        }
+        5 => ColorMatrix { m: [v, 0.0, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, 0.0, v, 0.0] }
+        _ => {
+            let o = 0.5 - 0.5 * v
+            ColorMatrix { m: [v, 0.0, 0.0, o, 0.0, v, 0.0, o, 0.0, 0.0, v, o] }
+        }
+    }
+}
+
+// filter: none | <filter-function>+ (Filter Effects 1 §5). The functions, and FX_FILTER_* bits
+// for the ones the render cannot draw (blur with a radius, url() SVG filters); .None when the
+// value is invalid (the declaration is then ignored, as in Chrome). An empty value (unset
+// custom properties, as Tailwind's `filter` utility leaves them) is none.
+priv fn css_parse_filter_list(val: str, current_color: Color, ctx: CssEvalCtx) -> Option<(Vec<FilterOp>, u8)> {
+    let ops: Vec<FilterOp> = []
+    let fx: u8 = 0u8
+    let t = val.trim()
+    let tl = std.text.ascii_lower_str(t)
+    if t.is_empty() || tl == "none" || tl == "initial" || tl == "unset" { return .Some((ops, fx)) }
+    for tok in css_split_ws_tokens(t) {
+        let lower = std.text.ascii_lower_str(tok)
+        let open: u64 = lower.find("(") ?? lower.len()
+        if open >= lower.len() || !lower.ends_with(")") { return .None }
+        let name = css_slice(lower, 0, open)
+        let arg = css_slice(tok, open + 1, tok.len() - 1).trim()
+        if name == "url" {
+            fx = fx | FX_FILTER_URL
+            continue
+        }
+        if name == "blur" {
+            if arg.is_empty() { continue }
+            let .Some(r) = css_pt(arg, ctx) else { return .None }
+            if r < 0.0 { return .None }
+            if r > 0.0 { fx = fx | FX_FILTER_BLUR }
+            continue
+        }
+        if name == "drop-shadow" {
+            let .Some(list) = css_parse_text_shadows(arg, current_color, ctx) else { return .None }
+            if list.len() != 1 { return .None }
+            ops.push(FilterOp.DropShadow { shadow: list[0] })
+            continue
+        }
+        if name == "hue-rotate" {
+            let deg = if arg.is_empty() { 0.0 } else if css_parse_angle_deg(arg) is .Some(d) { d } else { return .None }
+            ops.push(FilterOp.Matrix { cm: css_filter_matrix(name, deg) })
+            continue
+        }
+        let .Some(v) = css_filter_amount(arg) else { return .None }
+        if name == "opacity" {
+            ops.push(FilterOp.Opacity { alpha: std.f64.min(v, 1.0) })
+        } else if packed_str_idx(";grayscale;sepia;saturate;invert;brightness;contrast;", name) >= 0 {
+            ops.push(FilterOp.Matrix { cm: css_filter_matrix(name, v) })
+        } else {
+            return .None
+        }
+    }
+    .Some((ops, fx))
+}
+
 priv fn css_parse_box_shadows(raw: str, current_color: Color, ctx: CssEvalCtx) -> Vec<BoxShadow> {
     let out: Vec<BoxShadow> = []
     let t = raw.trim()
@@ -6837,7 +6975,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;text-underline-offset;-webkit-line-clamp;-webkit-box-orient;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;text-underline-offset;-webkit-line-clamp;-webkit-box-orient;mix-blend-mode;isolation;background-blend-mode;filter;backdrop-filter;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -7401,6 +7539,36 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             2 | 3 => style.line_clamp = style.line_clamp & ~LINE_CLAMP_VERTICAL
             _ => {}
         }
+        174 => {
+            if v_lower == "inherit" { style.blend_mode = parent.blend_mode }
+            else if css_parse_blend_mode(v_lower, true) is .Some(m) { style.blend_mode = m }
+        }
+        175 => {
+            let iso = if v_lower == "inherit" { (parent.paint_fx & FX_ISOLATE) != 0u8 } else { v_lower == "isolate" }
+            if iso || v_lower == "auto" || v_lower == "initial" || v_lower == "unset" || v_lower == "inherit" {
+                style.paint_fx = if iso { style.paint_fx | FX_ISOLATE } else { style.paint_fx & ~FX_ISOLATE }
+            }
+        }
+        176 => {
+            if v_lower == "inherit" {
+                style.bg_blend = parent.bg_blend
+            } else if css_parse_bg_blend_list(v_lower) is .Some(bits) {
+                style.bg_blend = bits
+            }
+        }
+        177 => {
+            let keep = style.paint_fx & FX_ISOLATE
+            if v_lower == "inherit" {
+                style.filters = parent.filters.clone()
+                style.paint_fx = keep | (parent.paint_fx & (FX_FILTER_BLUR | FX_FILTER_URL))
+            } else if css_parse_filter_list(val, style.color, ctx) is .Some((ops, fx)) {
+                style.filters = ops
+                style.paint_fx = keep | fx
+            }
+        }
+        // backdrop-filter: Chrome's printed PDF does not draw it (it has no backdrop to read
+        // back), so it is read and dropped.
+        178 => {}
         // text-underline-offset (171)
         171 => {
             if v_lower == "auto" {
@@ -9239,6 +9407,8 @@ pub fn compute_styles(tree: DomTree, stylesheet: Stylesheet, viewport_w: f64, vi
 pub struct CssStyleSession {
     index: CssRuleIndex
     pub pool: StylePool
+    // StylePool.fx_bits of the pools streamed rows were styled into (style_batch_with_pool)
+    fx_seen: u8 = 0u8
     pub node_style: Vec<u32>
     pub before_styles: Map<u32, u32>
     pub after_styles: Map<u32, u32>
@@ -9631,6 +9801,7 @@ pub fn CssStyleSession.style_batch_with_pool(
         }
     }
     css_session_walk_subtree(mut s, tree, dom, mut pool, mut work)
+    s.fx_seen = s.fx_seen | pool.fx_bits
 }
 
 pub fn CssStyleSession.style_batch(
@@ -9675,6 +9846,7 @@ pub fn CssStyleSession.style_trailing_with_pool(
         }
     }
     css_session_walk_subtree(mut s, tree, dom, mut pool, mut work)
+    s.fx_seen = s.fx_seen | pool.fx_bits
 }
 
 // The entries of `m` for nodes below `nodes_len` (`m` itself when there are no others).
@@ -10007,6 +10179,13 @@ priv fn css_note_inline_prop_names(text: str, svg: bool, mut checked: Vec<str>, 
     }
 }
 
+priv fn css_push_warning_once(mut warnings: Vec<str>, msg: str) -> () {
+    for w in warnings {
+        if w == msg { return }
+    }
+    warnings.push(msg.clone())
+}
+
 // Adds a warning "unsupported CSS property: <name>" (once per name) for each property the
 // engine does not read in the author rules that an element or one of its pseudo-elements has
 // matched since the last call (rule_hit), in rule order, so a caller can render the page
@@ -10015,6 +10194,15 @@ priv fn css_note_inline_prop_names(text: str, svg: bool, mut checked: Vec<str>, 
 // match rules too). Style sheets reach SVG shapes too (ComputedStyle.svg_props), so their SVG
 // properties are read.
 pub fn CssStyleSession.warn_unsupported_props(mut s: CssStyleSession, mut warnings: Vec<str>) {
+    // filter: blur() with a radius (Chrome rasterises the blurred box) and url() SVG filters
+    // are not drawn (ComputedStyle.paint_fx, values from var() included): once each.
+    let fx = s.fx_seen | s.pool.fx_bits
+    if (fx & FX_FILTER_BLUR) != 0u8 {
+        css_push_warning_once(mut warnings, "unsupported CSS value: filter blur (drawn without the blur)")
+    }
+    if (fx & FX_FILTER_URL) != 0u8 {
+        css_push_warning_once(mut warnings, "unsupported CSS value: filter url() (an SVG filter, not drawn)")
+    }
     let checked: Vec<str> = []
     for i in 0..s.rule_hit.len() {
         if s.rule_hit[i] != RULE_HIT_NEW { continue }

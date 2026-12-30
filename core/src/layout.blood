@@ -3489,8 +3489,34 @@ priv struct InlineAtom {
     rel_dy: f64 = 0.0
 }
 
+// opacity, a blend mode, isolation or a filter: the inline box is drawn as a group of its own
+priv fn inline_has_paint_fx(s: ComputedStyle) -> bool {
+    s.opacity < 0.999 || s.blend_mode != BLEND_NORMAL || s.paint_fx != 0u8 || !s.filters.is_empty()
+}
+
+// Style `child_sid` with the paint effects of the inline element `fx_sid` it is inside added:
+// opacity multiplied (the boxes of one inline element do not overlap), its filter after the
+// child's own, its blend mode when the child has none. `memo` keeps the styles made.
+priv fn merge_inline_fx_style(mut state: LayoutState, mut memo: Vec<(u32, u32)>, child_sid: u32, fx_sid: u32) -> u32 {
+    for m in memo {
+        if m.0 == child_sid { return m.1 }
+    }
+    let fx = state.styled.pool.styles[fx_sid.to_u64()].clone()
+    let st = state.styled.pool.styles[child_sid.to_u64()].clone()
+    st.opacity = st.opacity * fx.opacity
+    for f in fx.filters {
+        st.filters.push(f.clone())
+    }
+    st.paint_fx = st.paint_fx | (fx.paint_fx & ~FX_ISOLATE)
+    if st.blend_mode == BLEND_NORMAL { st.blend_mode = fx.blend_mode }
+    let id = state.styled.pool.intern(move st)
+    memo.push((child_sid, id))
+    id
+}
+
 priv fn inline_has_chrome(s: ComputedStyle) -> bool {
-    !s.background_color.is_transparent()
+    inline_has_paint_fx(s)
+        || !s.background_color.is_transparent()
         || !s.bg_more_images.is_empty()
         || s.background_gradient.is_some()
         || s.background_radial_gradient.is_some()
@@ -4448,6 +4474,27 @@ priv fn collect_inline_atoms_inner(
     }
     if atoms.len() == first_atom {
         push_empty_inline_strut(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], sid, href, state.dom.quirks, avail_w)
+    }
+    // The text of inline elements inside one with opacity, a blend mode or a filter is drawn in
+    // its boxes too (pieces of one group each: they do not overlap), not left out of the effect.
+    // Inline boxes with chrome of their own and atomic boxes inside get its effects added to
+    // their style.
+    if inline_has_paint_fx(state.styled.pool.styles[sid.to_u64()]) {
+        let merged: Vec<(u32, u32)> = []
+        for k in first_atom..atoms.len() {
+            let sp = atoms[k].span_style_id
+            if sp == STYLE_NONE {
+                atoms[k].span_style_id = sid
+                atoms[k].has_span_chrome = true
+            } else if sp != sid {
+                atoms[k].span_style_id = merge_inline_fx_style(mut state, mut merged, sp, sid)
+            }
+            if atoms[k].kind is InlineAtomKind.AtomicBox { box, baseline_offset } {
+                let nb = box.clone()
+                nb.style_id = merge_inline_fx_style(mut state, mut merged, nb.style_id, sid)
+                atoms[k].kind = InlineAtomKind.AtomicBox { box: move nb, baseline_offset }
+            }
+        }
     }
     add_inline_box_margins(mut atoms, first_atom, state.styled.pool.styles[sid.to_u64()], avail_w)
     add_inline_relative_shift(mut atoms, first_atom, state.styled.pool.styles[sid.to_u64()])
@@ -5784,7 +5831,7 @@ priv fn layout_inline_atoms_floats_ex(
                             if k > run_first_k && (cur.span_margin_left != 0.0 || atoms[k - 1u64].span_margin_right != 0.0) {
                                 break
                             }
-                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, run_rel_dy) {
+                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, run_rel_dy) || (run_chrome && cur.span_style_id != run_span_sid) {
                                 break
                             }
                             if run_chrome && (!txt.is_empty() || !justified_chrome_segs.is_empty()) && cur.span_pad_left > 0.0 {
@@ -6587,7 +6634,7 @@ priv fn emit_bidi_line_atoms(
             if extra_space_w > 0.0 && (cur.kind is InlineAtomKind.Space { .. }) && !cur.has_span_chrome {
                 break
             }
-            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, run_rel_dy) {
+            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, run_rel_dy) || (run_chrome && cur.span_style_id != run_span_sid) {
                 break
             }
             let seg_pl = if cs.byte_start == 0u64 { cur.span_pad_left } else { 0.0 }

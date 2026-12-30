@@ -725,7 +725,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
             r.fallback_page_count = res.page_count
             for w in move res.warnings {
                 // The first rows warned already about the rules they matched.
-                let dup = w.starts_with("unsupported CSS property: ") && (for x in r.warnings { if x == w { break true } } else { false })
+                let dup = w.starts_with("unsupported CSS ") && (for x in r.warnings { if x == w { break true } } else { false })
                 if !dup {
                     r.warnings.push(move w)
                 }

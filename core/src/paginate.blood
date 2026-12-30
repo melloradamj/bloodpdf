@@ -7722,6 +7722,10 @@ priv fn box_tree_needs_writer_objects(
                         }
                     } else if extras[eidx].svg_commands[si] is DrawCommand.FillPattern { .. } {
                         return true
+                    } else if extras[eidx].svg_commands[si] is DrawCommand.BeginSoftMask { .. } {
+                        return true
+                    } else if extras[eidx].svg_commands[si] is DrawCommand.BeginOpacityGroup { .. } {
+                        return true
                     }
                 }
             }

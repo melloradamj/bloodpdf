@@ -5504,12 +5504,62 @@ priv fn paint_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerR
     cmds.push(DrawCommand.RestoreState)
 }
 
-priv fn push_inset_fill(mut cmds: Vec<DrawCommand>, x: f64, y: f64, w: f64, h: f64, color: Color) -> () {
-    if w > 0.0 && h > 0.0 {
-        cmds.push(DrawCommand.FillRect { rect: Rect { x, y, w, h }, radii: CornerRadii.zero(), color })
+// The padding box of a border box `r` with corner radii `rad` (already clamped to `r`) and
+// border widths `bd`: each inner radius is the outer one less the border on that side
+// (CSS Backgrounds 3 §5.2).
+priv fn padding_box_and_radii(r: Rect, rad: CornerRadii, bd: EdgeValues) -> (Rect, CornerRadii) {
+    let pr = Rect {
+        x: r.x + bd.left
+        y: r.y + bd.top
+        w: std.f64.max(0.0, r.w - bd.left - bd.right)
+        h: std.f64.max(0.0, r.h - bd.top - bd.bottom)
     }
+    if rad.is_zero() {
+        return (pr, rad)
+    }
+    let tl_y = if rad.tl_y < 0.0f32 { rad.tl } else { rad.tl_y.to_f64() }
+    let tr_y = if rad.tr_y < 0.0f32 { rad.tr } else { rad.tr_y.to_f64() }
+    let br_y = if rad.br_y < 0.0f32 { rad.br } else { rad.br_y.to_f64() }
+    let bl_y = if rad.bl_y < 0.0f32 { rad.bl } else { rad.bl_y.to_f64() }
+    let inner = CornerRadii.elliptical(
+        std.f64.max(0.0, rad.tl - bd.left),
+        std.f64.max(0.0, rad.tr - bd.right),
+        std.f64.max(0.0, rad.br - bd.right),
+        std.f64.max(0.0, rad.bl - bd.left),
+        std.f64.max(0.0, tl_y - bd.top),
+        std.f64.max(0.0, tr_y - bd.top),
+        std.f64.max(0.0, br_y - bd.bottom),
+        std.f64.max(0.0, bl_y - bd.bottom),
+    )
+    (pr, inner)
 }
 
+// Corner radii of an inset shadow's hole: the padding box's less the spread (more for a
+// negative one; a square corner stays square).
+priv fn inset_hole_radii(r: CornerRadii, ins: f64) -> CornerRadii {
+    if ins >= 0.0 { shrink_radii(r, ins) } else if r.is_zero() { r } else { expand_radii(r, -ins) }
+}
+
+// Fills `rect` outside the hole `hole` (with its corner radii): one layer of an inset shadow.
+priv fn push_inset_layer(mut cmds: Vec<DrawCommand>, rect: Rect, hole: Rect, hole_rad: CornerRadii, color: Color) -> () {
+    if hole.w <= 0.0 || hole.h <= 0.0 {
+        cmds.push(DrawCommand.FillRect { rect, radii: CornerRadii.zero(), color })
+        return
+    }
+    let ops: Vec<PathOp> = Vec.with_capacity<PathOp>(20u64)
+    let outer = Rect { x: rect.x - 1.0, y: rect.y - 1.0, w: rect.w + 2.0, h: rect.h + 2.0 }
+    push_rounded_rect_path_ops(mut ops, outer, CornerRadii.zero())
+    push_rounded_rect_path_ops(mut ops, hole, clamp_radii_to_rect(hole_rad, hole))
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.ClipPath { ops: move ops, fill_rule: FillRule.EvenOdd })
+    cmds.push(DrawCommand.FillRect { rect, radii: CornerRadii.zero(), color })
+    cmds.push(DrawCommand.RestoreState)
+}
+
+// Inset box shadows inside the padding box `rect` (corner radii `radii`): each paints the box
+// outside its hole, the padding box shrunk by the spread and moved by the offset, whose corner
+// radii are the padding box's less the spread (CSS Backgrounds 3 §7.1.3), so rounded boxes get
+// rounded inner edges.
 priv fn paint_inset_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerRadii, shadows: [BoxShadow]) -> () {
     let any_inset = for i in 0..shadows.len() {
         if shadows[i].inset && !shadows[i].color.is_transparent() {
@@ -5529,24 +5579,44 @@ priv fn paint_inset_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: C
         if !sh.inset || sh.color.is_transparent() {
             continue
         }
-        let steps: u32 = if sh.blur > 0.5 { 4u32 } else { 1u32 }
+        if sh.blur <= 0.5 {
+            // `inset 0 0 0 0px` (Tailwind v3's ring offset shadow) paints nothing.
+            if sh.spread <= 0.0 && sh.offset_x == 0.0 && sh.offset_y == 0.0 {
+                continue
+            }
+            let hole = Rect {
+                x: rect.x + sh.spread + sh.offset_x
+                y: rect.y + sh.spread + sh.offset_y
+                w: rect.w - sh.spread * 2.0
+                h: rect.h - sh.spread * 2.0
+            }
+            push_inset_layer(mut cmds, rect, hole, inset_hole_radii(radii, sh.spread), sh.color)
+            continue
+        }
+        // Blurred: the same Gaussian shells as outer shadows (sigma = blur / 2), the hole edge
+        // moved in by z * sigma; the first shell is the smallest hole (faintest).
+        let sigma = sh.blur * 0.5
+        let z_vals: [f64; 10] = [2.00, 1.50, 1.10, 0.75, 0.40, 0.05, -0.30, -0.65, -1.05, -1.60]
+        let cdf_vals: [f64; 10] = [0.0228, 0.0668, 0.1357, 0.2266, 0.3446, 0.4801, 0.6179, 0.7422, 0.8531, 0.9452]
         let base_alpha = sh.color.alpha_f64()
-        for step in 0..steps {
-            let t = (step + 1u32).to_f64() / steps.to_f64()
-            // The band is the spread (plus some blur), offset to one side: `inset 0 0 0 0px`
-            // (Tailwind v3's ring offset shadow) paints nothing, and a 1px ring is 1px wide.
-            let band = sh.spread + sh.blur * t * 0.65
-            let layer_a = if steps == 1u32 { base_alpha } else { base_alpha * (1.0 - t * 0.55) / 2.2 }
-            let alpha_u8 = std.f64.clamp(layer_a * 255.0, 1.0, 255.0).to_u8()
+        let acc_alpha = 0.0
+        for step in 0..10u64 {
+            let target_a = base_alpha * cdf_vals[step]
+            let step_a = if acc_alpha < 0.999 && target_a > acc_alpha { (target_a - acc_alpha) / (1.0 - acc_alpha) } else { 0.0 }
+            let alpha_u8 = std.f64.floor(std.f64.clamp(step_a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
+            if alpha_u8 == 0u8 {
+                continue
+            }
+            acc_alpha = acc_alpha + (alpha_u8.to_f64() / 255.0) * (1.0 - acc_alpha)
+            let ins = sh.spread + sigma * z_vals[step]
+            let hole = Rect {
+                x: rect.x + ins + sh.offset_x
+                y: rect.y + ins + sh.offset_y
+                w: rect.w - ins * 2.0
+                h: rect.h - ins * 2.0
+            }
             let col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, alpha_u8)
-            let top_h = std.f64.min(std.f64.max(0.0, band + sh.offset_y), rect.h)
-            let bot_h = std.f64.min(std.f64.max(0.0, band - sh.offset_y), rect.h)
-            let left_w = std.f64.min(std.f64.max(0.0, band + sh.offset_x), rect.w)
-            let right_w = std.f64.min(std.f64.max(0.0, band - sh.offset_x), rect.w)
-            push_inset_fill(mut cmds, rect.x, rect.y, rect.w, top_h, col)
-            push_inset_fill(mut cmds, rect.x, rect.y + rect.h - bot_h, rect.w, bot_h, col)
-            push_inset_fill(mut cmds, rect.x, rect.y, left_w, rect.h, col)
-            push_inset_fill(mut cmds, rect.x + rect.w - right_w, rect.y, right_w, rect.h, col)
+            push_inset_layer(mut cmds, rect, hole, inset_hole_radii(radii, ins), col)
         }
     }
     cmds.push(DrawCommand.RestoreState)
@@ -6679,7 +6749,8 @@ priv fn run_paint_stack(
                         bg_layer_props(style_pool.styles[sid], 0u64), paint_r, radii, bg_r, bg_rad, bg_bdr, images,
                     )
                     if !style_pool.styles[sid].box_shadows.is_empty() {
-                        paint_inset_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of())
+                        let (pad_r, pad_rad) = padding_box_and_radii(paint_r, radii, bg_bdr)
+                        paint_inset_box_shadows(mut cmds, pad_r, pad_rad, style_pool.styles[sid].box_shadows.view_of())
                     }
                 }
 

@@ -5811,27 +5811,60 @@ test "layout: a fieldset or button whose borders the page removes draws none" {
     assert lt_count_fill_color(page, Color.rgb(148u8, 163u8, 184u8)) == 0u32
 }
 
+// The hole points of the even-odd clip paths an inset shadow fills through: every MoveTo.
+priv fn lt_inset_clip_moves(page: PageDisplayList) -> Vec<(f64, f64, u32)> {
+    let out: Vec<(f64, f64, u32)> = []
+    for cmd in page.commands {
+        if cmd is DrawCommand.ClipPath { ops, fill_rule } {
+            if fill_rule == FillRule.EvenOdd {
+                let curves: u32 = 0u32
+                for op in ops {
+                    if op is PathOp.CurveTo { .. } { curves += 1u32 }
+                }
+                for op in ops {
+                    if op is PathOp.MoveTo { x, y } { out.push((x, y, curves)) }
+                }
+            }
+        }
+    }
+    out
+}
+
 // Tailwind v3's ring is `inset 0 0 0 0px #fff, inset 0 0 0 1px <color>` with ring-inset: the
-// 0px shadow paints nothing and the 1px one is 1px (0.75pt) wide.
+// 0px shadow paints nothing and the 1px one is 1px (0.75pt) wide: the box filled outside a hole
+// 0.75pt in from each side.
 test "paint: an inset box-shadow band is as wide as its spread" {
     let html = """
     <html><body style="margin:0"><div style="width:100pt;height:50pt;box-shadow:inset 0 0 0 0px #00ff00, inset 0 0 0 1px #ff0000"></div></body></html>
     """
     let page = lt_paint_single_page(html, 400.0, 400.0)
     assert lt_count_fill_color(page, Color.rgb(0u8, 255u8, 0u8)) == 0u32
-    let n: u32 = 0u32
-    for cmd in page.commands {
-        match cmd {
-            DrawCommand.FillRect { rect, color, .. } => {
-                if color == Color.rgb(255u8, 0u8, 0u8) {
-                    n += 1u32
-                    assert lt_approx(std.f64.min(rect.w, rect.h), 0.75, 0.001)
-                }
-            }
-            _ => ()
-        }
+    assert lt_count_fill_color(page, Color.rgb(255u8, 0u8, 0u8)) == 1u32
+    let moves = lt_inset_clip_moves(page)
+    let hole = false
+    for m in moves {
+        let (x, y, _) = m
+        if lt_approx(x, 0.75, 0.001) && lt_approx(y, 0.75, 0.001) { hole = true }
     }
-    assert n == 4u32
+    assert hole
+}
+
+// CSS Backgrounds 3 §7.1.3: an inset shadow's hole is the padding box shrunk by the spread with
+// the padding box's corner radii less the spread, so a rounded ring has rounded inner corners
+// (it used to be four straight bands with square inner corners). Borders are outside it.
+test "paint: an inset ring on a rounded box has rounded inner corners inside the border" {
+    let html = """
+    <html><body style="margin:0"><div style="width:100pt;height:50pt;border-radius:16px;border:2px solid #000;box-shadow:inset 0 0 0 4px #ff0000"></div></body></html>
+    """
+    let page = lt_paint_single_page(html, 400.0, 400.0)
+    // Padding box from (1.5, 1.5), radii 10.5pt; hole from (4.5, 4.5) with radii 7.5pt: its
+    // path starts after the top-left curve, at (12, 4.5), and has four corner curves.
+    let found = false
+    for m in lt_inset_clip_moves(page) {
+        let (x, y, curves) = m
+        if lt_approx(x, 12.0, 0.001) && lt_approx(y, 4.5, 0.001) && curves >= 4u32 { found = true }
+    }
+    assert found
 }
 
 // CSS Text 3 §5.1: a soft wrap opportunity before and after each atomic inline, even with no

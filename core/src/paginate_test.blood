@@ -2096,6 +2096,30 @@ test "paginate cull_run_to_clip trims glyphs outside the clip like Chrome's PDF 
     }
 }
 
+test "paginate cull_run_to_clip leaves out a glyph inside the run whose ink misses the clip" {
+    // Synthetic 'ğ' (GID 4) has ink up to 850/1000 em, 'A' up to 700: a clip ending 12pt down
+    // (baseline at 20pt, 10pt font) touches both ğ (ink top 11.5pt), not the A between them.
+    // Chrome leaves such a glyph out of the PDF ("G-26" cut through by a clip reads "G 26").
+    let (fonts, run) = pt_synth_font_run("ğAğ", 0.0, 20.0)
+    assert run.gids.len() == 3u64
+    let .Some(r) = cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 0.0, w: 200.0, h: 12.0 }, fonts) else { assert false; return }
+    assert r.gids.len() == 2u64
+    assert r.gids[0] == run.gids[0] && r.gids[1] == run.gids[2]
+    // The second ğ stays where it was: the A's advance (680/1000 em) goes into the kerning.
+    let k0 = if run.kerns.len() > 0u64 { run.kerns[0] } else { 0.0 }
+    let k1 = if run.kerns.len() > 1u64 { run.kerns[1] } else { 0.0 }
+    assert r.kerns.len() == 1u64
+    assert pt_approx(r.kerns[0], 680.0 + k0 + k1, 0.01)
+    assert pt_approx(r.x, 0.0, 0.001)
+    assert pt_approx(r.width, run.width, 0.01)
+    // A clip that every glyph's ink touches keeps the run as it is.
+    if cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 0.0, w: 200.0, h: 14.0 }, fonts) is .Some(r2) {
+        assert r2.gids.len() == 3u64
+    } else {
+        assert false
+    }
+}
+
 // A list item whose lines are split across pages (or moved whole by orphans) keeps its marker,
 // on the page of its first line.
 test "paginate list item split across pages keeps its marker with its first line" {
@@ -2466,6 +2490,15 @@ priv fn pt_fx_has_rect(rects: [Rect], x: f64, y: f64, w: f64, h: f64) -> bool {
         if pt_approx(r.x, x, 0.01) && pt_approx(r.y, y, 0.01) && pt_approx(r.w, w, 0.01) && pt_approx(r.h, h, 0.01) { return true }
     }
     false
+}
+
+test "paint overflow hidden clips at the padding box, inside the borders" {
+    // CSS Overflow 3 §3 (and Chrome): content is clipped at the padding edge, so it does not
+    // paint over the borders. A 200x100px box with 10px borders at the page origin.
+    let page = pt_fx_page("<div style=\"width:200px;height:100px;border:10px solid #000;overflow:hidden\">x</div>")
+    let clips = pt_fx_clip_rects(page)
+    assert pt_fx_has_rect(clips.view_of(), 7.5, 7.5, 150.0, 75.0)
+    assert !pt_fx_has_rect(clips.view_of(), 0.0, 0.0, 165.0, 90.0)
 }
 
 test "paint fx: clip rect() on an absolutely positioned box clips it and culls its hidden text" {

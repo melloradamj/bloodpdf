@@ -7362,6 +7362,9 @@ priv fn run_conservative_ink(fonts: FontRegistry, font_id: u32, font_size: f64, 
 
 // Drops a run entirely outside the clip (None) or trims it to the glyphs from the first to the
 // last one whose ink box touches the clip. Glyphs without ink (spaces) count by their origin.
+// Inked glyphs between those whose ink misses the clip are left out too (their advance goes
+// into the kerning before them), as Chrome (Skia) leaves out every glyph outside the clip, so
+// the text layer holds only what can be seen ("G-26" cut through by a clip reads "G 26").
 // Runs that cannot be analysed per glyph (Standard 14 fonts, mark offsets, ActualText) are
 // only dropped when their conservative box misses the clip.
 priv fn cull_run_to_clip(move run: TextRun, clip: Rect, fonts: FontRegistry) -> Option<TextRun> {
@@ -7393,17 +7396,21 @@ priv fn cull_run_to_clip(move run: TextRun, clip: Rect, fonts: FontRegistry) -> 
         return .Some(run)
     }
     let pens: Vec<f64> = Vec.with_capacity<f64>(n + 1)
+    let advs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let shown: Vec<bool> = Vec.with_capacity<bool>(n)
     let pen = run.x
     let first: u64 = n
     let last: u64 = 0
     for i in 0..n {
         let .Some(gi) = fonts.subset_glyph_ink(run.font_id, run.gids[i]) else { return .Some(run) }
         pens.push(pen)
+        advs.push(gi.adv * k)
         let hit = if gi.has_ink {
             paint_clip_touches(clip, pen + gi.x0 * k, run.y - gi.y1 * k, pen + gi.x1 * k, run.y - gi.y0 * k)
         } else {
             paint_clip_contains_point(clip, pen, run.y)
         }
+        shown.push(hit || !gi.has_ink)
         if hit {
             if first == n { first = i }
             last = i
@@ -7418,11 +7425,44 @@ priv fn cull_run_to_clip(move run: TextRun, clip: Rect, fonts: FontRegistry) -> 
     if first == n {
         return .None
     }
-    if first == 0 && last + 1 == n {
+    // (run.text is often not kept with the run: then the glyphs alone carry the text)
+    let hidden_inside = false
+    if text_matches || run.text.is_empty() {
+        for i in first..(last + 1) {
+            if !shown[i] { hidden_inside = true }
+        }
+    }
+    if first == 0 && last + 1 == n && !hidden_inside {
         return .Some(run)
     }
     let gids: Vec<u16> = Vec.with_capacity<u16>(last + 1 - first)
     let kerns: Vec<f64> = []
+    if hidden_inside {
+        // Keep the glyphs that show; each kept glyph's kerning moves the next kept one to
+        // where it was (ws_on implies text_matches, so text_cps lines up with the glyphs).
+        let kept_cps: Vec<u32> = Vec.with_capacity<u32>(last + 1 - first)
+        let prev: u64 = n
+        for i in first..(last + 1) {
+            if !shown[i] {
+                continue
+            }
+            if prev < n {
+                let ws_prev = if ws_on && text_cps[prev] == 32u32 { run.word_spacing } else { 0.0 }
+                let gap = pens[i] - pens[prev] - advs[prev] - run.letter_spacing - ws_prev
+                kerns.push(if k > 0.0 { gap / k } else { 0.0 })
+            }
+            gids.push(run.gids[i])
+            if text_matches { kept_cps.push(text_cps[i]) }
+            prev = i
+        }
+        let new_w = pens[last + 1] - pens[first]
+        run.x = pens[first]
+        run.width = new_w
+        run.gids = gids
+        run.kerns = kerns
+        if text_matches { run.text = encode_utf8_codepoints(kept_cps) }
+        return .Some(run)
+    }
     for i in first..(last + 1) {
         gids.push(run.gids[i])
         if i < run.kerns.len() { kerns.push(run.kerns[i]) }
@@ -7838,9 +7878,15 @@ priv fn run_paint_stack(
                     && paint_r.w > 0.0
                     && paint_r.h > 0.0
                 if clip_overflow {
+                    // overflow clips at the padding box (CSS Overflow 3 §3), inside the borders
+                    let (clip_r, clip_rad) = if b.kind == BoxKind.Image {
+                        (paint_r, radii)
+                    } else {
+                        padding_box_and_radii(paint_r, radii, edge_pool.edges[b.edges_id.to_u64()].border)
+                    }
                     cmds.push(DrawCommand.SaveState)
-                    cmds.push(DrawCommand.ClipRect { rect: paint_r, radii })
-                    box_clip = paint_clip_intersect(box_clip, paint_r)
+                    cmds.push(DrawCommand.ClipRect { rect: clip_r, radii: clip_rad })
+                    box_clip = paint_clip_intersect(box_clip, clip_r)
                 }
                 clip_stack.push(box_clip)
 

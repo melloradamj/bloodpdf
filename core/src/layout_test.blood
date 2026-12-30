@@ -5605,3 +5605,14 @@ test "layout img svg picture currentColor is black, not the page color" {
     }
     assert fills == 1u32
 }
+
+test "layout raster img keeps its ratio under max-width when a size is auto" {
+    let wide = lt_make_rgb_png_data_uri(400u32, 40u32)
+    let sq = lt_make_rgb_png_data_uri(100u32, 100u32)
+    let html = lt_svg_img_page("<div style=\"width:200px\"><img id=\"a\" style=\"max-width:100%;height:auto\" width=\"400\" height=\"40\" src=\"$wide\"></div><div><img id=\"b\" style=\"max-width:50px\" src=\"$sq\"></div><div><img id=\"c\" style=\"width:100px;max-height:30px\" src=\"$sq\"></div>")
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    assert lt_rect_is(lt_must_id(lo, "a").rect, 150.0, 15.0)
+    assert lt_rect_is(lt_must_id(lo, "b").rect, 37.5, 37.5)
+    // A width given: the height follows it, then max-height applies (no ratio kept then)
+    assert lt_rect_is(lt_must_id(lo, "c").rect, 75.0, 22.5)
+}

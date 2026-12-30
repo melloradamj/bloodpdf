@@ -2517,12 +2517,14 @@ priv fn resolve_replaced_size(
     (clamp_content_width(s, cw, avail_w, pad, border), clamp_content_height(s, ch, avail_h, pad, border))
 }
 
-// The content size of an <img> showing an SVG picture (CSS 2 §10.3.2, §10.6.2 and §10.4 with
-// CSS Images 3 §5.3): a specified width and / or height (eff_w / eff_h, or a flex item's
-// forced outer width), the rest from the natural size and ratio, else the 300 x 150 default
-// object size; with only a ratio and both sizes auto, the width fills the containing block.
-// min / max-width / -height keep the ratio when a size is auto.
-priv fn svg_img_used_size(
+// The content size of an <img> (CSS 2 §10.3.2, §10.6.2 and §10.4 with CSS Images 3 §5.3): a
+// specified width and / or height (eff_w / eff_h, or a flex item's forced outer width), the
+// rest from the natural size and ratio, else the 300 x 150 default object size; with only a
+// ratio and both sizes auto, the width fills the containing block. min / max-width / -height
+// keep the ratio when a size is auto. `shrink_wide`: a picture at its natural size wider than
+// the containing block is scaled down to it (bloodpdf's rule for raster images; Chrome lets it
+// overflow).
+priv fn replaced_used_size(
     s: ComputedStyle,
     nat_in: SvgNatural,
     forced_outer_w: Option<f64>,
@@ -2533,6 +2535,7 @@ priv fn svg_img_used_size(
     pad: EdgeValues,
     border: EdgeValues,
     margin: EdgeValues,
+    shrink_wide: bool,
 ) -> (f64, f64) {
     let nat = nat_in
     if s.aspect_ratio > 0.001 { nat.ratio = s.aspect_ratio }
@@ -2548,6 +2551,13 @@ priv fn svg_img_used_size(
         (fill_w, fill_w / r)
     } else {
         svg_default_sizing(nat, spec_w, spec_h, 225.0, 112.5)
+    }
+    if shrink_wide && spec_w < 0.0 && spec_h < 0.0 {
+        let max_inner = std.f64.max(1.0, avail_w - pad.left - pad.right - border.left - border.right)
+        if w > max_inner && w > 0.0 {
+            h = h * (max_inner / w)
+            w = max_inner
+        }
     }
     if r > 0.0 && spec_w < 0.0 && spec_h < 0.0 {
         return replaced_ratio_constraints(s, w, h, avail_w, avail_h, pad, border)
@@ -2918,7 +2928,7 @@ priv fn layout_img_element(
     let none_h = raster_h
     let nat_ar = if raster_h > 0.001 { raster_w / raster_h } else { 1.0 }
     let (cw, ch) = if is_svg {
-        let used = svg_img_used_size(s, svg_nat, forced_outer_w, eff_w, eff_h, avail_w, avail_h, pad, border, margin)
+        let used = replaced_used_size(s, svg_nat, forced_outer_w, eff_w, eff_h, avail_w, avail_h, pad, border, margin, false)
         let (uw, uh) = used
         let (nw, nh) = svg_default_sizing(svg_nat, -1.0, -1.0, uw, uh)
         none_w = nw
@@ -2926,14 +2936,8 @@ priv fn layout_img_element(
         nat_ar = svg_nat.ratio
         used
     } else {
-        let ar = if s.aspect_ratio > 0.001 {
-            s.aspect_ratio
-        } else if raster_h > 0.001 {
-            raster_w / raster_h
-        } else {
-            1.0
-        }
-        resolve_replaced_size(s, forced_outer_w, eff_w, eff_h, css_h, raster_w, raster_h, ar, avail_w, avail_h, pad, border)
+        let raster_nat = SvgNatural { width: raster_w, height: raster_h, ratio: if raster_h > 0.001 { raster_w / raster_h } else { 1.0 } }
+        replaced_used_size(s, raster_nat, forced_outer_w, eff_w, eff_h, avail_w, avail_h, pad, border, margin, true)
     }
 
     let draw = img_object_rect(s, pad, border, cw, ch, none_w, none_h, nat_ar)

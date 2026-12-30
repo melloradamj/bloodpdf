@@ -9155,3 +9155,84 @@ pub fn resolve_page_style(
         landscape,
     )
 }
+
+// ============================================================================
+// Properties the engine does not read: one warning each per render
+// ============================================================================
+
+// Properties with no effect on a printed page (or that bloodpdf draws like Chrome without
+// reading them: empty-cells), and prefixed names Chrome ignores too (-webkit-text-decoration*).
+// Skipping them draws what Chrome draws, so they get no warning.
+const CSS_NO_PAPER_PROPS: str = ";cursor;pointer-events;user-select;print-color-adjust;color-adjust;will-change;transition;transition-property;transition-duration;transition-timing-function;transition-delay;transition-behavior;font-smoothing;font-smooth;text-size-adjust;text-rendering;caret-color;accent-color;appearance;resize;touch-action;tap-highlight-color;touch-callout;overflow-scrolling;scrollbar-width;scrollbar-color;scrollbar-gutter;speak;empty-cells;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-skip;"
+
+// Whether the engine reads a property (CSS_DECL_PROPS, CSS_BDR_PROPS, their logical forms, the
+// -webkit- aliases; on SVG elements also SVG_PROP_NAMES), or skipping it changes nothing on
+// paper. Custom properties are read through var(); -moz-, -ms- and -o- names Chrome ignores.
+pub fn css_prop_is_read(prop: str, svg: bool) -> bool {
+    if prop.starts_with("--") || prop.starts_with("-moz-") || prop.starts_with("-ms-") || prop.starts_with("-o-") {
+        return true
+    }
+    let p = css_webkit_alias(prop)
+    if p.starts_with("-webkit-") {
+        // Prefixed names with no paper effect (-webkit-transition, -webkit-font-smoothing, ...)
+        // and -webkit-text-decoration*, which Chrome does not draw either.
+        let base = css_slice(p, 8, p.len())
+        return packed_str_has(CSS_NO_PAPER_PROPS, base) || base.starts_with("transition") || base.starts_with("user-select")
+    }
+    if packed_str_has(CSS_NO_PAPER_PROPS, p) && !p.starts_with("text-decoration") {
+        return true
+    }
+    if p.starts_with("scroll-") || p.starts_with("overscroll-") {
+        return true
+    }
+    let r = css_resolve_logical_prop(p, false)
+    if packed_str_has(CSS_DECL_PROPS, r) || packed_str_has(CSS_BDR_PROPS, r) {
+        return true
+    }
+    svg && packed_str_has(SVG_PROP_NAMES, p)
+}
+
+priv fn css_note_unsupported(prop: str, svg: bool, mut checked: Vec<str>, mut warnings: Vec<str>) {
+    for c in checked {
+        if c == prop { return }
+    }
+    checked.push(prop.clone())
+    if css_prop_is_read(prop, svg) { return }
+    let msg = "unsupported CSS property: $prop"
+    for w in warnings {
+        if w == msg { return }
+    }
+    warnings.push(move msg)
+}
+
+// Adds a warning "unsupported CSS property: <name>" (once per name) for each property the
+// engine does not read, in the rules and in the style="" attributes of the nodes from
+// `from_node` on, so a caller can render the page another way. SVG elements' style="" may also
+// hold SVG properties.
+pub fn css_warn_unsupported_props(rules: [CssRule], dom: DomTree, from_node: u64, mut warnings: Vec<str>) {
+    let checked: Vec<str> = []
+    let checked_svg: Vec<str> = []
+    for r in rules {
+        for d in r.declarations {
+            css_note_unsupported(d.property, false, mut checked, mut warnings)
+        }
+    }
+    let style_id = for k in 0..dom.tag_pool.len() { if dom.tag_pool[k] == "style" { break k } } else { dom.tag_pool.len() }
+    if style_id >= dom.tag_pool.len() { return }
+    for i in from_node..dom.nodes.len() {
+        let n = dom.nodes[i]
+        if n.kind != NodeKind.Element || n.data_len == 0u32 { continue }
+        let a0 = n.data_start.to_u64()
+        let a1 = std.num.min(a0 + n.data_len.to_u64(), dom.attrs.len())
+        for ai in a0..a1 {
+            if dom.attrs[ai].name_id.to_u64() != style_id { continue }
+            for d in parse_inline_declarations(dom.attr_value(ai)) {
+                if n.is_svg {
+                    css_note_unsupported(d.property, true, mut checked_svg, mut warnings)
+                } else {
+                    css_note_unsupported(d.property, false, mut checked, mut warnings)
+                }
+            }
+        }
+    }
+}

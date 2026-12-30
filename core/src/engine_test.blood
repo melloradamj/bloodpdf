@@ -2875,3 +2875,69 @@ test "engine content url(bloodpdf://name) draws the registered picture, embedded
     // A picture that is not registered draws nothing and says so.
     assert res.warnings.len() == 1 && res.warnings[0].contains("nope")
 }
+
+// Warnings that start with "unsupported CSS property: ", in order.
+priv fn engine_test_unsupported(res: RenderResult) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in res.warnings {
+        if w.starts_with("unsupported CSS property: ") {
+            out.push(engine_test_tail(w, 26u64))
+        }
+    }
+    out
+}
+
+priv fn engine_test_tail(s: str, from: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in from..s.len() { b.push_byte(s.byte(i)) }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "engine warns once per render for each CSS property it does not read" {
+    let html = """
+    <html><head><style>
+      .a { filter: blur(2px); color: oklch(0.5 0.1 200); cursor: pointer; transition: all 1s; -webkit-font-smoothing: antialiased; }
+      .b { filter: none; mask-image: linear-gradient(red, blue); --brand: red; -moz-user-select: none; -webkit-transform: none; }
+      .c { -webkit-line-clamp: 2; user-select: none; print-color-adjust: exact; -webkit-print-color-adjust: exact; will-change: transform; pointer-events: none; text-size-adjust: 100%; -webkit-text-decoration: underline; }
+      .d { margin-inline-start: 4px; border-block-end-color: red; inset-inline-end: 0; inline-size: 10px; scroll-margin-top: 4px; }
+      svg rect { fill: red }
+      @media screen { .e { backdrop-filter: blur(2px) } }
+    </style></head><body>
+      <p class="a" style="writing-mode: vertical-rl; filter: blur(1px); background-repeat: space">x</p>
+      <svg width="10" height="10"><rect width="10" height="10" style="fill: blue; stroke-width: 2; paint-order: stroke"/></svg>
+      <table><tr><td style="text-underline-offset: 2px">y</td></tr></table>
+    </body></html>
+    """
+    let res = render_html_to_pdf(html, RenderOptions.default())
+    let u = engine_test_unsupported(res)
+    // Rules first (in order), then style="" attributes; each name once.
+    assert u.len() == 7
+    assert u[0] == "filter"
+    assert u[1] == "mask-image"
+    assert u[2] == "-webkit-line-clamp"
+    // Page CSS does not reach SVG shapes; on an SVG element's style="" fill is read.
+    assert u[3] == "fill"
+    assert u[4] == "writing-mode"
+    assert u[5] == "paint-order"
+    assert u[6] == "text-underline-offset"
+}
+
+test "engine warns for unread CSS properties in the late rows of a streamed table" {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<html><head><style>td { padding: 2px }</style></head><body><table><tbody>")
+    for i in 1..401u64 {
+        if i == 150u64 || i == 260u64 || i == 399u64 {
+            sb.push_str("<tr><td style=\"zoom: 2\">R")
+        } else {
+            sb.push_str("<tr><td>R")
+        }
+        sb.push_u64(i)
+        sb.push_str("</td></tr>")
+    }
+    sb.push_str("</tbody></table><p style=\"hanging-punctuation: first\">tail</p></body></html>")
+    let res = render_html_to_pdf(std.text.from_utf8_lossy(sb.view_of()), RenderOptions.default())
+    let u = engine_test_unsupported(res)
+    assert u.len() == 2
+    assert u[0] == "zoom"
+    assert u[1] == "hanging-punctuation"
+}

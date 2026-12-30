@@ -225,6 +225,7 @@ priv fn render_dom_impl(
 ) -> RenderResult {
     let warnings: Vec<str> = []
     let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules) = parse_and_resolve_sheets(mut dom, mut options)
+    css_warn_unsupported_props(sheet.rules.view_of(), dom, 0u64, mut warnings)
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
     let setup = WholeDocSheet { sheet: move sheet, viewport_w, viewport_h, content_w, content_h, doc_rules }
     render_dom_with_sheet(move dom, move options, move setup, mut fonts, mut ext_images, register_option_fonts, move warnings)
@@ -423,6 +424,7 @@ priv fn sr_process_batch(
     if !r.active {
         let dom = r.parser.take_dom_for_batch()
         let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules) = parse_and_resolve_sheets(mut dom, mut r.options)
+        css_warn_unsupported_props(sheet.rules.view_of(), dom, 0u64, mut r.warnings)
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
         r.meta = build_doc_meta(dom, r.options)
 
@@ -533,6 +535,8 @@ priv fn sr_process_batch(
     // Batch 1..K: style only newly parsed 128 rows, lay out & paginate straight to StreamingPdfWriter, rewind!
     let dom = r.parser.take_dom_for_batch()
     sr_keep_late_styles(mut r, mut dom)
+    let no_rules: Vec<CssRule> = []
+    css_warn_unsupported_props(no_rules.view_of(), dom, batch_node_start.to_u64(), mut r.warnings)
     if std.mem.take(mut r.css) is .Some(css) {
         if std.mem.take(mut r.sess) is .Some(sess) {
             sess.style_batch(mut css, dom, container_id, batch_node_start, base_elem_index)
@@ -696,6 +700,8 @@ pub fn StreamingRenderer.finish_step_with_registries(
                 if !r.late_given && !r.late_styles.is_empty() {
                     sheet_add_late_styles(mut setup, dom, r.late_styles.view_of(), mut fonts, mut no_warnings)
                 }
+                // The rules were checked at the first rows; check the late sheets and all the nodes.
+                css_warn_unsupported_props(setup.sheet.rules.view_of(), dom, 0u64, mut r.warnings)
                 r.late_styles = []
                 render_dom_with_sheet(move dom, move opts, move setup, mut fonts, mut ext_images, r.register_option_fonts, move no_warnings)
             } else {
@@ -718,6 +724,8 @@ pub fn StreamingRenderer.finish_step_with_registries(
         }
         let min_nid = r.last_mark.nodes_len.to_u32()
         let row_off = r.parser.streamed_row_offset()
+        let no_rules: Vec<CssRule> = []
+        css_warn_unsupported_props(no_rules.view_of(), dom, min_nid.to_u64(), mut r.warnings)
         if r.measure_only {
             // Measure the last rows of the streamed <tbody>; the measuring pass stops here.
             if std.mem.take(mut r.css) is .Some(css) {

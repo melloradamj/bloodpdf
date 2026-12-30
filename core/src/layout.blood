@@ -234,6 +234,26 @@ priv fn hyph_prepare(mut state: LayoutState) -> () {
     state.hyph_scanned = n
 }
 
+// <ruby> annotations are drawn above (or below) their base by Chrome, with their own line-box
+// rules (RubyBlockPositionCalculator); bloodpdf would lay the <rt> out inline after the base, so
+// the render warns instead.
+priv fn warn_ruby(mut state: LayoutState) -> () {
+    for i in 0..state.dom.nodes.len() {
+        let nd = state.dom.nodes[i]
+        if nd.kind != NodeKind.Element || nd.is_svg {
+            continue
+        }
+        let tag = state.dom.tag_pool[nd.tag_id.to_u64()]
+        if tag == "ruby" || tag == "rt" || tag == "rtc" || tag == "rb" {
+            let sid = state.styled.node_style_id(i.to_u32())
+            if state.styled.pool.styles[sid.to_u64()].display != Display.None {
+                push_warning_once(mut state, "unsupported HTML element: ruby")
+                return
+            }
+        }
+    }
+}
+
 priv struct SvgNaturalEntry {
     key: str
     nat: SvgNatural
@@ -18281,6 +18301,7 @@ priv fn layout_state_root(
     content_h: f64,
 ) -> LayoutBox {
     hyph_prepare(mut state)
+    warn_ruby(mut state)
     prepare_numeric_variants(state, mut fonts)
     let body_id = dom_find_body(state.dom)
     let root_box = layout_block_box_inner(

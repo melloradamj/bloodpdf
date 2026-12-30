@@ -3319,3 +3319,10 @@ test "engine transparent text stays in the text layer drawn invisible, hidden te
     assert engine_test_bytes_contains_ascii(b, "3 Tr")
     assert !engine_test_bytes_contains_ascii(b, "(hiddenword)")
 }
+
+test "engine ruby warns instead of laying the annotation out inline" {
+    let r = render_html_to_pdf("<html><body><p>Kanji <ruby>base<rp>(</rp><rt>top</rt><rp>)</rp></ruby></p></body></html>", RenderOptions.default())
+    assert engine_test_count_prefix(r, "unsupported HTML element: ruby") == 1u64
+    let r2 = render_html_to_pdf("<html><body><p>no annotation</p></body></html>", RenderOptions.default())
+    assert engine_test_count_prefix(r2, "unsupported HTML element: ") == 0u64
+}

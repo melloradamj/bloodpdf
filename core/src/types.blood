@@ -1503,8 +1503,8 @@ pub struct ComputedStyle {
     // in 1/64 px (Chrome rounds it to whole px), or UNDERLINE_OFFSET_AUTO (the font's position).
     // An i16 here fits in the padding after font_size_kw: a bigger ComputedStyle costs memory.
     pub text_underline_offset: i16 = UNDERLINE_OFFSET_AUTO
-    // Inherited text properties packed in the padding here too (TB_* bits): hyphenate-character,
-    // hyphenate-limit-chars, ruby-position and ruby-align
+    // Inherited text properties packed in the padding here too (TB_* bits): hyphenate-character
+    // and hyphenate-limit-chars
     pub text_bits: u32 = 0u32
     pub font_size_kw_mult: f64 = 1.0
     pub font_weight: u16
@@ -1667,20 +1667,12 @@ pub struct ComputedStyle {
 
 // ComputedStyle.text_bits: hyphenate-character as its one code point (0: auto, which is U+2010
 // when the font has it, else "-", as Chrome), hyphenate-limit-chars as the word / before / after
-// minimums (0: auto; values over 15 count as 15), ruby-position under and ruby-align
-// (TB_RUBY_ALIGN_*).
+// minimums (0: auto; values over 15 count as 15). Bits 28-31 are free.
 pub const TB_HYPH_CHAR: u32 = 0xFFFFu32
 pub const TB_LIMIT_WORD_SHIFT: u32 = 16u32
 pub const TB_LIMIT_BEFORE_SHIFT: u32 = 20u32
 pub const TB_LIMIT_AFTER_SHIFT: u32 = 24u32
 pub const TB_LIMITS: u32 = 0x0FFF_0000u32
-pub const TB_RUBY_UNDER: u32 = 0x1000_0000u32
-pub const TB_RUBY_ALIGN_SHIFT: u32 = 29u32
-pub const TB_RUBY_ALIGN: u32 = 0x6000_0000u32
-pub const TB_RUBY_ALIGN_SPACE_AROUND: u32 = 0u32
-pub const TB_RUBY_ALIGN_START: u32 = 1u32
-pub const TB_RUBY_ALIGN_CENTER: u32 = 2u32
-pub const TB_RUBY_ALIGN_SPACE_BETWEEN: u32 = 3u32
 
 // text-wrap-style (ComputedStyle.text_wrap_style)
 pub const TEXT_WRAP_BALANCE: u8 = 1u8

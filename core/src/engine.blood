@@ -424,6 +424,9 @@ priv fn sr_process_batch(
     mut fonts: FontRegistry,
     mut ext_images: ImageCache,
 ) -> () {
+    // The rows of the <tbody> after this batch: its last row here is no :last-child
+    let more_rows = r.parser.rows_after_batch()
+    let more_rows_parent = if more_rows > 0u32 { container_id } else { DOM_NONE }
     if !r.active {
         let dom = r.parser.take_dom_for_batch()
         let (sheet, viewport_w, viewport_h, content_w, content_h, doc_rules) = parse_and_resolve_sheets(mut dom, mut r.options)
@@ -433,7 +436,10 @@ priv fn sr_process_batch(
 
         let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
         css.ch_faces = fonts.ch_faces()
+        css.more_rows_parent = more_rows_parent
+        css.more_rows = more_rows
         css.style_initial(dom)
+        css.more_rows_parent = DOM_NONE
         sheet_inherit_margin_boxes_from_root(mut sheet, dom, css.pool, css.node_style.view_of())
         // Kept until the streamed table starts: without it the whole document is styled again.
         let kept_rules = std.mem.take(mut sheet.rules)
@@ -543,7 +549,10 @@ priv fn sr_process_batch(
     css_warn_unsupported_props(no_rules.view_of(), dom, batch_node_start.to_u64(), mut r.warnings)
     if std.mem.take(mut r.css) is .Some(css) {
         if std.mem.take(mut r.sess) is .Some(sess) {
+            css.more_rows_parent = more_rows_parent
+            css.more_rows = more_rows
             sess.style_batch(mut css, dom, container_id, batch_node_start, base_elem_index)
+            css.more_rows_parent = DOM_NONE
             let ns = std.mem.take(mut css.node_style)
             let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())

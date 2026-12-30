@@ -3047,3 +3047,89 @@ test "tailwind v4: border-inline/block longhand pairs, opacity percentages, text
     assert css_prop_is_read("font-variation-settings", false)
     assert css_prop_is_read("font-optical-sizing", false)
 }
+
+// A streamed <tbody> is styled 128 rows at a time. The last row of a batch has no next sibling
+// yet, so it matched :last-child (a long table lost a row border every 128 rows), and
+// :first-of-type matched the first row of every batch. The parser now counts the rows that
+// follow (rows_after_batch) and the batch's sibling counts take the rows around it in.
+test "css streamed tbody batches see the whole tbody for structural pseudo-classes" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>")
+    b.push_str("tr:last-child { color: #ff0000; } tr:first-of-type { background-color: #00ff00; } ")
+    b.push_str("tr:last-of-type td { color: #0000ff; } tr:nth-last-child(2) { background-color: #ffff00; }")
+    b.push_str("</style></head><body><table><tbody>")
+    for r in 1..261 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(r)
+        b.push_str("</td></tr>\n")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = b.into_vec()
+    let p = StreamingHtmlParser.new()
+    p.feed_bytes(raw.view_of())
+    let red = Color.rgb(255, 0, 0)
+    let green = Color.rgb(0, 255, 0)
+    let yellow = Color.rgb(255, 255, 0)
+    let sess = CssStyleSession.new(parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let initialized = false
+    let batches: u32 = 0
+    loop {
+        match p.step(true) {
+            HtmlFeedStep.NeedMore => break
+            HtmlFeedStep.BatchReady { container_id, batch_node_start, base_elem_index, mark, .. } => {
+                let more = p.rows_after_batch()
+                assert more == 260u32 - base_elem_index - 128u32
+                let dom = p.take_dom_for_batch()
+                if !initialized {
+                    sess = CssStyleSession.new(parse_stylesheet(dom.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+                    sess.more_rows_parent = container_id
+                    sess.more_rows = more
+                    sess.style_initial(dom)
+                    initialized = true
+                } else {
+                    sess.more_rows_parent = container_id
+                    sess.more_rows = more
+                    sess.style_batch(dom, container_id, batch_node_start, base_elem_index)
+                }
+                sess.more_rows_parent = DOM_NONE
+                let cid = dom.first_child(container_id)
+                let local_i: u32 = 0
+                while cid != DOM_NONE {
+                    if dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+                        let st = sess.style_of(cid)
+                        assert st.color != red
+                        assert (st.background_color == green) == (base_elem_index + local_i == 0u32)
+                        assert st.background_color != yellow
+                        local_i += 1
+                    }
+                    cid = dom.next_sibling(cid)
+                }
+                batches += 1
+                sess.rewind(mark.nodes_len)
+                p.return_dom_and_rewind(move dom, mark)
+            }
+            HtmlFeedStep.Done => {
+                let tid = p.last_tbody_id()
+                let base_off = p.streamed_row_offset()
+                let dom = p.finish_dom()
+                sess.style_batch(dom, tid, 0u32, base_off)
+                let last = DOM_NONE
+                let prev = DOM_NONE
+                let cid = dom.first_child(tid)
+                while cid != DOM_NONE {
+                    if dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+                        let st = sess.style_of(cid)
+                        assert st.background_color != green
+                        prev = last
+                        last = cid
+                    }
+                    cid = dom.next_sibling(cid)
+                }
+                assert sess.style_of(last).color == red
+                assert sess.style_of(prev).background_color == yellow
+                break
+            }
+        }
+    }
+    assert batches == 2u32
+}

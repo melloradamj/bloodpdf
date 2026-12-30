@@ -3205,3 +3205,24 @@ test "engine: a streamed table's row borders take room like cell borders" {
     assert on_cells.page_count > none.page_count
     assert on_rows.page_count == on_cells.page_count
 }
+
+// A streamed long table is styled 128 rows at a time: the last row of each batch used to match
+// tr:last-child (Tailwind's `last:border-0` dropped a row border every 128 rows). Only the
+// table's real last row is red here.
+test "engine streamed table rows match tr:last-child only at the table's end" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<html><head><style>tr:last-child td{color:#ff0000}tr:first-of-type td{color:#00ff00}</style></head><body><table><tbody>")
+    for i in 1..301u64 {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("</td></tr>\n")
+    }
+    sb.push_str("</tbody></table></body></html>")
+    let html = sb.to_str()?
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count >= 3u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "1 0 0 rg") == 1u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0 1 0 rg") == 1u32
+}

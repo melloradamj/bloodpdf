@@ -4461,6 +4461,8 @@ priv fn css_build_dom_index_selective_offset(
     by_tag: Map<str, u32>,
     offset_parent_id: u32,
     offset_base_idx: u32,
+    more_rows_parent: u32,
+    more_rows: u32,
     need_elem_idx: bool,
     need_elem_cnt: bool,
     need_prev_elem: bool,
@@ -4477,6 +4479,7 @@ priv fn css_build_dom_index_selective_offset(
     let td_tag_id: u16 = 0xFFFFu16
     let table_tag_id: u16 = 0xFFFFu16
     let th_tag_id: u16 = 0xFFFFu16
+    let tr_tag_id: u16 = 0xFFFFu16
     let has_table_pres_attr = false
     let is_pres_attr = Vec.with_capacity<bool>(pn)
     let tag_bucket = Vec.with_capacity<u32>(pn)
@@ -4490,6 +4493,7 @@ priv fn css_build_dom_index_selective_offset(
         else if s == "td" { td_tag_id = ti.to_u16() }
         else if s == "table" { table_tag_id = ti.to_u16() }
         else if s == "th" { th_tag_id = ti.to_u16() }
+        else if s == "tr" { tr_tag_id = ti.to_u16() }
         if s == "valign" || s == "cellpadding" || s == "border" {
             has_table_pres_attr = true
         }
@@ -4531,13 +4535,15 @@ priv fn css_build_dom_index_selective_offset(
                 continue
             }
             let base_off: u32 = if pid.to_u32() == offset_parent_id { offset_base_idx } else { 0u32 }
+            // a streamed <tbody>: the rows before this batch and the next row are <tr>s too
+            let more: u32 = if pid.to_u32() == more_rows_parent { more_rows } else { 0u32 }
             if need_elem_idx || need_elem_cnt || need_prev_elem {
                 let prev = DOM_NONE
                 for ei in 0..elem_children.len() {
                     let ecid = elem_children[ei]
                     let cidx = ecid.to_u64()
                     if need_elem_idx { elem_index[cidx] = base_off + ei.to_u32() + 1 }
-                    if need_elem_cnt { elem_count[cidx] = base_off + total }
+                    if need_elem_cnt { elem_count[cidx] = base_off + total + more }
                     if need_prev_elem { prev_elem[cidx] = prev }
                     prev = ecid
                 }
@@ -4581,6 +4587,15 @@ priv fn css_build_dom_index_selective_offset(
                         }
                     }
                 }
+                if base_off > 0u32 || more > 0u32 {
+                    for ei in 0..elem_children.len() {
+                        let cidx = elem_children[ei].to_u64()
+                        if tree.nodes[cidx].tag_id == tr_tag_id {
+                            type_index[cidx] = type_index[cidx] + base_off
+                            type_count[cidx] = type_count[cidx] + base_off + more
+                        }
+                    }
+                }
             }
         }
     }
@@ -4613,7 +4628,7 @@ priv fn css_build_dom_index_selective(
     need_prev_elem: bool,
     need_type: bool,
 ) -> CssDomIndex {
-    css_build_dom_index_selective_offset(tree, by_tag, DOM_NONE, 0u32, need_elem_idx, need_elem_cnt, need_prev_elem, need_type)
+    css_build_dom_index_selective_offset(tree, by_tag, DOM_NONE, 0u32, DOM_NONE, 0u32, need_elem_idx, need_elem_cnt, need_prev_elem, need_type)
 }
 
 priv fn css_build_dom_index(tree: DomTree) -> CssDomIndex {
@@ -9217,6 +9232,11 @@ pub struct CssStyleSession {
     // The registered fonts' "0" advances, for the `ch` unit (set by the engine before styling;
     // empty: `ch` is 0.5em, 0.6em in a monospace family)
     pub ch_faces: Vec<FontChFace>
+    // A streamed <tbody> whose rows continue past this batch, and how many rows follow (set by the
+    // engine before styling a batch; DOM_NONE: none): :last-child, :nth-last-child, :only-child,
+    // :last-of-type and :nth-last-of-type count those <tr>s too
+    pub more_rows_parent: u32 = 0xFFFF_FFFFu32
+    pub more_rows: u32 = 0
 }
 
 pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: f64) -> CssStyleSession {
@@ -9476,8 +9496,9 @@ priv fn css_session_walk_subtree(
 
 pub fn CssStyleSession.style_initial(mut s: CssStyleSession, tree: DomTree) {
     let n = tree.nodes.len()
-    let dom = css_build_dom_index_selective(
-        tree, s.index.by_tag, s.index.need_elem_idx, s.index.need_elem_cnt, s.index.need_prev_elem, s.index.need_type_idx
+    let dom = css_build_dom_index_selective_offset(
+        tree, s.index.by_tag, DOM_NONE, 0u32, s.more_rows_parent, s.more_rows,
+        s.index.need_elem_idx, s.index.need_elem_cnt, s.index.need_prev_elem, s.index.need_type_idx
     )
     s.node_style = Vec.filled(n, 0u32)
     let work: Vec<CssWalkItem> = [CssWalkItem { node_id: tree.root, parent_id: tree.root, depth: 0, cp_scope: DOM_NONE }]
@@ -9506,6 +9527,8 @@ priv fn css_prepare_session_batch(
         s.index.by_tag,
         container_id,
         base_elem_index,
+        s.more_rows_parent,
+        s.more_rows,
         s.index.need_elem_idx,
         s.index.need_elem_cnt,
         s.index.need_prev_elem,

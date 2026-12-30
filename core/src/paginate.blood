@@ -5738,6 +5738,74 @@ priv fn paint_background_image(
     cmds.push(DrawCommand.RestoreState)
 }
 
+// Whether a gradient background is drawn as tiles: a background-size, or a background-position
+// that is not 0 0 (with neither, the one tile is the whole box, drawn as before).
+priv fn gradient_background_is_tiled(style: ComputedStyle) -> bool {
+    let p = style.background_position
+    let zero_x = (p.x.kind == LengthKind.Pt || p.x.kind == LengthKind.Percent) && p.x.value == 0.0 && p.x.pct == 0.0
+    let zero_y = (p.y.kind == LengthKind.Pt || p.y.kind == LengthKind.Percent) && p.y.value == 0.0 && p.y.pct == 0.0
+    style.background_size.kind != BackgroundSizeKind.Auto || !zero_x || !zero_y
+}
+
+// The offset of a background-position component: a length, or a percentage of the free room
+// (area - tile), or both for calc() (CSS Backgrounds 3 §3.6).
+priv fn bg_position_offset(l: Length, room: f64) -> f64 {
+    match l.kind {
+        LengthKind.Pt => l.value
+        LengthKind.Percent => (l.pct / 100.0) * room
+        LengthKind.Calc => l.value + (l.pct / 100.0) * room
+        _ => 0.0
+    }
+}
+
+// The tiles of a gradient background layer (CSS Backgrounds 3 §3.6-3.9). A gradient has no
+// natural size or ratio: an auto size (or cover / contain) is the positioning area's, which is
+// the padding box (background-origin: padding-box); tiles repeat over the painting area `area`.
+priv fn gradient_background_tiles(style: ComputedStyle, border_box: Rect, border: EdgeValues, area: Rect) -> GradientTiles {
+    let pos_area = Rect {
+        x: border_box.x + border.left
+        y: border_box.y + border.top
+        w: std.f64.max(0.0, border_box.w - border.left - border.right)
+        h: std.f64.max(0.0, border_box.h - border.top - border.bottom)
+    }
+    let tw = pos_area.w
+    let th = pos_area.h
+    if style.background_size.kind == BackgroundSizeKind.Explicit {
+        if style.background_size.width.resolve_opt(pos_area.w) is .Some(v) {
+            tw = v
+        }
+        if style.background_size.height.resolve_opt(pos_area.h) is .Some(v) {
+            th = v
+        }
+    }
+    let empty = GradientTiles { x0: 0.0, y0: 0.0, w: 0.0, h: 0.0, nx: 0u32, ny: 0u32 }
+    if tw <= 0.01 || th <= 0.01 {
+        return empty
+    }
+    let ox = pos_area.x + bg_position_offset(style.background_position.x, pos_area.w - tw)
+    let oy = pos_area.y + bg_position_offset(style.background_position.y, pos_area.h - th)
+    let rep_x = style.background_repeat == BackgroundRepeat.Repeat || style.background_repeat == BackgroundRepeat.RepeatX
+    let rep_y = style.background_repeat == BackgroundRepeat.Repeat || style.background_repeat == BackgroundRepeat.RepeatY
+    let one: f64 = 1.0
+    let (x0, nx) = if rep_x {
+        let x0 = ox - std.f64.ceil((ox - area.x) / tw - 1.0e-9) * tw
+        (x0, std.f64.max(1.0, std.f64.ceil((area.x + area.w - x0) / tw - 1.0e-9)))
+    } else {
+        (ox, one)
+    }
+    let (y0, ny) = if rep_y {
+        let y0 = oy - std.f64.ceil((oy - area.y) / th - 1.0e-9) * th
+        (y0, std.f64.max(1.0, std.f64.ceil((area.y + area.h - y0) / th - 1.0e-9)))
+    } else {
+        (oy, one)
+    }
+    // A pathological tile size (a hair-thin tile over a page) is capped, not drawn a million times
+    if nx * ny > 20000.0 {
+        return empty
+    }
+    GradientTiles { x0, y0, w: tw, h: th, nx: nx.to_u32(), ny: ny.to_u32() }
+}
+
 priv fn expand_radii(r: CornerRadii, delta: f64) -> CornerRadii {
     let tl_y = if r.tl_y < 0.0f32 { r.tl } else { r.tl_y.to_f64() }
     let tr_y = if r.tr_y < 0.0f32 { r.tr } else { r.tr_y.to_f64() }
@@ -6430,26 +6498,46 @@ priv fn run_paint_stack(
                             color: style_pool.styles[sid].background_color
                         })
                     }
+                    let bg_tiled = gradient_background_is_tiled(style_pool.styles[sid])
+                    let bg_bdr = edge_pool.edges[b.edges_id.to_u64()].border
                     if style_pool.styles[sid].background_gradient is .Some(grad) {
-                        cmds.push(DrawCommand.FillLinearGradient {
-                            rect: bg_r
-                            radii: bg_rad
-                            gradient: grad.clone()
-                        })
+                        if bg_tiled && grad.stops.len() >= 2u64 {
+                            let tl = gradient_background_tiles(style_pool.styles[sid], paint_r, bg_bdr, bg_r)
+                            tl.linear = .Some(grad.clone())
+                            cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
+                        } else {
+                            cmds.push(DrawCommand.FillLinearGradient {
+                                rect: bg_r
+                                radii: bg_rad
+                                gradient: grad.clone()
+                            })
+                        }
                     }
                     if style_pool.styles[sid].background_radial_gradient is .Some(rgrad) {
-                        cmds.push(DrawCommand.FillRadialGradient {
-                            rect: bg_r
-                            radii: bg_rad
-                            gradient: rgrad.clone()
-                        })
+                        if bg_tiled && rgrad.stops.len() >= 2u64 {
+                            let tl = gradient_background_tiles(style_pool.styles[sid], paint_r, bg_bdr, bg_r)
+                            tl.radial = .Some(rgrad.clone())
+                            cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
+                        } else {
+                            cmds.push(DrawCommand.FillRadialGradient {
+                                rect: bg_r
+                                radii: bg_rad
+                                gradient: rgrad.clone()
+                            })
+                        }
                     }
                     if style_pool.styles[sid].background_conic_gradient is .Some(cgrad) {
-                        cmds.push(DrawCommand.FillConicGradient {
-                            rect: bg_r
-                            radii: bg_rad
-                            gradient: cgrad.clone()
-                        })
+                        if bg_tiled && cgrad.stops.len() >= 2u64 {
+                            let tl = gradient_background_tiles(style_pool.styles[sid], paint_r, bg_bdr, bg_r)
+                            tl.conic = .Some(cgrad.clone())
+                            cmds.push(DrawCommand.FillGradientTiles { clip: bg_r, radii: bg_rad, tiles: move tl })
+                        } else {
+                            cmds.push(DrawCommand.FillConicGradient {
+                                rect: bg_r
+                                radii: bg_rad
+                                gradient: cgrad.clone()
+                            })
+                        }
                     }
                     if has_extra {
                         if extras[b.extra_id.to_u64()].background_image_id is .Some(bg_img_id) {

@@ -8132,6 +8132,8 @@ priv fn emit_inline_text_run_shaped(
     // In an RTL line cut with an ellipsis, a run keeps its full advance even when its glyphs are cut,
     // so the runs after it (to its right) stay where they are
     let rtl_cut_adv: f64 = -1.0
+    // An LTR run cut by the ellipsis: its full advance, so the pen moves past the cut
+    let ltr_cut_adv: f64 = -1.0
     let r_idx: u32 = if ctx.do_ellipsis {
         let shaped = fonts.shape_run(
             run_font,
@@ -8173,8 +8175,20 @@ priv fn emit_inline_text_run_shaped(
                 shaped.x = shaped.x + dx
                 shaped.snap_y = do_snap
             }
+        } else if (text_x - ctx.band_l) >= ctx.avail_line_w - 0.01 && ctx.line_overflows {
+            // A run after the cut (after the run that took the ellipsis, or past the line's end)
+            // shows nothing: Blink hides everything after the ellipsis
+            ltr_cut_adv = shaped.width
+            truncated = true
+            shaped.text = ""
+            shaped.gids = []
+            shaped.kerns = []
+            shaped.y_offsets = []
+            shaped.width = 0.0
         } else if (text_x - ctx.band_l) + shaped.width > ctx.avail_line_w + 0.01 {
             let rem_w = std.f64.max(0.0, (ctx.band_l + ctx.avail_line_w) - text_x)
+            // the runs after it keep their places past the cut (and so are hidden)
+            ltr_cut_adv = shaped.width
             shaped = truncate_run_with_ellipsis(mut fonts, move shaped, rem_w, run_props.word_spacing)
             shaped.snap_y = do_snap
             truncated = true
@@ -8222,10 +8236,10 @@ priv fn emit_inline_text_run_shaped(
             box_asc, box_desc, geom.pad_t, geom.pad_b,
             span_w, shaped_w, r_idx, 1u16, ctx.max_width, mut line_children,
         )
-        run_start_x + span_w
+        run_start_x + span_w + std.f64.max(0.0, ltr_cut_adv - shaped_w)
     } else {
         line_run_indices.push(r_idx)
-        run_start_x + shaped_w
+        run_start_x + std.f64.max(shaped_w, ltr_cut_adv)
     }
 }
 

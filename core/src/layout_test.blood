@@ -6760,4 +6760,25 @@ test "layout vertical-align length and percentage shift their own run" {
     assert lt_approx(lt_run_with(lo, "low").y, base.y + 7.0, 0.01)
 }
 
+test "layout text-overflow ellipsis hides the runs after the one it cuts" {
+    // The first run overflows and takes the ellipsis; the bold run after it shows nothing (it
+    // used to be drawn after the ellipsis with an ellipsis of its own)
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica; font-size: 10pt; }
+      #d { width: 60pt; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    </style></head><body><div id="d">Annual description balance <b>bold</b> <i>more</i></div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let runs: Vec<TextRun> = []
+    lt_collect_runs(lt_must_id(lo, "d"), lo, mut runs)
+    let d = lt_must_id(lo, "d").rect
+    let shown: u64 = 0
+    for r in runs {
+        if r.text.is_empty() { continue }
+        shown = shown + 1u64
+        assert r.x + r.width <= d.x + d.w + 0.01
+    }
+    assert shown == 1u64
+}
 

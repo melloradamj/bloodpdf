@@ -593,7 +593,8 @@ test "text decoration color thickness and styles solid double dashed dotted wavy
         DrawCommand.DrawTextDecoration { x1, x2, color, width, style, .. } => {
             assert x1 == 10.0 && x2 == 50.0
             assert color == Color.rgb(220, 20, 60)
-            assert std.f64.abs(width - 2.5) < 0.001
+            // 2.5pt = 3.33px, which Blink rounds to 3px = 2.25pt
+            assert std.f64.abs(width - 2.25) < 0.001
             assert style == TextDecorationStyle.Wavy
         }
         _ => assert false
@@ -1018,17 +1019,57 @@ test "text-underline-offset puts the underline top below the baseline" {
     let m = std14_metrics(Standard14Font.Helvetica)
     let decs = build_text_decoration_commands(run, st, m)
     assert decs.len() == 1
-    // 15pt = 20px: thickness round(20 / 12) = 2px, centre = 50 + (2 + 1) * 0.75
+    // 15pt = 20px: thickness 20 / 10 = 2px; the baseline (66.67px) painted from 66px; top at
+    // 68px, centre 69px = 51.75pt
     if decs[0] is DrawCommand.DrawLine { y1, width, .. } {
         assert std.f64.abs(width - 1.5) < 0.001
-        assert std.f64.abs(y1 - 52.25) < 0.001
+        assert std.f64.abs(y1 - 51.75) < 0.001
     } else { assert false }
     // 2.5px rounds to 3px
     st.text_underline_offset = underline_offset_from_pt(1.875)
     let d2 = build_text_decoration_commands(run, st, m)
-    if d2[0] is DrawCommand.DrawLine { y1, .. } { assert std.f64.abs(y1 - 53.0) < 0.001 } else { assert false }
-    // auto keeps the font's position
+    if d2[0] is DrawCommand.DrawLine { y1, .. } { assert std.f64.abs(y1 - 52.5) < 0.001 } else { assert false }
+    // auto: a 1px gap (half the thickness) below the baseline, top at 67px, centre 68px = 51pt
     st.text_underline_offset = UNDERLINE_OFFSET_AUTO
     let d3 = build_text_decoration_commands(run, st, m)
-    if d3[0] is DrawCommand.DrawLine { y1, .. } { assert std.f64.abs(y1 - 52.25) > 0.1 } else { assert false }
+    if d3[0] is DrawCommand.DrawLine { y1, .. } { assert std.f64.abs(y1 - 51.0) < 0.001 } else { assert false }
+}
+
+test "text decoration lines sit where Blink puts them, not at the font's underline position" {
+    // Helvetica 15pt = 20px: ascent 718/1000 -> 14px; thickness 20 / 10 = 2px; baseline at
+    // 100pt = 133.33px, painted from 133px. Underline: 1px gap (half the thickness), top at
+    // 134px, centre 135px = 101.25pt (the font's -100 underline position would give 101.5pt).
+    // Line-through: 14 * 2/3 - 1 = 8.33 -> 8px under the text top (119px), centre 128px = 96pt.
+    // Overline: right above the text top, centre 118px = 88.5pt.
+    let m = std14_metrics(Standard14Font.Helvetica)
+    let st = ComputedStyle.default()
+    st.text_underline = true
+    st.text_line_through = true
+    st.text_overline = true
+    let run = TextRun {
+        x: 10.0, y: 100.0, font_id: 0, font_size: 15.0, color: Color.black(),
+        text: "Deco", gids: [], letter_spacing: 0.0, word_spacing: 0.0, width: 40.0
+    }
+    let cmds = build_text_decoration_commands(run, st, m)
+    assert cmds.len() == 3
+    let ys: Vec<f64> = []
+    let ws: Vec<f64> = []
+    for c in cmds {
+        match c {
+            DrawCommand.DrawLine { y1, width, .. } => { ys.push(y1); ws.push(width) }
+            _ => assert false
+        }
+    }
+    assert std.f64.abs(ys[0] - 101.25) < 0.001
+    assert std.f64.abs(ys[1] - 96.0) < 0.001
+    assert std.f64.abs(ys[2] - 88.5) < 0.001
+    assert std.f64.abs(ws[0] - 1.5) < 0.001
+    // 18px text: a 1.8px line paints 1px (DrawLineForText paints whole px)
+    run.font_size = 13.5
+    st.text_line_through = false
+    st.text_overline = false
+    match build_text_decoration_commands(run, st, m)[0] {
+        DrawCommand.DrawLine { width, .. } => assert std.f64.abs(width - 0.75) < 0.001
+        _ => assert false
+    }
 }

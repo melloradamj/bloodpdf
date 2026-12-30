@@ -7899,6 +7899,34 @@ priv fn css_collect_svg_props(
     style.svg_props = out
 }
 
+// Text decorations propagate from the box that declares them to the text of all its in-flow
+// descendants (CSS Text Decoration 3 §2.1): block, flex, grid and table children, inline boxes, and
+// ::before / ::after, but not floats, absolutely positioned boxes or atomic inlines (inline-block,
+// inline-flex, inline-grid, inline-table), which only draw their own. A descendant cannot remove
+// them. Chrome draws a propagated line in the colour, style and thickness of the box that declared
+// it: those carry over too, unless the descendant declares lines of its own (one colour per style
+// here: its own wins).
+priv fn css_propagate_decorations(mut style: ComputedStyle, parent: ComputedStyle) {
+    if !parent.text_underline && !parent.text_line_through && !parent.text_overline {
+        return
+    }
+    if style.float != FloatKind.None || style.position == Position.Absolute || style.position == Position.Fixed
+        || style.display == Display.InlineBlock || style.display == Display.InlineFlex
+        || style.display == Display.InlineGrid || style.display == Display.InlineTable
+    {
+        return
+    }
+    let own = style.text_underline || style.text_line_through || style.text_overline
+    if !own {
+        style.text_decoration_color = .Some(parent.text_decoration_color ?? parent.color)
+        style.text_decoration_style = parent.text_decoration_style
+        style.text_decoration_thickness = parent.text_decoration_thickness
+    }
+    style.text_underline = style.text_underline || parent.text_underline
+    style.text_line_through = style.text_line_through || parent.text_line_through
+    style.text_overline = style.text_overline || parent.text_overline
+}
+
 // Style of an anonymous box (CSS 2.1 §17.2.1, CSS Display 3 §2.2, CSS Grid 1 §6.1) generated
 // inside `parent`: inherited properties come from the parent, all others take their initial
 // value. Text decorations are carried over too: in Chrome they propagate from the box that
@@ -9189,6 +9217,9 @@ priv fn css_compute_single_element(
         computed.margin_top_quirk = css_margin_top_from_ua(matched_main.view_of())
     }
     css_apply_legacy_block_align(mut computed, parent_style)
+    if !node.is_svg {
+        css_propagate_decorations(mut computed, parent_style)
+    }
     // Chromium StyleAdjuster: tables never take the -webkit-* text-align values (<center>,
     // align=center around a table), they reset to start.
     if computed.text_align_legacy && !node.is_svg && node.tag_id == dom.table_tag_id {
@@ -9211,6 +9242,7 @@ priv fn css_compute_single_element(
     if !matched_before.is_empty() {
         let pb = css_inherit_from(computed)
         css_apply_pseudo_matched_list(mut pb, computed, mut matched_before, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
+        css_propagate_decorations(mut pb, computed)
         if pb.has_content {
             let b_sid = pool.intern(move pb)
             before_styles.insert(node_id, b_sid)
@@ -9219,6 +9251,7 @@ priv fn css_compute_single_element(
     if !matched_after.is_empty() {
         let pa = css_inherit_from(computed)
         css_apply_pseudo_matched_list(mut pa, computed, mut matched_after, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt, ch_faces)
+        css_propagate_decorations(mut pa, computed)
         if pa.has_content {
             let a_sid = pool.intern(move pa)
             after_styles.insert(node_id, a_sid)

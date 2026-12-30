@@ -6664,3 +6664,17 @@ test "form controls: flexed and stretched controls fill the box their container 
     let g = lt_must_id(lo, "g")
     assert lt_approx(g.rect.w, 200.0, 0.01) && lt_approx(g.rect.h, 40.0, 0.01)
 }
+
+// The empty <p> a stray </p> makes keeps its margins: they collapse to one 1em gap before the
+// next block, as in Chrome (the paragraph was closed by the <div> inside it).
+test "html stray end p: the empty paragraph's margin separates the next block" {
+    let html = """
+    <html><head><style>body { margin: 0; font-size: 16px; line-height: 20px } div { height: 10px }</style></head><body>
+      <p>before <div></div> after</p><div id="n"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    // p: 16px margin, 20px line, 16px margin; div 10px; " after" 20px; empty p 16px; then #n
+    let y = lt_must_id(lo, "n").rect.y
+    assert lt_approx(y, (16.0 + 20.0 + 16.0 + 10.0 + 20.0 + 16.0) * 0.75, 0.01)
+}

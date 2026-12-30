@@ -967,3 +967,33 @@ test "html parser: a foreignObject's content is HTML, scoped by it" {
     assert rect_id != DOM_NONE && dom.nodes[rect_id.to_u64()].is_svg
     assert dom.node_tag(dom.nodes[rect_id.to_u64()].parent) == "svg"
 }
+
+test "html parser: a stray </p> makes an empty p, as in HTML and Chrome" {
+    // The <div> closes the paragraph, so its </p> has no <p> open: HTML inserts an empty one
+    let dom = parse_html("<body><p>before <div>x</div> after</p><span>y</span><table><tr><td>c</p></td></tr></table></body>")
+    let ps: Vec<u32> = []
+    for i in 0..dom.nodes.len() {
+        if dom.nodes[i].kind == NodeKind.Element && dom.node_tag(i.to_u32()) == "p" {
+            ps.push(i.to_u32())
+        }
+    }
+    assert ps.len() == 3u64
+    let body = dom.nodes[ps[0].to_u64()].parent
+    assert dom.node_tag(body) == "body"
+    assert dom.nodes[ps[1].to_u64()].parent == body
+    assert dom.nodes[ps[1].to_u64()].first_child == DOM_NONE
+    // after the text " after", before the <span>
+    let nx = dom.nodes[ps[1].to_u64()].next_sibling
+    assert nx != DOM_NONE && dom.node_tag(nx) == "span"
+    // In a cell the scope ends at the <td>: the empty <p> goes in the cell
+    assert dom.node_tag(dom.nodes[ps[2].to_u64()].parent) == "td"
+    // A </p> that closes an open <p> adds nothing
+    let dom2 = parse_html("<body><p>a</p><p>b<b>c</p></body>")
+    let n2: u64 = 0
+    for i in 0..dom2.nodes.len() {
+        if dom2.nodes[i].kind == NodeKind.Element && dom2.node_tag(i.to_u32()) == "p" {
+            n2 = n2 + 1u64
+        }
+    }
+    assert n2 == 2u64
+}

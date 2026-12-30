@@ -18,6 +18,8 @@ namespace bloodpdf
 // ============================================================================
 
 pub const BOX_FLAG_LAZY_TABLE: u8 = 1u8
+// The TextLine where a -webkit-line-clamp stopped
+priv const BOX_FLAG_CLAMP_LINE: u8 = 2u8
 
 pub struct LazyTableSection {
     rows: Vec<TableRowInfo>
@@ -187,6 +189,15 @@ priv struct LayoutState {
     // that child's node and the style of the block with the ::first-line
     fl_target: u32 = 0xFFFF_FFFFu32
     fl_origin_sid: u32 = 0
+    // -webkit-line-clamp: the box whose lines count (DOM_NONE: none) and the lines still to come
+    // before the clamp (0: none); while one inline formatting context lays out its lines, the
+    // lines it may still lay out before the clamp, and whether content follows it in the box
+    clamp_root: u32 = 0xFFFF_FFFFu32
+    clamp_left: u32 = 0
+    clamp_budget: u32 = 0
+    clamp_more_after: bool = false
+    // The clamp state around each line clamp box being laid out: (its node, clamp_root, clamp_left)
+    clamp_saved: Vec<(u32, u32, u32)> = []
     // Ids of the document's SVG elements, for an <svg> that uses another one's (svg.blood)
     svg_doc_ids: SvgDocIds = SvgDocIds.new()
     // The natural sizes of the SVG pictures CSS url()s name, by image-cache key
@@ -2099,11 +2110,15 @@ priv fn measure_node_intrinsic(
     // Inline <svg>
     if is_svg_tag(tag, node.is_svg) {
         let sz = svg_intrinsic_size(state.dom, node_id)
-        // width="0" is no width; no size and no viewBox: the 300 x 150 default
+        // width="0" is no width; no size and no viewBox: the 300 x 150 default; only a ratio
+        // (a viewBox): no natural width, so it adds nothing (Chrome: it fills what it is given,
+        // 0 in a shrink-to-fit box), unless a CSS height gives it one
         let w = if sz.has_width || (sz.has_height && sz.has_viewbox) {
             sz.width
         } else if !sz.has_viewbox && sz.width_frac <= 0.0 {
             225.0
+        } else if sz.width_frac <= 0.0 {
+            if s.height.kind == LengthKind.Pt && sz.aspect_ratio > 0.0 { to_content_h(s, s.height.value, pad, border) * sz.aspect_ratio } else { 0.0 }
         } else {
             100.0
         }
@@ -4673,6 +4688,12 @@ priv fn truncate_run_end_keep(
     if ell_w >= max_w {
         return fonts.shape_run(run.font_id, ell, run.font_size, run.color, run.x, run.y, run.letter_spacing, 0.0)
     }
+    // Blink (NGLineTruncator) takes the ellipsis width rounded up to a LayoutUnit (1/64 px) and
+    // keeps the characters that end within the rest, measured as shaped in the whole text (a
+    // character's advance has its kerning with the next one): text that fits with the ellipsis
+    // only within those hundredths loses its last character (or space)
+    let lu: f64 = 0.75 / 64.0
+    let text_max = max_w - std.f64.ceil(ell_w / lu - 0.000001) * lu + 0.0001
     let cps = decode_utf8_codepoints(run.text)
     let keep: Vec<u32> = []
     let cur_w = 0.0
@@ -4683,7 +4704,8 @@ priv fn truncate_run_end_keep(
         let cw = fonts.measure_codepoint(run.font_id, cp, run.font_size) + run.letter_spacing
             + (if font_is_word_separator_cp(cp) { word_spacing } else { 0.0 })
             + (if prev_cp != 0u32 { fonts.measure_pair_adjust(run.font_id, prev_cp, cp, run.font_size, allow_liga) } else { 0.0 })
-        if cur_w + cw + ell_w > max_w + 0.01 {
+        let next_kern = if i + 1u64 < cps.len() { fonts.measure_pair_adjust(run.font_id, cp, cps[i + 1u64], run.font_size, allow_liga) } else { 0.0 }
+        if cur_w + cw + next_kern > text_max {
             break
         }
         keep.push(cp)
@@ -5051,7 +5073,6 @@ priv fn layout_inline_atoms_floats_ex(
     let bs_overflow_wrap = block_style.overflow_wrap_break
     let bs_text_overflow = block_style.text_overflow
     let bs_overflow = block_style.overflow
-    let bs_white_space = block_style.white_space
     let bs_direction = block_style.direction
     let bs_dir_auto = block_style.dir_auto || block_style.unicode_bidi == UnicodeBidi.Plaintext
     let bs_bidi_override = block_style.unicode_bidi == UnicodeBidi.BidiOverride
@@ -5227,20 +5248,11 @@ priv fn layout_inline_atoms_floats_ex(
                             && nt.byte(2u64) == 0xA0u8
                         !cur_starts_wj && !text.is_empty() && text.byte(text.len() - 1u64) == 45u8
                     }
-                    InlineAtomKind.AtomicBox { .. } => {
-                        match a.kind {
-                            InlineAtomKind.Word { text } => {
-                                if text.is_empty() {
-                                    true
-                                } else {
-                                    let b0 = text.byte(0u64)
-                                    // Don't break before closing punctuation like `.`, `,`, `;`, `:`, `!`, `?`, `)`, `]`
-                                    b0 != 46u8 && b0 != 44u8 && b0 != 59u8 && b0 != 58u8 && b0 != 33u8 && b0 != 63u8 && b0 != 41u8 && b0 != 93u8
-                                }
-                            }
-                            _ => true
-                        }
-                    }
+                    // CSS Text 3 §5.1 (web compatibility): a soft wrap opportunity before and after
+                    // each atomic inline (image, inline-block, inline-flex, inline-table), even next
+                    // to a character that would suppress it. Chrome breaks there before closing
+                    // punctuation, U+00A0 and U+2060 alike.
+                    InlineAtomKind.AtomicBox { .. } => true
                     InlineAtomKind.HardBreak => true
                     // an inline box boundary is no break opportunity
                     InlineAtomKind.Strut { .. } => false
@@ -5248,7 +5260,8 @@ priv fn layout_inline_atoms_floats_ex(
                 // white-space: break-spaces gives a break opportunity after each space, not before
                 // one: a space that does not fit takes the word before it to the next line
                 let cur_is_space = (a.kind is InlineAtomKind.Space { .. }) && a.props.white_space != WhiteSpace.BreakSpaces
-                prev_is_break_after || cur_is_space
+                let cur_is_atomic = a.kind is InlineAtomKind.AtomicBox { .. }
+                prev_is_break_after || cur_is_space || cur_is_atomic
             }
 
             let can_wrap_here = allow_wrap
@@ -5465,9 +5478,10 @@ priv fn layout_inline_atoms_floats_ex(
     let line_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(line_ranges.len())
     let cur_y = start_y
     let total_lines = line_ranges.len()
+    // Any line that overflows gets the ellipsis, whatever the white-space (pre, or a long word
+    // in wrapping text), as in Chrome
     let do_ellipsis = bs_text_overflow == TextOverflow.Ellipsis
         && bs_overflow != Overflow.Visible
-        && bs_white_space == WhiteSpace.Nowrap
     let is_rtl = if bs_dir_auto {
         let auto_cps: Vec<u32> = []
         for ai in 0..atoms.len() {
@@ -5544,6 +5558,10 @@ priv fn layout_inline_atoms_floats_ex(
         }
     }
 
+    // -webkit-line-clamp: the lines this content may still lay out before the clamp
+    let clamp_budget = state.clamp_budget
+    let clamp_more = state.clamp_more_after
+    state.clamp_budget = 0u32
     for li in 0..total_lines {
         let (ls, le, hard_brk, band_l, band_w, target_y, hard_brk_lh) = line_ranges[li]
         if target_y > cur_y {
@@ -5551,6 +5569,16 @@ priv fn layout_inline_atoms_floats_ex(
         }
         let is_last_line = (li + 1u64 == total_lines) || hard_brk
         let indent = if li == 0u64 { resolved_indent } else { 0.0 }
+        let clamp_line = false
+        if clamp_budget > 0u32 {
+            clamp_budget = clamp_budget - 1u32
+            if clamp_budget == 0u32 {
+                clamp_line = true
+                if li + 1u64 < total_lines || clamp_more {
+                    clamp_line_add_ellipsis(mut atoms, mut fonts, ls, le, std.f64.max(0.0, band_w - indent))
+                }
+            }
+        }
         let (strut_top, strut_bot, block_lh) = if li == 0u64 && has_fl {
             (fl_ascent + fl_asc_lead, fl_descent + fl_desc_lead, fl_lh)
         } else {
@@ -5945,9 +5973,13 @@ priv fn layout_inline_atoms_floats_ex(
             state.edges,
             mut state.extras,
         )
+        if clamp_line {
+            tl_box.flags = BOX_FLAG_CLAMP_LINE
+        }
         line_boxes.push(move tl_box)
         cur_y = cur_y + line_h
     }
+    state.clamp_budget = clamp_budget
 
     (move line_boxes, cur_y - start_y)
 }
@@ -6768,7 +6800,10 @@ priv fn layout_atomic_inline(
     } else {
         let iw = measure_node_intrinsic(state, fonts, node_id, 0u32)
         let h_margin = std.f64.max(0.0, margin.left) + std.f64.max(0.0, margin.right)
-        let border_box_nat = std.f64.max(0.0, std.f64.max(iw.min_w, iw.max_w) - h_margin) + 0.05
+        // (+0.05: rounding slack for text; none for empty content, where a picture with only a
+        // ratio would fill it)
+        let nat_inner = std.f64.max(iw.min_w, iw.max_w) - h_margin
+        let border_box_nat = std.f64.max(0.0, nat_inner) + (if nat_inner > pad.left + pad.right + border.left + border.right + 0.001 { 0.05 } else { 0.0 })
         let max_avail = std.f64.max(1.0, avail_w - h_margin)
         let fit_box = std.f64.min(border_box_nat, max_avail)
         let cw = clamp_content_width(
@@ -7309,7 +7344,9 @@ priv fn layout_float_box(
     } else {
         let iw = measure_node_intrinsic(state, fonts, cid, 0u32)
         let hm = std.f64.max(0.0, fl_margin.left) + std.f64.max(0.0, fl_margin.right)
-        std.f64.min(std.f64.max(0.0, iw.max_w - hm) + 0.05, std.f64.max(1.0, flow_w - hm))
+        let fl_chrome = fl_pad.left + fl_pad.right + fl_border.left + fl_border.right
+        let slack = if iw.max_w - hm > fl_chrome + 0.001 { 0.05 } else { 0.0 }
+        std.f64.min(std.f64.max(0.0, iw.max_w - hm) + slack, std.f64.max(1.0, flow_w - hm))
     }
     layout_element(mut state, mut fonts, cid, flow_w, child_avail_h, href, .Some(fl_w))
 }
@@ -8860,6 +8897,9 @@ priv fn compute_block_setup(
         && tag != "summary"
         && tag != "details"
         && tag != "fieldset"
+        // a line clamp counts the lines (flush_block_frame_inline)
+        && s.line_clamp == 0u32
+        && state.clamp_left == 0u32
 
     let has_def_h = s.height.resolve_opt(avail_h).is_some() || (s.min_height.resolve(avail_h) > 0.0)
     let establishes_bfc = non_body_bfc || tag == "body"
@@ -9604,6 +9644,10 @@ priv struct BlockFrame {
     float_boxes: u64
     // Floats met after inline content still in pending_inline
     inline_floats: Vec<InlineFloat> = []
+    // prev_margin_bottom holds the margins of a self-collapsing child with clearance (and of
+    // self-collapsing siblings after it): they do not collapse with the parent's bottom margin
+    // (CSS 2.1 §8.3.1)
+    clear_strut: bool = false
 }
 
 // Whether the blocks from the root's frame (frames[0]) down to `cur` may hold a table whose
@@ -9720,7 +9764,7 @@ priv fn finish_block_child(
         && f.children_boxes[last_idx].run_len == 0u16
         && cs_disp == Display.Block
         && cs.overflow == Overflow.Visible
-        && cs.height.is_auto()
+        && (cs.height.is_auto() || (cs.height.kind == LengthKind.Pt && cs.height.value == 0.0))
         && cs.min_height.resolve(f.setup.child_avail_h) <= 0.0
 
     // CSS 2.1 §9.5.2: clearance is introduced only when the block's
@@ -9728,24 +9772,46 @@ priv fn finish_block_child(
     // is above the floats' bottom; the border edge then sits exactly at the
     // floats' bottom, and the top margin no longer collapses with the
     // previous sibling's bottom margin or the parent's top margin.
+    // A self-collapsing child's hypothetical top border edge is where it would be with a
+    // non-zero bottom border (§8.3.1): after its top margin only.
     let hyp_mt = if child_is_self_collapsing { collapse_margins(mt, mb) } else { mt }
     let hyp_adv = if f.has_prev_block {
-        collapse_margins(f.prev_margin_bottom, hyp_mt)
+        collapse_margins(f.prev_margin_bottom, mt)
     } else if prevent_top_collapse {
-        hyp_mt
+        mt
     } else {
         0.0
     }
     let has_clearance = clear_y > f.cursor_y + hyp_adv + 0.001
-    if has_clearance {
+    // Blink also takes a self-collapsing child as cleared when the floats it clears reach below
+    // the parent's content top plus the margins before it, as if the earlier in-flow content took
+    // no space (probed: float, <p> with a bottom margin, then `<div style="clear:both">`: the
+    // next block's top margin no longer collapses with the <p>'s).
+    let self_cleared = child_is_self_collapsing
+        && !has_clearance
+        && clear_y > NO_CLEARANCE
+        && (f.has_prev_block || prevent_top_collapse)
+        && clear_y >= f.setup.content_y + hyp_adv - 0.01
+    if has_clearance || self_cleared {
+        let top_y = std.f64.max(clear_y, f.cursor_y + hyp_adv)
         let child_x = f.setup.content_x + float_extra_x + ml
         let dx = child_x - f.children_boxes[last_idx].rect.x
-        let dy = clear_y - f.children_boxes[last_idx].rect.y
+        let dy = top_y - f.children_boxes[last_idx].rect.y
         shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
         apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, f.setup.child_avail_h)
-        f.cursor_y = clear_y + f.children_boxes[last_idx].rect.h
         f.has_prev_block = true
-        f.prev_margin_bottom = if child_is_self_collapsing { hyp_mt } else { mb }
+        if child_is_self_collapsing {
+            // As Blink: the content after it starts from the child's top margin edge, with the
+            // child's margins (collapsed through) still to come, so a top margin no larger than
+            // the next sibling's adds nothing below the floats.
+            f.cursor_y = top_y - mt
+            f.prev_margin_bottom = hyp_mt
+            f.clear_strut = true
+        } else {
+            f.cursor_y = top_y + f.children_boxes[last_idx].rect.h
+            f.prev_margin_bottom = mb
+            f.clear_strut = false
+        }
     } else if child_is_self_collapsing {
         let self_m = collapse_margins(mt, mb)
         let child_x = f.setup.content_x + float_extra_x + ml
@@ -9788,6 +9854,7 @@ priv fn finish_block_child(
         f.cursor_y = f.cursor_y + f.children_boxes[last_idx].rect.h
         f.has_prev_block = true
         f.prev_margin_bottom = mb
+        f.clear_strut = false
     }
 }
 
@@ -9945,6 +10012,172 @@ priv fn push_block_frame_or_leaf(
         escaped_floats: []
         float_boxes: 0u64
     })
+    let clamp_n = state.styled.pool.styles[sid.to_u64()].line_clamp
+    if clamp_n > 0u32 {
+        state.clamp_saved.push((node_id, state.clamp_root, state.clamp_left))
+        state.clamp_root = node_id
+        state.clamp_left = clamp_n
+    }
+}
+
+// Whether a block's lines count toward the line clamp of state.clamp_root: the block is that box
+// or sits in it through blocks in normal flow (not floats, positioned boxes or other formatting
+// contexts, whose lines Chrome does not count).
+priv fn clamp_counts_lines(state: LayoutState, node_id: u32) -> bool {
+    let n = node_id
+    let guard: u32 = 0u32
+    while guard < 256u32 {
+        guard = guard + 1u32
+        if n == state.clamp_root {
+            return true
+        }
+        let s = state.styled.pool.styles[state.styled.node_style_id(n).to_u64()]
+        if (s.display != Display.Block && s.display != Display.ListItem) || s.float != FloatKind.None
+            || s.position == Position.Absolute || s.position == Position.Fixed || s.overflow != Overflow.Visible
+        {
+            return false
+        }
+        let .Some(p) = state.dom.node_parent(n) else { return false }
+        n = p
+    }
+    false
+}
+
+// Whether the line clamp box has content after `from` (a node and its next siblings) or after the
+// ancestors of `node_id` below the clamp box: the clamped line then ends with an ellipsis.
+priv fn clamp_content_follows(state: LayoutState, from: u32, node_id: u32) -> bool {
+    if clamp_sibling_has_content(state, from) {
+        return true
+    }
+    let n = node_id
+    let guard: u32 = 0u32
+    while n != state.clamp_root && guard < 256u32 {
+        guard = guard + 1u32
+        if clamp_sibling_has_content(state, state.dom.next_sibling(n)) {
+            return true
+        }
+        let .Some(p) = state.dom.node_parent(n) else { return false }
+        n = p
+    }
+    false
+}
+
+priv fn clamp_sibling_has_content(state: LayoutState, from: u32) -> bool {
+    let c = from
+    while c != DOM_NONE {
+        let nk = state.dom.nodes[c.to_u64()].kind
+        if nk == NodeKind.Text {
+            if !is_ascii_whitespace_only(state.dom.node_text(c)) {
+                return true
+            }
+        } else if nk == NodeKind.Element && !is_skipped_tag(state.dom.node_tag(c)) {
+            let s = state.styled.pool.styles[state.styled.node_style_id(c).to_u64()]
+            if s.display != Display.None && s.position != Position.Absolute && s.position != Position.Fixed && s.float == FloatKind.None {
+                return true
+            }
+        }
+        c = state.dom.next_sibling(c)
+    }
+    false
+}
+
+// The bottom of the line where a line clamp stopped (BOX_FLAG_CLAMP_LINE) among the boxes of a
+// clamped block, if any: in its lines and in the blocks in normal flow inside it.
+priv fn clamp_line_bottom(boxes: [LayoutBox]) -> Option<f64> {
+    for b in boxes {
+        if b.kind == BoxKind.TextLine {
+            if b.flags == BOX_FLAG_CLAMP_LINE {
+                return .Some(b.rect.y + b.rect.h)
+            }
+        } else if b.kind == BoxKind.Block || b.kind == BoxKind.Anonymous {
+            if clamp_line_bottom(b.children.view_of()) is .Some(y) {
+                return .Some(y)
+            }
+        }
+    }
+    .None
+}
+
+// -webkit-line-clamp: the clamped line ends with an ellipsis, as in Chrome: it is added after
+// the line's last word, cutting characters off its end until the line and the ellipsis fit.
+priv fn clamp_line_add_ellipsis(mut atoms: Vec<InlineAtom>, mut fonts: FontRegistry, ls: u64, le: u64, avail_w: f64) -> () {
+    let j = le
+    let found = false
+    while j > ls {
+        j = j - 1u64
+        if atoms[j].kind is InlineAtomKind.Word { text } {
+            if !text.is_empty() {
+                found = true
+                break
+            }
+        }
+    }
+    if !found {
+        return
+    }
+    let line_w = 0.0
+    for k in ls..le {
+        let a = atoms[k]
+        if a.kind is InlineAtomKind.SoftBreak { continue }
+        let pad_h = if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 }
+        line_w = line_w + a.width + pad_h + a.span_margin_left + a.span_margin_right
+    }
+    let fid = atoms[j].font_id
+    let fs = atoms[j].props.font_size
+    let lsp = atoms[j].props.letter_spacing
+    let ell = ellipsis_text(fonts, fid)
+    let ell_w = fonts.measure_text(fid, ell, fs, lsp)
+    // as truncate_run_end_keep: the ellipsis width rounded up to a LayoutUnit (1/64 px)
+    let lu: f64 = 0.75 / 64.0
+    let ell_fit = std.f64.ceil(ell_w / lu - 0.000001) * lu
+    let k = j
+    let guard: u32 = 0u32
+    while line_w + ell_fit > avail_w + 0.0001 && guard < 4096u32 {
+        guard = guard + 1u32
+        let cut = match atoms[k].kind {
+            InlineAtomKind.Word { text } => {
+                if text.is_empty() {
+                    0u8
+                } else {
+                    // drop the last character
+                    let cps = decode_utf8_codepoints(text)
+                    cps.truncate(cps.len() - 1u64)
+                    let t2 = encode_utf8_codepoints(cps)
+                    let w2 = if t2.is_empty() { 0.0 } else { fonts.measure_text(atoms[k].font_id, t2, atoms[k].props.font_size, atoms[k].props.letter_spacing) }
+                    line_w = line_w - atoms[k].width + w2
+                    atoms[k].width = w2
+                    atoms[k].kind = InlineAtomKind.Word { text: t2 }
+                    1u8
+                }
+            }
+            InlineAtomKind.Space { .. } => {
+                line_w = line_w - atoms[k].width
+                atoms[k].width = 0.0
+                atoms[k].kind = InlineAtomKind.Space { text: "", collapsible: true }
+                0u8
+            }
+            InlineAtomKind.SoftBreak | InlineAtomKind.Strut { .. } => 0u8
+            _ => 2u8
+        }
+        if cut == 2u8 {
+            break
+        }
+        if cut == 0u8 {
+            if k == ls { break }
+            k = k - 1u64
+        }
+    }
+    // the ellipsis goes on the last word left (in its font), or on the first word of the line
+    let t = k
+    while t > ls && !(atoms[t].kind is InlineAtomKind.Word { .. }) {
+        t = t - 1u64
+    }
+    if atoms[t].kind is InlineAtomKind.Word { text } {
+        let nt = text.clone()
+        nt.push(ell)
+        atoms[t].width = atoms[t].width + ell_w
+        atoms[t].kind = InlineAtomKind.Word { text: nt }
+    }
 }
 
 priv fn prepare_block_child_floats(
@@ -10085,6 +10318,7 @@ priv fn flush_block_frame_inline(
     mut frame: BlockFrame,
     f_sid: u32,
     apply_prev_mb: bool,
+    at_end: bool,
 ) -> () {
     if frame.pending_inline.is_empty() {
         place_leftover_inline_floats(mut state, mut frame)
@@ -10099,6 +10333,7 @@ priv fn flush_block_frame_inline(
         frame.cursor_y = frame.cursor_y + frame.prev_margin_bottom
         frame.has_prev_block = false
         frame.prev_margin_bottom = 0.0
+        frame.clear_strut = false
     }
     let flush_atoms = std.mem.take(mut frame.pending_inline)
     let in_floats = std.mem.take(mut frame.inline_floats)
@@ -10128,10 +10363,19 @@ priv fn flush_block_frame_inline(
     } else {
         fl_sid = STYLE_NONE
     }
+    let clamp_on = state.clamp_left > 0u32 && clamp_counts_lines(state, frame.node_id)
+    if clamp_on {
+        state.clamp_budget = state.clamp_left
+        state.clamp_more_after = !at_end || clamp_content_follows(state, frame.next_cid, frame.node_id)
+    }
     let (lines, lh) = layout_inline_atoms_floats_ex(
         mut state, mut fonts, move flush_atoms, frame.setup.content_x, frame.cursor_y, frame.setup.flow_w,
         f_sid, frame.active_floats.view_of(), mut in_floats, fl_sid, move fl_base,
     )
+    if clamp_on {
+        state.clamp_left = state.clamp_budget
+        state.clamp_budget = 0u32
+    }
     // Floats paint before the line boxes' inline content (CSS 2.1 Appendix E)
     for f in move in_floats {
         if f.placed {
@@ -10259,11 +10503,18 @@ priv const NO_CLEARANCE: f64 = -1.0e18
 // The clearfix pattern `::after { content: ""; display: table; clear: both }`:
 // a block-level ::after with `clear` moves below the floats before it, so
 // the parent's height takes them in (CSS 2.1 §9.5.2).
+// An empty `display: table` (or flex, grid, flow-root) ::after is a zero-height box that is
+// never self-collapsing, so the margin before it stays inside the parent; an empty
+// `display: block` one is self-collapsing, cleared as finish_block_child does it.
 priv fn apply_after_pseudo_clearance(mut state: LayoutState, mut fonts: FontRegistry, mut frame: BlockFrame, f_sid: u32) -> () {
     let .Some(ps_sid) = get_after_style_id(state.styled, frame.node_id) else { return }
     let ps = state.styled.pool.styles[ps_sid.to_u64()]
+    let separates = ps.display == Display.Table
+        || ps.display == Display.Flex
+        || ps.display == Display.Grid
+        || ps.display == Display.FlowRoot
     if !ps.has_content
-        || ps.clear == ClearKind.None
+        || (ps.clear == ClearKind.None && !separates)
         || ps.display == Display.None
         || is_inline_level_display(ps.display)
         || ps.float != FloatKind.None
@@ -10273,13 +10524,16 @@ priv fn apply_after_pseudo_clearance(mut state: LayoutState, mut fonts: FontRegi
         return
     }
     let clear_kind = ps.clear
-    flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
+    flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true, true)
     let clear_y = block_clear_y(frame, clear_kind)
-    let hyp_y = if frame.has_prev_block { frame.cursor_y + frame.prev_margin_bottom } else { frame.cursor_y }
-    if clear_y > hyp_y + 0.001 {
-        frame.cursor_y = clear_y
+    let prev_m = if frame.has_prev_block { frame.prev_margin_bottom } else { 0.0 }
+    let hyp_y = frame.cursor_y + prev_m
+    let self_cleared = frame.has_prev_block && clear_y > NO_CLEARANCE && clear_y >= frame.setup.content_y + prev_m - 0.01
+    if clear_y > hyp_y + 0.001 || ((separates || self_cleared) && frame.has_prev_block) {
+        frame.cursor_y = std.f64.max(clear_y, hyp_y)
         frame.has_prev_block = false
         frame.prev_margin_bottom = 0.0
+        frame.clear_strut = false
     }
 }
 
@@ -10437,7 +10691,7 @@ priv fn layout_block_handle_oof_or_float(
         return true
     }
     if cs_float != FloatKind.None {
-        flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, false)
+        flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, false, false)
         // A float sits below the bottom margins collapsed so far (Chrome's
         // margin strut); a later sibling's top margin does not move it.
         let cy_now = if frame.has_prev_block { frame.cursor_y + frame.prev_margin_bottom } else { frame.cursor_y }
@@ -10548,7 +10802,7 @@ priv fn layout_split_inline_node(
 
         // Block-level descendant inside inline: slice chrome, flush preceding inline run, lay out full block!
         split_inline_cut_right(mut state, mut frame.pending_inline, seg_start, cur_sid, cur_chrome)
-        flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, true)
+        flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, true, false)
         split_inline_after_block(mut state, sid, has_chrome, mut cur_sid, mut cur_chrome, mut seen_block)
 
         let clear_y = block_clear_y(frame, cs_clear)
@@ -10682,7 +10936,7 @@ priv fn layout_block_step_children(
         }
         state.layout_depth = saved_d
 
-        flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
+        flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true, false)
         state.marker_indent_used = false
         let marker_img: Option<(u32, f64, f64)> = if cs_disp == Display.ListItem { list_marker_image(mut state, mut fonts, csid) } else { .None }
         // Kept through the item's leading blocks: the picture stands on the first line inside the item
@@ -10840,12 +11094,12 @@ priv fn layout_block_push_into(
         }
 
         if has_meaningful_inline_atoms(frame.pending_inline.view_of()) {
-            flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
+            flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true, true)
         } else {
             frame.pending_inline.truncate(0u64)
             place_leftover_inline_floats(mut state, mut frame)
             if frame.has_prev_block {
-                if frame.setup.has_bot_collapse_barrier {
+                if frame.setup.has_bot_collapse_barrier || frame.clear_strut {
                     frame.cursor_y = frame.cursor_y + frame.prev_margin_bottom
                 } else if !frame.setup.is_body_or_cell {
                     frame.margin.bottom = collapse_margins(frame.margin.bottom, frame.prev_margin_bottom)
@@ -10868,6 +11122,18 @@ priv fn layout_block_push_into(
 
         for lb in move frame.legend_boxes {
             frame.children_boxes.push(move lb)
+        }
+        if !state.clamp_saved.is_empty() && state.clamp_saved[state.clamp_saved.len() - 1u64].0 == frame.node_id {
+            // -webkit-line-clamp: the box ends at the bottom of its last line; what follows is
+            // laid out but outside (Tailwind's line-clamp-N sets overflow: hidden)
+            if clamp_line_bottom(frame.children_boxes.view_of()) is .Some(cb) {
+                frame.cursor_y = cb
+            }
+            let top = state.clamp_saved.len() - 1u64
+            let (_, saved_root, saved_left) = state.clamp_saved[top]
+            state.clamp_saved.truncate(top)
+            state.clamp_root = saved_root
+            state.clamp_left = saved_left
         }
 
         let saved_d = state.layout_depth
@@ -11868,9 +12134,17 @@ priv fn flex_first_baseline_offset(b: LayoutBox, runs: TextRunPool) -> f64 {
     b.rect.h
 }
 
+// align-self for a flex item: `normal` behaves as stretch.
 priv fn resolve_item_align(container_align: AlignItems, item_self: AlignSelf) -> AlignItems {
+    let a = resolve_grid_item_align(container_align, item_self)
+    if a == AlignItems.Normal { AlignItems.Stretch } else { a }
+}
+
+// align-self for a grid item, `normal` kept (grid_item_stretches decides it).
+priv fn resolve_grid_item_align(container_align: AlignItems, item_self: AlignSelf) -> AlignItems {
     match item_self {
         AlignSelf.Auto => container_align
+        AlignSelf.Normal => AlignItems.Normal
         AlignSelf.Stretch => AlignItems.Stretch
         AlignSelf.FlexStart => AlignItems.FlexStart
         AlignSelf.FlexEnd => AlignItems.FlexEnd
@@ -12872,9 +13146,13 @@ priv fn layout_grid_box_impl(
         let ps = state.styled.pool.styles[p.style_id.to_u64()]
         let cm = resolve_margin(ps, span_w)
         let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
+        let ratio_item = grid_item_is_ratio_replaced(state, p.node_id)
         let forced_w: Option<f64> = if ps.width.is_auto() {
-            if eff_j == JustifyItems.Stretch || eff_j == JustifyItems.Auto {
+            if grid_item_justify_stretches(eff_j, ratio_item) {
                 .Some(std.f64.max(0.0, span_w - cm.left - cm.right))
+            } else if ratio_item {
+                // its natural size (or the width its ratio gives a stretched height, below)
+                .None
             } else {
                 let hm = std.f64.max(0.0, cm.left) + std.f64.max(0.0, cm.right)
                 .Some(std.f64.min(std.f64.max(0.0, col_items[i].max_c - hm) + 0.5, std.f64.max(0.0, span_w - hm)))
@@ -12882,7 +13160,20 @@ priv fn layout_grid_box_impl(
         } else {
             .None
         }
-        let b = layout_element(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, forced_w)
+        // A picture's percentage height resolves against its grid area when the rows it spans
+        // have fixed sizes (its width then follows from its ratio).
+        let item_avail_h = if ratio_item && ps.height.kind == LengthKind.Percent {
+            let ah = 0.0
+            let fixed = true
+            for r in p.row..(p.row + p.row_span) {
+                let tr = if r < grid_tpl_rows.len() { grid_tpl_rows[r] } else { grid_auto_track(grid_auto_rows.view_of(), r - grid_tpl_rows.len()) }
+                if tr.kind == TrackSizeKind.Pt { ah = ah + tr.value } else { fixed = false }
+            }
+            if fixed { ah + s_row_gap * (p.row_span - 1u64).to_f64() } else { child_avail_h }
+        } else {
+            child_avail_h
+        }
+        let b = layout_element(mut state, mut fonts, p.node_id, span_w, item_avail_h, href, forced_w)
         item_boxes.push(.Some(move b))
     }
 
@@ -12934,11 +13225,31 @@ priv fn layout_grid_box_impl(
         let .Some(b) = std.mem.take(mut item_boxes[i]) else { continue }
         let bm = box_margin(b, state.edges)
         let ps = state.styled.pool.styles[p.style_id.to_u64()]
+        let ps_h_auto = ps.height.is_auto()
+        let ps_w_auto = ps.width.is_auto()
+        let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
+        let eff_align = resolve_grid_item_align(s_align_items, ps.align_self)
         let span_w = item_span_ws[i]
         let last_r = p.row + p.row_span - 1u64
         let span_h = row_off[last_r] + row_h[last_r] - row_off[p.row]
-        let eff_align = resolve_item_align(s_align_items, ps.align_self)
-        if eff_align == AlignItems.Stretch && ps.height.is_auto() {
+        let ratio_item = grid_item_is_ratio_replaced(state, p.node_id)
+        let a_stretch = eff_align == AlignItems.Stretch || (eff_align == AlignItems.Normal && !ratio_item)
+        if a_stretch && ps_h_auto && ratio_item && ps_w_auto
+            && !grid_item_justify_stretches(eff_j, ratio_item) && b.rect.h > 0.001
+        {
+            // A picture stretched only in the block axis: its width follows from the stretched
+            // height and its ratio (Chrome: a 40x20 image in a 45pt row is 90pt wide).
+            let pad = box_padding(b, state.edges)
+            let bdr = box_border(b, state.edges)
+            let v_ch = pad.top + pad.bottom + bdr.top + bdr.bottom
+            let h_ch = pad.left + pad.right + bdr.left + bdr.right
+            let ch0 = b.rect.h - v_ch
+            let target_ch = std.f64.max(0.0, span_h - bm.top - bm.bottom - v_ch)
+            if ch0 > 0.001 && std.f64.abs(target_ch - ch0) > 0.001 {
+                let new_w = (b.rect.w - h_ch) * target_ch / ch0 + h_ch
+                b = layout_element(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, .Some(new_w))
+            }
+        } else if a_stretch && ps_h_auto {
             // Stretched to its grid area; it only keeps its content height
             // when its automatic minimum size is content-based (an item in
             // fixed-size rows shrinks to them and its content overflows).
@@ -12952,7 +13263,6 @@ priv fn layout_grid_box_impl(
             AlignItems.Center => (span_h - b.rect.h) * 0.5
             _ => bm.top
         }
-        let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
         // justify-self start / end are inline-start / inline-end: in RTL measure from the area's right edge
         let (j_ms, j_me) = if s_is_rtl { (bm.right, bm.left) } else { (bm.left, bm.right) }
         let x_off = match eff_j {
@@ -12975,6 +13285,17 @@ priv fn layout_grid_box_impl(
         mut state, mut fonts, BoxKind.Grid, node_id, sid, pad, border, margin,
         box_w, auto_ch, definite_ch, avail_h, v_chrome, is_abs_cb, abs_mark, href, move children_boxes,
     )
+}
+
+// An <img> or <svg> grid item: `normal` self-alignment behaves as start for it, not stretch
+// (CSS Grid §6.2, Box Alignment §6.1: a box with a natural aspect ratio).
+priv fn grid_item_is_ratio_replaced(state: LayoutState, node_id: u32) -> bool {
+    let tag = state.dom.node_tag(node_id)
+    tag == "img" || is_svg_tag(tag, state.dom.nodes[node_id.to_u64()].is_svg)
+}
+
+priv fn grid_item_justify_stretches(eff_j: JustifyItems, ratio_item: bool) -> bool {
+    eff_j == JustifyItems.Stretch || (!ratio_item && (eff_j == JustifyItems.Auto || eff_j == JustifyItems.Normal))
 }
 
 priv fn grid_line_to_index(line: i32, num_tracks: u64) -> i64 {

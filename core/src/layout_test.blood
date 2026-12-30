@@ -5771,3 +5771,143 @@ test "paint: an inset box-shadow band is as wide as its spread" {
     }
     assert n == 4u32
 }
+
+// CSS Text 3 §5.1: a soft wrap opportunity before and after each atomic inline, even with no
+// space next to it ("text<img>") and next to closing punctuation or U+00A0, as Chrome does. The
+// line used to keep the box and overflow (the page was then scaled down).
+test "a line may break before and after an atomic inline with no space next to it" {
+    let html = """
+    <html><body style="margin:0;font-family:Helvetica;font-size:12px"><div id="d" style="width:60pt">aaaaaaaa<span id="b" style="display:inline-block;width:30pt;height:10pt"></span></div><div id="e" style="width:60pt">aaaaaaaa&nbsp;<img id="i" width="40" height="13" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='13'/%3E"></div><div id="f" style="width:60pt">aa<span id="c" style="display:inline-block;width:30pt;height:10pt"></span><span id="t">.bbbbb</span></div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let d = lt_must_id(lo, "d").rect
+    let b = lt_must_id(lo, "b").rect
+    assert lt_approx(b.x, d.x, 0.01)
+    assert b.y > d.y + 5.0
+    let e = lt_must_id(lo, "e").rect
+    let i = lt_must_id(lo, "i").rect
+    assert lt_approx(i.x, e.x, 0.01)
+    assert i.y > e.y + 5.0
+    // "aa" + box fit; ".bbbbb" goes to the next line
+    let f = lt_must_id(lo, "f").rect
+    let c = lt_must_id(lo, "c").rect
+    assert lt_approx(c.y, f.y, 3.0)
+    assert lt_approx(lt_run_with(lo, ".bbbbb").x, f.x, 0.01)
+}
+
+// CSS 2.1 §8.3.1 / §9.5.2, as Chrome: content after an empty `clear` block with clearance
+// starts from that block's top margin edge, with its margins collapsed through still to come
+// (a top margin no larger than the next block's adds nothing below the float). Chrome also
+// counts a margin-less clearfix div after a <p> as cleared, so the next block's top margin
+// no longer collapses with the <p>'s bottom margin; the same for a `display: table` ::after.
+test "content after an empty cleared block starts from its top margin edge" {
+    let html = """
+    <html><head><style>body{margin:0;font-family:Helvetica;font-size:12px}.box{border:1px solid #999;width:300px}.f{float:left;width:60px;height:40px}p{margin:16px 0;height:10px}.cf::after{content:"";display:table;clear:both}</style></head><body>
+    <div class="box" id="a"><div class="f"></div><div style="clear:both;margin-top:10px"></div><p id="ap">x</p></div>
+    <div class="box" id="b"><div class="f" style="height:20px"></div><p style="margin:0 0 16px">y</p><div style="clear:both"></div><p id="bp" style="margin-top:6px">x</p></div>
+    <div class="box" id="c"><div id="cw" class="cf"><p style="margin:0 0 16px">z</p></div><p id="cp" style="margin-top:6px">x</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // float bottom 30pt; the block's top margin edge 30 - 7.5; the <p>'s 12pt margin after it
+    let a = lt_must_id(lo, "a").rect
+    assert lt_approx(lt_must_id(lo, "ap").rect.y - (a.y + 0.75), 34.5, 0.01)
+    // <p> 7.5pt high + 12pt margin, then the next <p>'s own 4.5pt margin
+    let b = lt_must_id(lo, "b").rect
+    assert lt_approx(lt_must_id(lo, "bp").rect.y - (b.y + 0.75), 24.0, 0.01)
+    let cw = lt_must_id(lo, "cw").rect
+    assert lt_approx(cw.h, 19.5, 0.01)
+    let _ = lt_must_id(lo, "c")
+    assert lt_approx(lt_must_id(lo, "cp").rect.y - (cw.y + cw.h), 4.5, 0.01)
+}
+
+// CSS Grid §6.2 / Box Alignment §6.1: `normal` self-alignment (the initial value) stretches a
+// grid item, but an image (a box with a natural aspect ratio) behaves as `start` and keeps its
+// natural size, as in Chrome; it used to be stretched to its column and row. An explicit
+// `stretch` still stretches it; stretched in the block axis only, its width follows its ratio.
+test "a grid item image keeps its natural size unless stretch is explicit" {
+    let u = lt_svg_uri("width='40' height='20'")
+    let body = """
+    <div style="display:grid;width:200px;grid-template-columns:100px 100px;grid-template-rows:50px"><img id="a" src="$u"><div id="t1">text</div></div>
+    <div style="display:grid;width:200px;grid-template-columns:100px 100px;grid-template-rows:50px"><img id="b" src="$u" style="justify-self:stretch;align-self:stretch"><div>text</div></div>
+    <div style="display:grid;width:200px;grid-template-columns:100px 100px"><img id="c" src="$u" style="align-self:stretch"><div style="height:60px">tall</div></div>
+    <div style="display:grid;width:200px;grid-template-columns:100px 100px;grid-template-rows:50px"><img id="d" src="$u" style="height:100%"><div>text</div></div>
+    <div style="display:grid;width:200px;grid-template-columns:100px 100px;grid-template-rows:50px"><div id="e">x</div><div>text</div></div>
+    """
+    let lo = lt_run_layout(lt_svg_img_page(body), 500.0, 800.0)
+    assert lt_rect_is(lt_must_id(lo, "a").rect, 30.0, 15.0)
+    assert lt_rect_is(lt_must_id(lo, "b").rect, 75.0, 37.5)
+    assert lt_rect_is(lt_must_id(lo, "c").rect, 90.0, 45.0)
+    assert lt_rect_is(lt_must_id(lo, "d").rect, 75.0, 37.5)
+    // a non-replaced item still stretches
+    assert lt_rect_is(lt_must_id(lo, "e").rect, 75.0, 37.5)
+}
+
+// A picture with only a natural ratio (an SVG with a viewBox and no size) adds no width to a
+// shrink-to-fit box and fills what it is given: 0 there, so Chrome draws nothing. The box's
+// 0.05pt text slack used to give it a sliver to fill; an inline <svg> counted 100pt.
+test "a picture with only a ratio in a shrink-to-fit box has no size" {
+    let u = lt_svg_uri("viewBox='0 0 40 20'")
+    let body = """
+    <span id="a" style="display:inline-block;border:1px solid #000"><img id="ai" src="$u"></span> after
+    <div id="b" style="float:left;border:1px solid #000"><img id="bi" src="$u"></div>
+    <span id="c" style="display:inline-block;border:1px solid #000"><svg id="ci" viewBox="0 0 40 20"><rect width="40" height="20"/></svg></span>
+    """
+    let lo = lt_run_layout(lt_svg_img_page(body), 500.0, 800.0)
+    assert lt_must_id(lo, "ai").rect.w < 0.001
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 1.5, 0.001)
+    assert lt_must_id(lo, "bi").rect.w < 0.001
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 1.5, 0.001)
+    assert lt_must_id(lo, "ci").rect.w < 0.001
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 1.5, 0.001)
+}
+
+// Tailwind's line-clamp-N: `overflow: hidden; display: -webkit-box; -webkit-box-orient:
+// vertical; -webkit-line-clamp: N`. As in Chrome the box is N lines high and its Nth line ends
+// with an ellipsis (characters cut off its end so that it fits); lines in its block children
+// count too. It used to show every line.
+test "-webkit-line-clamp clamps a vertical -webkit-box to N lines with an ellipsis" {
+    let html = """
+    <html><body style="margin:0;font-family:Helvetica;font-size:12px;line-height:15px">
+    <div id="a" style="width:150px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2">The quick brown fox jumps over the lazy dog while the five boxing wizards jump quickly and a wizard's job is to vex chumps.</div>
+    <div id="b" style="width:150px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2"><p style="margin:0">Short first.</p><p id="b2" style="margin:0">The quick brown fox jumps over the lazy dog while the five boxing wizards.</p></div>
+    <div id="c" style="width:150px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3">Short text.</div>
+    <div id="d" style="width:150px;-webkit-line-clamp:2">The quick brown fox jumps over the lazy dog while the five boxing wizards jump quickly.</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 22.5, 0.01)
+    let at = lt_text_of(lo, "a")
+    assert at.contains("\u{2026}") || at.contains("...")
+    assert lt_approx(lt_must_id(lo, "b").rect.h, 22.5, 0.01)
+    let bt = lt_text_of(lo, "b2")
+    assert bt.contains("\u{2026}") || bt.contains("...")
+    // fewer lines than the clamp: as it is, no ellipsis
+    assert lt_approx(lt_must_id(lo, "c").rect.h, 11.25, 0.01)
+    assert !lt_text_of(lo, "c").contains("...")
+    // -webkit-line-clamp on a box that is no vertical -webkit-box does nothing
+    assert lt_must_id(lo, "d").rect.h > 30.0
+}
+
+// text-overflow: ellipsis as Chrome (NGLineTruncator): the ellipsis width is rounded up to a
+// LayoutUnit (1/64 px), so text that fits with the ellipsis only within that rounding loses its
+// last character (here the space); and any overflowing line gets the ellipsis, also with
+// white-space: pre or a long word in wrapping text (it used to need nowrap).
+test "text-overflow ellipsis rounds its width like Chrome and applies to pre text" {
+    let fonts = FontRegistry.new()
+    let s = ComputedStyle.default()
+    let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+    let ell = ellipsis_text(fonts, fid)
+    let w = fonts.measure_text(fid, "Hello world ", 10.0, 0.0) + fonts.measure_text(fid, ell, 10.0, 0.0)
+    let html = """
+    <html><body style="margin:0"><div id="a" style="width:${w}pt;font-size:10pt;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Hello world again</div>
+    <div id="b" style="width:60pt;font-size:10pt;white-space:pre;overflow:hidden;text-overflow:ellipsis">Hello world again and more</div>
+    <div id="c" style="width:60pt;font-size:10pt;overflow:hidden;text-overflow:ellipsis">Supercalifragilisticexpialidocious word</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let want = "Hello world"
+    want.push(ell)
+    assert lt_text_of(lo, "a") == want
+    assert lt_text_of(lo, "b").ends_with(ell)
+    assert lt_text_of(lo, "c").contains(ell)
+}

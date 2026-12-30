@@ -4464,6 +4464,8 @@ priv fn css_build_dom_index_selective_offset(
     by_tag: Map<str, u32>,
     offset_parent_id: u32,
     offset_base_idx: u32,
+    more_rows_parent: u32,
+    more_rows: u32,
     need_elem_idx: bool,
     need_elem_cnt: bool,
     need_prev_elem: bool,
@@ -4480,6 +4482,7 @@ priv fn css_build_dom_index_selective_offset(
     let td_tag_id: u16 = 0xFFFFu16
     let table_tag_id: u16 = 0xFFFFu16
     let th_tag_id: u16 = 0xFFFFu16
+    let tr_tag_id: u16 = 0xFFFFu16
     let has_table_pres_attr = false
     let is_pres_attr = Vec.with_capacity<bool>(pn)
     let tag_bucket = Vec.with_capacity<u32>(pn)
@@ -4493,6 +4496,7 @@ priv fn css_build_dom_index_selective_offset(
         else if s == "td" { td_tag_id = ti.to_u16() }
         else if s == "table" { table_tag_id = ti.to_u16() }
         else if s == "th" { th_tag_id = ti.to_u16() }
+        else if s == "tr" { tr_tag_id = ti.to_u16() }
         if s == "valign" || s == "cellpadding" || s == "border" {
             has_table_pres_attr = true
         }
@@ -4534,13 +4538,15 @@ priv fn css_build_dom_index_selective_offset(
                 continue
             }
             let base_off: u32 = if pid.to_u32() == offset_parent_id { offset_base_idx } else { 0u32 }
+            // a streamed <tbody>: the rows before this batch and the next row are <tr>s too
+            let more: u32 = if pid.to_u32() == more_rows_parent { more_rows } else { 0u32 }
             if need_elem_idx || need_elem_cnt || need_prev_elem {
                 let prev = DOM_NONE
                 for ei in 0..elem_children.len() {
                     let ecid = elem_children[ei]
                     let cidx = ecid.to_u64()
                     if need_elem_idx { elem_index[cidx] = base_off + ei.to_u32() + 1 }
-                    if need_elem_cnt { elem_count[cidx] = base_off + total }
+                    if need_elem_cnt { elem_count[cidx] = base_off + total + more }
                     if need_prev_elem { prev_elem[cidx] = prev }
                     prev = ecid
                 }
@@ -4584,6 +4590,15 @@ priv fn css_build_dom_index_selective_offset(
                         }
                     }
                 }
+                if base_off > 0u32 || more > 0u32 {
+                    for ei in 0..elem_children.len() {
+                        let cidx = elem_children[ei].to_u64()
+                        if tree.nodes[cidx].tag_id == tr_tag_id {
+                            type_index[cidx] = type_index[cidx] + base_off
+                            type_count[cidx] = type_count[cidx] + base_off + more
+                        }
+                    }
+                }
             }
         }
     }
@@ -4616,7 +4631,7 @@ priv fn css_build_dom_index_selective(
     need_prev_elem: bool,
     need_type: bool,
 ) -> CssDomIndex {
-    css_build_dom_index_selective_offset(tree, by_tag, DOM_NONE, 0u32, need_elem_idx, need_elem_cnt, need_prev_elem, need_type)
+    css_build_dom_index_selective_offset(tree, by_tag, DOM_NONE, 0u32, DOM_NONE, 0u32, need_elem_idx, need_elem_cnt, need_prev_elem, need_type)
 }
 
 priv fn css_build_dom_index(tree: DomTree) -> CssDomIndex {
@@ -6279,12 +6294,13 @@ priv fn css_parse_string_set(raw: str) -> Vec<StringSetOp> {
 }
 
 priv fn css_parse_justify_items(v_lower: str) -> Option<JustifyItems> {
-    match packed_str_idx(";stretch;start;flex-start;left;end;flex-end;right;center;auto;", v_lower) {
+    match packed_str_idx(";stretch;start;flex-start;left;end;flex-end;right;center;auto;normal;", v_lower) {
         0 => .Some(JustifyItems.Stretch)
         1 | 2 | 3 => .Some(JustifyItems.Start)
         4 | 5 | 6 => .Some(JustifyItems.End)
         7 => .Some(JustifyItems.Center)
         8 => .Some(JustifyItems.Auto)
+        9 => .Some(JustifyItems.Normal)
         _ => .None
     }
 }
@@ -6681,24 +6697,26 @@ priv fn css_apply_grid_end_line(mut gp: GridPlacement, lower: str, allow_neg_one
 }
 
 priv fn css_parse_align_items_kw(s: str, cur: AlignItems) -> AlignItems {
-    match packed_str_idx(";stretch;flex-start;start;flex-end;end;center;baseline;", s) {
+    match packed_str_idx(";stretch;flex-start;start;flex-end;end;center;baseline;normal;", s) {
         0 => AlignItems.Stretch
         1 | 2 => AlignItems.FlexStart
         3 | 4 => AlignItems.FlexEnd
         5 => AlignItems.Center
         6 => AlignItems.Baseline
+        7 => AlignItems.Normal
         _ => cur
     }
 }
 
 priv fn css_parse_align_self_kw(s: str, cur: AlignSelf) -> AlignSelf {
-    match packed_str_idx(";auto;stretch;flex-start;start;flex-end;end;center;baseline;", s) {
+    match packed_str_idx(";auto;stretch;flex-start;start;flex-end;end;center;baseline;normal;", s) {
         0 => AlignSelf.Auto
         1 => AlignSelf.Stretch
         2 | 3 => AlignSelf.FlexStart
         4 | 5 => AlignSelf.FlexEnd
         6 => AlignSelf.Center
         7 => AlignSelf.Baseline
+        8 => AlignSelf.Normal
         _ => cur
     }
 }
@@ -6819,7 +6837,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;text-underline-offset;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;place-content;text-shadow;column-span;column-fill;inset;inset-inline;inset-block;quotes;font-variant-numeric;font-feature-settings;-webkit-column-break-before;-webkit-column-break-after;-webkit-column-break-inside;list-style-image;translate;rotate;scale;perspective;perspective-origin;transform-style;backface-visibility;text-underline-offset;-webkit-line-clamp;-webkit-box-orient;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -6858,6 +6876,16 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         0 => {
             // `-webkit-flex` / `-webkit-inline-flex`: Chrome's aliases of flex / inline-flex.
             let d_val = if v_lower == "-webkit-flex" { "flex" } else if v_lower == "-webkit-inline-flex" { "inline-flex" } else { v_lower.clone() }
+            // `-webkit-box` / `-webkit-inline-box` (the legacy flexbox): resolved once the
+            // cascade knows -webkit-box-orient (css_apply_matched_list)
+            let wk_box = d_val == "-webkit-box" || d_val == "-webkit-inline-box"
+            if wk_box || packed_str_idx(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;table-row-group;table-header-group;table-footer-group;table-row;table-cell;table-column;table-column-group;table-caption;list-item;flow-root;none;inline-table;contents;", d_val) >= 0 {
+                style.line_clamp = if wk_box { style.line_clamp | LINE_CLAMP_WEBKIT_BOX } else { style.line_clamp & ~LINE_CLAMP_WEBKIT_BOX }
+            }
+            if wk_box {
+                style.display = if d_val == "-webkit-box" { Display.Block } else { Display.InlineBlock }
+                style.display_contents = false
+            }
             let d_idx = packed_str_idx(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;table-row-group;table-header-group;table-footer-group;table-row;table-cell;table-column;table-column-group;table-caption;list-item;flow-root;none;inline-table;contents;", d_val)
             if d_idx >= 0 {
                 style.display_contents = d_idx == 20
@@ -7357,6 +7385,21 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         167 => {
             let rest = style.transform_3d & (TF3D_UNSUPPORTED | TF3D_Z_MOVE)
             style.transform_3d = if v_lower == "none" || v_lower == "initial" || v_lower == "unset" { rest } else { rest | TF3D_PERSPECTIVE }
+        }
+        // -webkit-line-clamp (172): a positive integer or none
+        172 => {
+            let flags = style.line_clamp & ~LINE_CLAMP_N
+            if v_lower == "none" {
+                style.line_clamp = flags
+            } else if css_parse_f64(v_lower) is .Some(n) {
+                if n >= 1.0 && n == std.f64.floor(n) { style.line_clamp = flags | (if n > 100000.0 { 100000u32 } else { n.to_u32() }) }
+            }
+        }
+        // -webkit-box-orient (173)
+        173 => match packed_str_idx(";vertical;block-axis;horizontal;inline-axis;", v_lower) {
+            0 | 1 => style.line_clamp = style.line_clamp | LINE_CLAMP_VERTICAL
+            2 | 3 => style.line_clamp = style.line_clamp & ~LINE_CLAMP_VERTICAL
+            _ => {}
         }
         // text-underline-offset (171)
         171 => {
@@ -8036,7 +8079,28 @@ priv fn css_apply_matched_list(
     if style.word_spacing_pct != 0.0 {
         style.word_spacing = style.word_spacing_pct / 100.0 * style.font_size
     }
+    css_resolve_webkit_box(mut style)
     defined_custom_props
+}
+
+// `display: -webkit-box`: Chrome lays a vertical one (Tailwind's line-clamp-N:
+// `display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: N`) out as a block
+// flow of its own (the line clamp counts its lines), a horizontal one as a row flexbox.
+// -webkit-line-clamp does nothing on any other box.
+priv fn css_resolve_webkit_box(mut style: ComputedStyle) {
+    let webkit_box = (style.line_clamp & LINE_CLAMP_WEBKIT_BOX) != 0u32
+    let vertical = (style.line_clamp & LINE_CLAMP_VERTICAL) != 0u32
+    if webkit_box && style.display != Display.None {
+        let inline = style.display == Display.InlineBlock || style.display == Display.InlineFlex
+        style.display = if vertical {
+            if inline { Display.InlineBlock } else { Display.FlowRoot }
+        } else if inline {
+            Display.InlineFlex
+        } else {
+            Display.Flex
+        }
+    }
+    style.line_clamp = if webkit_box && vertical { style.line_clamp & LINE_CLAMP_N } else { 0u32 }
 }
 
 // A pseudo-element's declarations. Its custom properties are worked out on top of the element's
@@ -9206,6 +9270,11 @@ pub struct CssStyleSession {
     // it, then RULE_HIT_NEW until warn_unsupported_props has checked its declarations, then
     // RULE_HIT_CHECKED. Only the rules a page uses warn about the properties they hold.
     rule_hit: Vec<u8>
+    // A streamed <tbody> whose rows continue past this batch, and how many rows follow (set by the
+    // engine before styling a batch; DOM_NONE: none): :last-child, :nth-last-child, :only-child,
+    // :last-of-type and :nth-last-of-type count those <tr>s too
+    pub more_rows_parent: u32 = 0xFFFF_FFFFu32
+    pub more_rows: u32 = 0
 }
 
 const RULE_HIT_NONE: u8 = 0u8
@@ -9477,8 +9546,9 @@ priv fn css_session_walk_subtree(
 
 pub fn CssStyleSession.style_initial(mut s: CssStyleSession, tree: DomTree) {
     let n = tree.nodes.len()
-    let dom = css_build_dom_index_selective(
-        tree, s.index.by_tag, s.index.need_elem_idx, s.index.need_elem_cnt, s.index.need_prev_elem, s.index.need_type_idx
+    let dom = css_build_dom_index_selective_offset(
+        tree, s.index.by_tag, DOM_NONE, 0u32, s.more_rows_parent, s.more_rows,
+        s.index.need_elem_idx, s.index.need_elem_cnt, s.index.need_prev_elem, s.index.need_type_idx
     )
     s.node_style = Vec.filled(n, 0u32)
     let work: Vec<CssWalkItem> = [CssWalkItem { node_id: tree.root, parent_id: tree.root, depth: 0, cp_scope: DOM_NONE }]
@@ -9507,6 +9577,8 @@ priv fn css_prepare_session_batch(
         s.index.by_tag,
         container_id,
         base_elem_index,
+        s.more_rows_parent,
+        s.more_rows,
         s.index.need_elem_idx,
         s.index.need_elem_cnt,
         s.index.need_prev_elem,
@@ -9854,8 +9926,9 @@ pub fn resolve_page_style(
 // Skipping them draws what Chrome draws, so they get no warning. font-variation-settings and
 // font-optical-sizing only pick values on a variable font's axes; the fonts bloodpdf embeds are
 // static (no variation axes), so Chrome draws them unchanged too (Tailwind's preflight sets
-// `font-variation-settings: normal` on every page).
-const CSS_NO_PAPER_PROPS: str = ";font-variation-settings;font-optical-sizing;cursor;pointer-events;user-select;print-color-adjust;color-adjust;will-change;transition;transition-property;transition-duration;transition-timing-function;transition-delay;transition-behavior;font-smoothing;font-smooth;text-size-adjust;text-rendering;caret-color;accent-color;appearance;resize;touch-action;tap-highlight-color;touch-callout;overflow-scrolling;scrollbar-width;scrollbar-color;scrollbar-gutter;speak;empty-cells;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-skip;"
+// `font-variation-settings: normal` on every page). Chrome (152) does not apply the unprefixed
+// line-clamp (only -webkit-line-clamp on a vertical -webkit-box).
+const CSS_NO_PAPER_PROPS: str = ";font-variation-settings;font-optical-sizing;cursor;pointer-events;user-select;print-color-adjust;color-adjust;will-change;transition;transition-property;transition-duration;transition-timing-function;transition-delay;transition-behavior;font-smoothing;font-smooth;text-size-adjust;text-rendering;caret-color;accent-color;appearance;resize;touch-action;tap-highlight-color;touch-callout;overflow-scrolling;scrollbar-width;scrollbar-color;scrollbar-gutter;speak;empty-cells;line-clamp;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-skip;"
 
 // Whether the engine reads a property (CSS_DECL_PROPS, CSS_BDR_PROPS, their logical forms, the
 // -webkit- aliases; on SVG elements also SVG_PROP_NAMES), or skipping it changes nothing on
@@ -9870,6 +9943,7 @@ pub fn css_prop_is_read(prop: str, svg: bool) -> bool {
         // and -webkit-text-decoration*, which Chrome does not draw either.
         let base = css_slice(p, 8, p.len())
         return packed_str_has(CSS_NO_PAPER_PROPS, base) || base.starts_with("transition") || base.starts_with("user-select")
+            || packed_str_has(CSS_DECL_PROPS, p)
     }
     if packed_str_has(CSS_NO_PAPER_PROPS, p) && !p.starts_with("text-decoration") {
         return true

@@ -781,6 +781,8 @@ pub enum JustifyItems {
     End
     Center
     Auto
+    // `normal`: stretch, except start for a grid item with a natural aspect ratio (an image)
+    Normal
 }
 
 @derive(Copy, Eq, Show)
@@ -1091,6 +1093,8 @@ pub enum AlignItems {
     FlexEnd
     Center
     Baseline
+    // `normal` (the initial value): stretch for flex items; for grid items as JustifyItems.Normal
+    Normal
 }
 
 @derive(Copy, Eq, Show)
@@ -1101,6 +1105,7 @@ pub enum AlignSelf {
     FlexEnd
     Center
     Baseline
+    Normal
 }
 
 @derive(Copy, Eq, Show)
@@ -1424,6 +1429,10 @@ pub struct Stylesheet {
     pub font_faces: Vec<FontFaceRule>
 }
 
+pub const LINE_CLAMP_N: u32 = 0x3FFF_FFFFu32
+pub const LINE_CLAMP_WEBKIT_BOX: u32 = 0x8000_0000u32
+pub const LINE_CLAMP_VERTICAL: u32 = 0x4000_0000u32
+
 pub struct ComputedStyle {
     pub display: Display
     pub position: Position
@@ -1583,6 +1592,11 @@ pub struct ComputedStyle {
     pub column_fill_auto: bool
     pub column_gap_normal: bool
     pub text_overflow: TextOverflow
+    // -webkit-line-clamp (0: none) in the LINE_CLAMP_N bits, with LINE_CLAMP_WEBKIT_BOX
+    // (display: -webkit-box / -webkit-inline-box) and LINE_CLAMP_VERTICAL (-webkit-box-orient:
+    // vertical) while the cascade runs. css_resolve_webkit_box then leaves only the clamp of a
+    // vertical -webkit-box (laid out as flow-root): one field, so the style stays its size.
+    pub line_clamp: u32
     pub text_align_last: TextAlignLast
     pub text_decoration_color: Option<Color>
     pub text_decoration_style: TextDecorationStyle
@@ -1726,7 +1740,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         flex_direction: FlexDirection.Row
         flex_wrap: FlexWrap.Nowrap
         justify_content: JustifyContent.Normal
-        align_items: AlignItems.Stretch
+        align_items: AlignItems.Normal
         align_self: AlignSelf.Auto
         flex_grow: 0.0
         flex_shrink: 1.0
@@ -1764,7 +1778,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         clip_path: ClipPathSpec.None
         transform_origin: TransformOrigin.center()
         align_content: AlignContent.Stretch
-        justify_items: JustifyItems.Stretch
+        justify_items: JustifyItems.Normal
         justify_self: JustifyItems.Auto
         grid_template_areas: []
         grid_area: ""
@@ -1779,6 +1793,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         column_fill_auto: false
         column_gap_normal: true
         text_overflow: TextOverflow.Clip
+        line_clamp: 0u32
         text_align_last: TextAlignLast.Auto
         text_decoration_color: .None
         text_decoration_style: TextDecorationStyle.Solid
@@ -2201,6 +2216,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.column_span_all != b.column_span_all || a.column_fill_auto != b.column_fill_auto
         || a.column_gap_normal != b.column_gap_normal
         || a.text_overflow != b.text_overflow || a.text_align_last != b.text_align_last
+        || a.line_clamp != b.line_clamp
         || a.text_decoration_color != b.text_decoration_color
         || a.text_decoration_style != b.text_decoration_style
         || a.text_decoration_thickness != b.text_decoration_thickness

@@ -1965,6 +1965,64 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
     if is_eof { HtmlFeedStep.Done } else { HtmlFeedStep.NeedMore }
 }
 
+// After a batch of table rows (HtmlFeedStep.BatchReady): how many more rows the <tbody> has
+// after it, counted in the input fed so far up to its end (`</tbody>`, `</table>`, another
+// table section) and at most STREAM_ROWS_AHEAD_MAX; rows of nested tables and comments are
+// skipped. At the end of the input fed so far with no end seen, at least 1. The batch's rows then
+// know their place from the end for :last-child, :nth-last-child and the like.
+pub const STREAM_ROWS_AHEAD_MAX: u32 = 512u32
+
+pub fn StreamingHtmlParser.rows_after_batch(p: StreamingHtmlParser) -> u32 {
+    let s = p.buf_str
+    let n = s.len()
+    let i = p.cursor
+    let rows: u32 = 0u32
+    let depth: u32 = 0u32
+    while i < n {
+        if s.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        if i + 3 < n && s.byte(i + 1) == '!' && s.byte(i + 2) == '-' && s.byte(i + 3) == '-' {
+            let j = i + 4
+            while j + 2 < n && !(s.byte(j) == '-' && s.byte(j + 1) == '-' && s.byte(j + 2) == '>') {
+                j += 1
+            }
+            i = j + 3
+            continue
+        }
+        let close = i + 1 < n && s.byte(i + 1) == '/'
+        let ns = if close { i + 2 } else { i + 1 }
+        let ne = ns
+        while ne < n && html_is_tag_name_char(s.byte(ne)) {
+            ne += 1
+        }
+        if ne >= n {
+            break
+        }
+        let name: view str = s[ns..ne]
+        if std.text.eq_ignore_ascii_case(name, "table") {
+            if close {
+                if depth == 0u32 { return rows }
+                depth -= 1u32
+            } else {
+                depth += 1u32
+            }
+        } else if depth == 0u32 {
+            if !close && std.text.eq_ignore_ascii_case(name, "tr") {
+                rows += 1u32
+                if rows >= STREAM_ROWS_AHEAD_MAX { return rows }
+            } else if std.text.eq_ignore_ascii_case(name, "tbody") || std.text.eq_ignore_ascii_case(name, "tfoot")
+                || std.text.eq_ignore_ascii_case(name, "thead")
+            {
+                return rows
+            }
+        }
+        i = ne
+    }
+    std.num.max(rows, 1u32)
+}
+
 pub fn StreamingHtmlParser.take_dom_for_batch(mut p: StreamingHtmlParser) -> DomTree {
     let nodes = std.mem.take(mut p.builder.nodes)
     let attrs = std.mem.take(mut p.builder.attrs)

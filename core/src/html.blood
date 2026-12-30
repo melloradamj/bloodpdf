@@ -1311,14 +1311,40 @@ priv fn HtmlBuilder.check_open_tbody_is_direct_body_table(b: HtmlBuilder) -> Opt
     }
     let tid = b.open_stack[slen - 1]
     let tbl_id = b.open_stack[slen - 2]
-    let par_id = b.open_stack[slen - 3]
     let t_tag: view str = b.tag_pool[b.nodes[tid.to_u64()].tag_id.to_u64()]
     let tbl_tag: view str = b.tag_pool[b.nodes[tbl_id.to_u64()].tag_id.to_u64()]
-    let par_tag: view str = b.tag_pool[b.nodes[par_id.to_u64()].tag_id.to_u64()]
-    if t_tag == "tbody" && tbl_tag == "table" && par_tag == "body" {
-        return .Some(tid)
+    if t_tag != "tbody" || tbl_tag != "table" {
+        return .None
+    }
+    // The table is the body's child, or sits in up to STREAM_WRAPPER_MAX_DEPTH plain block
+    // elements there (whether their style lets the table stream is up to the layout, which
+    // renders the document whole otherwise).
+    let k: u64 = 3u64
+    while k <= slen && k <= 3u64 + STREAM_WRAPPER_MAX_DEPTH {
+        let par_id = b.open_stack[slen - k]
+        let par_tag: view str = b.tag_pool[b.nodes[par_id.to_u64()].tag_id.to_u64()]
+        if par_tag == "body" {
+            return .Some(tid)
+        }
+        // A document without a <body> tag: its root (or <html>) is laid out as the body.
+        if (par_tag == "#document" || par_tag == "html") && !b.tag_map.contains("body") {
+            return .Some(tid)
+        }
+        if !html_tag_may_wrap_streamed_table(par_tag) {
+            return .None
+        }
+        k += 1u64
     }
     .None
+}
+
+// The most block elements between the body and a table whose rows stream.
+pub const STREAM_WRAPPER_MAX_DEPTH: u64 = 4u64
+
+// Elements that are plain blocks in the UA style sheet, which may hold a table whose rows stream.
+priv fn html_tag_may_wrap_streamed_table(tag: view str) -> bool {
+    tag == "div" || tag == "main" || tag == "section" || tag == "article" || tag == "aside"
+        || tag == "nav" || tag == "header" || tag == "footer" || tag == "form" || tag == "blockquote"
 }
 
 priv fn HtmlBuilder.attrs_have_multi_rowspan(b: HtmlBuilder, attr_start: u32, attr_len: u32) -> bool {

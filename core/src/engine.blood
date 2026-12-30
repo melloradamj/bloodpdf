@@ -765,7 +765,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     true,
                 )
                 let later = sess.later_bodies(r.tbody_id)
-                let (extra_footers, trailing_body, _) = sess.layout_eof_tail(
+                let (extra_footers, trailing, _) = sess.layout_eof_tail(
                     r.tbody_id,
                     min_nid,
                     r.content_w,
@@ -780,7 +780,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     last_bot = sr_load_later_body(mut sess, later[bi], move last_bot)
                     sess.stream_loaded_rows(mut fonts, mut r.images)
                 }
-                sess.close_table_and_body(move extra_footers, move trailing_body, mut fonts, mut r.images)
+                sess.close_table_and_body(move extra_footers, move trailing, mut fonts, mut r.images)
                 for w in move sess.take_warnings() {
                     r.warnings.push(move w)
                 }

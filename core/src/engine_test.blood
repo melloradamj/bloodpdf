@@ -312,6 +312,28 @@ test "engine keeps tfoot and trailing content after a long streamed table" {
     }
 }
 
+test "engine streamed table rows do not leave their ::before to the content after the table" {
+    // The parser gives the ids of a dropped batch's rows to the nodes parsed next: their
+    // ::before / ::after entries went along, so the content after the table took a row's
+    // pseudo-element.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let n = 300u64
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<html><head><style>td.k::before{content:\"CELLMARK\";display:inline-block;width:30pt}</style></head><body><table><tbody>")
+    for i in 1..(n + 1u64) {
+        sb.push_str("<tr><td class=\"k\">R")
+        sb.push_u64(i)
+        sb.push_str("</td><td>V</td></tr>")
+    }
+    sb.push_str("</tbody></table><p>TAILMARKER</p><div><span>MORE</span> text</div><p>END</p></body></html>")
+    let html = sb.to_str()?
+    let res = render_html_to_pdf(html, opts)
+    let bytes = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(bytes, "TAILMARKER")
+    assert engine_test_count_ascii(bytes, "CELLMARK") == n.to_u32()
+}
+
 test "engine draws text in anonymous table boxes around a long streamed table" {
     // A long table streams in batches, and the DOM goes back to the parser after the
     // first one: the anonymous wrappers made for the earlier content must not leak into

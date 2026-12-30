@@ -9180,9 +9180,40 @@ pub fn CssStyleSession.style_trailing_with_pool(
     css_session_walk_subtree(mut s, tree, dom, mut pool, mut work)
 }
 
+// The entries of `m` for nodes below `nodes_len` (`m` itself when there are no others).
+priv fn css_pseudo_keys_below(move m: Map<u32, u32>, nodes_len: u64) -> Map<u32, u32> {
+    let ks = m.keys_view()
+    let any_above = for k in 0..ks.len() {
+        if ks[k].to_u64() >= nodes_len {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_above {
+        return m
+    }
+    let out = Map.new<u32, u32>()
+    let vs = m.values_view()
+    for k in 0..ks.len() {
+        if ks[k].to_u64() < nodes_len {
+            out.insert(ks[k], vs[k])
+        }
+    }
+    out
+}
+
 pub fn CssStyleSession.rewind(mut s: CssStyleSession, nodes_len: u64) {
     if nodes_len < s.node_style.len() {
         s.node_style.truncate(nodes_len)
+    }
+    // The parser gives the ids of the dropped nodes to the next ones: their ::before / ::after
+    // go too, or a later element would take a row's pseudo-element.
+    if !s.before_styles.is_empty() {
+        s.before_styles = css_pseudo_keys_below(std.mem.replace(mut s.before_styles, Map.new<u32, u32>()), nodes_len)
+    }
+    if !s.after_styles.is_empty() {
+        s.after_styles = css_pseudo_keys_below(std.mem.replace(mut s.after_styles, Map.new<u32, u32>()), nodes_len)
     }
     for fi in 0u64..64u64 {
         s.fast_elem_slots[fi] = DOM_NONE

@@ -8695,11 +8695,19 @@ priv fn layout_block_apply_list_marker(
     let (half_lead_own, _desc_lead) = blink_leading_space(fonts.is_truetype(li_font), li_lh, li_asc, li_desc)
     let cr0 = box_content_rect(child_box, state.edges, state.extras.view_of())
     let own_base = half_lead_own + li_asc
-    let baseline = if list_item_first_baseline(state, child_box, cs.font_size, 0u32) is .Some(by) {
+    let first_base = list_item_first_baseline(state, child_box, cs.font_size, 0u32)
+    let baseline = if first_base is .Some(by) {
         let off = by - cr0.y
         if off > 0.0 && off <= std.f64.max(cr0.h, own_base) + 0.5 { off } else { own_base }
     } else {
         own_base
+    }
+    // A list item with no line box of its own (empty, or only empty blocks) is still as tall as
+    // its marker's line (Blink PositionListMarkerWithoutLineBoxes: the item's block size is at
+    // least the marker's), so `<li></li>` takes one line like Chrome.
+    let draws_marker = if content_str is .Some(cstr) { !cstr.is_empty() } else { eff_ltype != ListStyleType.None }
+    if draws_marker && first_base.is_none() && cs.height.is_auto() && cr0.h < li_lh {
+        child_box.rect.h = child_box.rect.h + (li_lh - cr0.h)
     }
 
     let m_font = fonts.resolve(ms.font_family, ms.font_weight, ms.font_style)

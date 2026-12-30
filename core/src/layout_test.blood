@@ -5201,3 +5201,31 @@ test "compacting the layout pools keeps the runs and extras boxes use and drops 
     assert !compact_box_pools_to_marks(mut bad, rm, em, mut runs, mut extras)
     assert runs.len() == n_before
 }
+
+// Chrome gives a list item with no line box of its own the height of its marker's line
+// (Blink PositionListMarkerWithoutLineBoxes): `<li></li>` is one line tall, so the next item
+// starts a line lower, for outside and inside markers, an item holding only an empty block, and
+// a ::marker content string; with no marker (list-style: none) the item stays empty.
+test "layout an empty list item is one marker line tall like Chrome" {
+    let html = """
+    <!DOCTYPE html><html><head><style>body { margin: 0; font-size: 16px; } ul, ol { margin: 0; } .m li::marker { content: "-> "; }</style></head><body>
+      <ul><li id="a">a</li><li id="e"></li><li id="b">b</li></ul>
+      <ol style="list-style-position:inside"><li id="ia">a</li><li id="ie"></li><li id="ib">b</li></ol>
+      <ul><li id="da">a</li><li id="de"><div></div></li><li id="db">b</li></ul>
+      <ul class="m"><li id="ma">a</li><li id="me"></li><li id="mb">b</li></ul>
+      <ul style="list-style:none"><li id="na">a</li><li id="ne"></li><li id="nb">b</li></ul>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let line_h = lt_must_id(lo, "a").rect.h
+    assert line_h > 10.0
+    let pairs = [("e", "b"), ("ie", "ib"), ("de", "db"), ("me", "mb")]
+    for p in pairs {
+        let (e_id, b_id) = p
+        let e = lt_must_id(lo, e_id).rect
+        assert lt_approx(e.h, line_h, 0.01)
+        assert lt_approx(lt_must_id(lo, b_id).rect.y, e.y + line_h, 0.01)
+    }
+    assert lt_approx(lt_must_id(lo, "ne").rect.h, 0.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "nb").rect.y, lt_must_id(lo, "na").rect.y + line_h, 0.01)
+}

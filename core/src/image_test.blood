@@ -201,6 +201,19 @@ test "base64 decode padding variants empty urlsafe and error cases" {
     assert !bad_ch_ok
 }
 
+test "raster data uri size from the header only" {
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    assert data_uri_raster_size(png, 64u64) is .Some((1u32, 1u32))
+    let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="
+    assert data_uri_raster_size(gif, 64u64) is .Some((1u32, 1u32))
+    let jpg = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCKALXj/9k="
+    assert data_uri_raster_size(jpg, 4096u64) is .Some((3u32, 2u32))
+    let bmp = "data:image/bmp;base64,Qk2mAAAAAAAAADYAAAAoAAAABQAAAAcAAAABABgAAAAAAHAAAAAAAAAAAAAAAAAAAAAAAAAA/wAA/wAA/wAA/wAA/wAAAP8AAP8AAP8AAP8AAP8AAAD/AAD/AAD/AAD/AAD/AAAA/wAA/wAA/wAA/wAA/wAAAP8AAP8AAP8AAP8AAP8AAAD/AAD/AAD/AAD/AAD/AAAA/wAA/wAA/wAA/wAA/wAAAA=="
+    assert data_uri_raster_size(bmp, 4096u64) is .Some((5u32, 7u32))
+    assert data_uri_raster_size("data:image/svg+xml,%3Csvg%3E", 64u64) is .None
+    assert data_uri_raster_size("not a uri", 64u64) is .None
+}
+
 test "data uri png jpeg svg utf8 base64 font and magic sniffing" {
     // 1. PNG data URI (with uppercase DATA: prefix)
     let empty: Vec<u8> = []

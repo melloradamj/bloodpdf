@@ -5447,6 +5447,38 @@ priv fn lt_rect_is(r: Rect, w: f64, h: f64) -> bool {
     lt_approx(r.w, w, 0.02) && lt_approx(r.h, h, 0.02)
 }
 
+// A ::before / ::after with content: url() that is a flex or grid item, a float or fixed keeps
+// its own box (padding, border, size), with the picture inside at its natural size, and the
+// picture counts in the box's shrink-to-fit width (it used to be a bare picture in the line).
+test "content url pseudo-elements in flex, grid and floats keep their box" {
+    let u = lt_svg_uri("width='16' height='16'")
+    let png = lt_make_rgb_png_data_uri(20u32, 10u32)
+    let html = lt_svg_img_page("""
+    <style>
+      .r { display: flex; width: 300px; }
+      .r::before { content: url("$u"); padding: 6px; }
+      .g { display: grid; grid-template-columns: auto 1fr; width: 300px; }
+      .g::before { content: url("$png"); border: 2px solid red; }
+      .f::before { content: url("$u"); float: left; padding: 4px; border: 1px solid #999; margin-right: 8px; }
+      .b { display: flex; width: 300px; }
+      .b::before { content: url("$u") " L"; }
+    </style>
+    <div class="r"><span id="t1">x</span></div>
+    <div class="g"><span id="t2">x</span></div>
+    <p class="f"><span id="t3" style="display:inline-block">x</span></p>
+    <div id="bb" class="b"><span>x</span></div>
+    """)
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // 16px picture + 2 x 6px padding
+    assert lt_approx(lt_must_id(lo, "t1").rect.x, 21.0, 0.01)
+    // 20px picture + 2 x 2px border
+    assert lt_approx(lt_must_id(lo, "t2").rect.x, 18.0, 0.01)
+    // 16px + 2 x 4px + 2 x 1px + 8px margin
+    assert lt_approx(lt_must_id(lo, "t3").rect.x, 25.5, 0.1)
+    // The space after the picture counts: "L" stays on the picture's line (one line, not two).
+    assert lt_must_id(lo, "bb").rect.h < 20.0
+}
+
 // The first ClipRect of a box's own draw commands (an SVG picture's viewport), if any.
 priv fn lt_first_clip(lo: LayoutOutput, b: LayoutBox, skip: u64) -> Option<Rect> {
     if b.extra_id == BOX_EXTRA_NONE { return .None }

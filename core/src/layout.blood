@@ -1319,6 +1319,49 @@ priv fn pseudo_content_has_image(ps: ComputedStyle) -> bool {
     false
 }
 
+// The width a content picture adds to a pseudo-element's intrinsic widths: its natural width
+// (as content_image_box lays it out), read without decoding the picture; 0 when unknown or when
+// it has only a ratio (it then fills what it is given).
+priv fn content_image_intrinsic_w(state: LayoutState, url: str) -> f64 {
+    let data_idx = dom_data_url_index(url)
+    if data_idx is .Some(n) {
+        if n >= state.dom.data_urls.len() {
+            return 0.0
+        }
+    }
+    let uri: view str = if data_idx is .Some(n) { state.dom.data_urls[n] } else { url }
+    let key = if data_idx is .Some(_) { image_cache_key(uri) } else { image_src_cache_key(state, url) }
+    if state.image_cache.get_view(key) is .Some(cached_id) {
+        let id = cached_id.to_owned()
+        for i in 0..state.images.len() {
+            if state.images[i].id == id {
+                return std.f64.max(0.75, state.images[i].width.to_f64() * 0.75)
+            }
+        }
+    }
+    let svg_nat: Option<SvgNatural> = if state.ext_images.named_index(url) is .Some(i) {
+        if state.ext_images.named[i].svg.is_empty() {
+            return std.f64.max(0.75, state.ext_images.named[i].image.width.to_f64() * 0.75)
+        }
+        .Some(svg_markup_natural_size(state.ext_images.named[i].svg))
+    } else if data_uri_svg_head(uri, 16384u64) is .Some(head) {
+        .Some(svg_markup_natural_size(head))
+    } else {
+        .None
+    }
+    if svg_nat is .Some(nat) {
+        if nat.width < 0.0 && nat.height < 0.0 && nat.ratio > 0.0 {
+            return 0.0
+        }
+        let (sw, _) = svg_default_sizing(nat, -1.0, -1.0, 225.0, 112.5)
+        return sw
+    }
+    if data_uri_raster_size(uri, 131072u64) is .Some((w, _)) {
+        return std.f64.max(0.75, w.to_f64() * 0.75)
+    }
+    0.0
+}
+
 // The box of a content picture: an anonymous replaced element at the picture's natural size
 // (CSS Generated Content 3 §2: width / height of the pseudo-element do not scale it), inheriting
 // from the pseudo-element. .None when the picture cannot be loaded (Chrome draws nothing).
@@ -2057,6 +2100,31 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
                 let w_min = std.f64.max(0.0, iw.min_w + edges)
                 let w_max = std.f64.max(0.0, iw.max_w + edges)
                 return PseudoIntrinsic { iw: IntrinsicWidths { min_w: w_min, max_w: w_max }, lead_ws, trail_ws }
+            }
+            if pseudo_content_has_image(ps) {
+                // Pictures are atomic inlines: each one is a min-content piece, and they add up
+                // with the text on one line (with the inline margins at the ends). White space
+                // next to a picture at an end of the content is not at the line's edge.
+                let nt = ps.content.len()
+                let img_first = nt > 0u64 && (ps.content[0] is ContentToken.Image { .. })
+                let img_last = nt > 0u64 && (ps.content[nt - 1u64] is ContentToken.Image { .. })
+                let sp_w = if (img_first && lead_ws) || (img_last && trail_ws) {
+                    measure_text_intrinsic(fonts, "a a", ps).max_w - measure_text_intrinsic(fonts, "aa", ps).max_w
+                } else {
+                    0.0
+                }
+                let n_sp = (if img_first && lead_ws { 1.0 } else { 0.0 }) + (if img_last && trail_ws { 1.0 } else { 0.0 })
+                let pm = iw.min_w
+                let px = iw.max_w + sp_w * n_sp
+                for t in ps.content {
+                    if t is ContentToken.Image { url } {
+                        let w = content_image_intrinsic_w(state, url)
+                        pm = std.f64.max(pm, w)
+                        px = px + w
+                    }
+                }
+                let mm = ml + mr
+                return PseudoIntrinsic { iw: IntrinsicWidths { min_w: pm + mm, max_w: px + mm }, lead_ws, trail_ws }
             }
             return PseudoIntrinsic { iw, lead_ws, trail_ws }
         }
@@ -16826,11 +16894,13 @@ priv fn pseudo_content_is_empty_text(ps: ComputedStyle) -> bool {
 // Whether a ::before / ::after in wrapping context `ctx` is laid out as a box of its own, like
 // a child element with the pseudo-element's style: every flex or grid item, and in normal
 // flow a fixed one, a float, or a text inline-block, block, flex or grid (which then size,
-// pad, frame, float and align like an element). Plain inline ones, pictures, absolute ones
-// (position_absolute_pseudo_box), `content: ""` boxes in flow (build_empty_pseudo_box) and
-// table displays keep the pseudo-element paths.
+// pad, frame, float and align like an element); with pictures too (the pictures become inline
+// content of that box, at their natural size, as in Chrome). Plain inline ones, absolute ones
+// (position_absolute_pseudo_box), pictures in flow that are not floated or fixed
+// (push_pseudo_content_atoms), `content: ""` boxes in flow (build_empty_pseudo_box) and table
+// displays keep the pseudo-element paths.
 priv fn anon_pseudo_takes_own_box(ps: ComputedStyle, ctx: u8) -> bool {
-    if pseudo_content_has_image(ps) || ps.position == Position.Absolute {
+    if ps.position == Position.Absolute {
         return false
     }
     if ctx == ANON_CTX_FLEX || ctx == ANON_CTX_GRID {
@@ -16842,7 +16912,7 @@ priv fn anon_pseudo_takes_own_box(ps: ComputedStyle, ctx: u8) -> bool {
     if ps.float != FloatKind.None || ps.position == Position.Fixed {
         return true
     }
-    if pseudo_content_is_empty_text(ps) {
+    if pseudo_content_is_empty_text(ps) || pseudo_content_has_image(ps) {
         return false
     }
     ps.display == Display.InlineBlock

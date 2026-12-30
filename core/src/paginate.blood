@@ -8903,10 +8903,13 @@ priv fn paginate_into_builders_impl(
     }
 
     p.drain_overflow_pending()
-    // Trim trailing completely empty page if > 1 page (preserve explicit blank parity pages)
+    // Trim trailing completely empty page if > 1 page (preserve explicit blank parity pages).
+    // A page the flow reached into (the rest of a box with nothing to draw: its empty part or
+    // padding) stays, as in Chrome.
     let last_idx = p.pages.len() - 1u64
     let last_was_flushed = p.stream_active && last_idx < p.stream_flushed_up_to
-    if p.pages.len() > 1u64 && !last_was_flushed && p.pages[last_idx].boxes.is_empty() && !p.pages[last_idx].is_blank {
+    let flow_on_last = p.cur_page.to_u64() == last_idx && p.cursor_y > 0.5
+    if p.pages.len() > 1u64 && !last_was_flushed && p.pages[last_idx].boxes.is_empty() && !p.pages[last_idx].is_blank && !flow_on_last {
         let _ = try { p.pages.pop()? } catch { std.NotFound { .. } => new_page_builder(sheet, options, 0u32) }
     }
 

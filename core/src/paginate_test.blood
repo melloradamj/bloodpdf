@@ -2069,6 +2069,17 @@ test "paginate fixed-height flex row: a stretched item does not grow past the ro
     assert pt_approx(pt_fills_bottom(green1.view_of()), pt_fills_bottom(red1.view_of()), 0.5)
 }
 
+// A box with nothing to draw that runs past the last page's end still makes the next page, as
+// in Chrome (only a page the flow did not reach, after a margin, is left out).
+test "paginate an invisible box running past the end makes a last page" {
+    let html = pt_frag_html("<p>INV-FIRST</p><div style=\"height: 740pt\"></div><div style=\"padding: 15pt; height: 75pt\"></div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let html2 = pt_frag_html("<p>MRG-FIRST</p><div style=\"height: 740pt; margin-bottom: 80pt\"></div>")
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert out2.pages.len() == 1u64
+}
+
 test "paginate bottom-anchored absolute child of a fragmented block lands on its last page" {
     let html = pt_frag_html("<div style=\"position: relative; height: 900pt; border-bottom: 10pt solid #0000ff\"><p>ABS-TOP</p><div style=\"position: absolute; bottom: 20pt; left: 0\"><p>ABS-BOTTOM</p></div></div>")
     let out = pt_run_paginate(html, RenderOptions.default())

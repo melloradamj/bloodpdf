@@ -1375,6 +1375,49 @@ priv fn pseudo_content_has_image(ps: ComputedStyle) -> bool {
     false
 }
 
+// The width a content picture adds to a pseudo-element's intrinsic widths: its natural width
+// (as content_image_box lays it out), read without decoding the picture; 0 when unknown or when
+// it has only a ratio (it then fills what it is given).
+priv fn content_image_intrinsic_w(state: LayoutState, url: str) -> f64 {
+    let data_idx = dom_data_url_index(url)
+    if data_idx is .Some(n) {
+        if n >= state.dom.data_urls.len() {
+            return 0.0
+        }
+    }
+    let uri: view str = if data_idx is .Some(n) { state.dom.data_urls[n] } else { url }
+    let key = if data_idx is .Some(_) { image_cache_key(uri) } else { image_src_cache_key(state, url) }
+    if state.image_cache.get_view(key) is .Some(cached_id) {
+        let id = cached_id.to_owned()
+        for i in 0..state.images.len() {
+            if state.images[i].id == id {
+                return std.f64.max(0.75, state.images[i].width.to_f64() * 0.75)
+            }
+        }
+    }
+    let svg_nat: Option<SvgNatural> = if state.ext_images.named_index(url) is .Some(i) {
+        if state.ext_images.named[i].svg.is_empty() {
+            return std.f64.max(0.75, state.ext_images.named[i].image.width.to_f64() * 0.75)
+        }
+        .Some(svg_markup_natural_size(state.ext_images.named[i].svg))
+    } else if data_uri_svg_head(uri, 16384u64) is .Some(head) {
+        .Some(svg_markup_natural_size(head))
+    } else {
+        .None
+    }
+    if svg_nat is .Some(nat) {
+        if nat.width < 0.0 && nat.height < 0.0 && nat.ratio > 0.0 {
+            return 0.0
+        }
+        let (sw, _) = svg_default_sizing(nat, -1.0, -1.0, 225.0, 112.5)
+        return sw
+    }
+    if data_uri_raster_size(uri, 131072u64) is .Some((w, _)) {
+        return std.f64.max(0.75, w.to_f64() * 0.75)
+    }
+    0.0
+}
+
 // The box of a content picture: an anonymous replaced element at the picture's natural size
 // (CSS Generated Content 3 §2: width / height of the pseudo-element do not scale it), inheriting
 // from the pseudo-element. .None when the picture cannot be loaded (Chrome draws nothing).
@@ -2156,6 +2199,31 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
                 let w_max = std.f64.max(0.0, iw.max_w + edges)
                 return PseudoIntrinsic { iw: IntrinsicWidths { min_w: w_min, max_w: w_max }, lead_ws, trail_ws }
             }
+            if pseudo_content_has_image(ps) {
+                // Pictures are atomic inlines: each one is a min-content piece, and they add up
+                // with the text on one line (with the inline margins at the ends). White space
+                // next to a picture at an end of the content is not at the line's edge.
+                let nt = ps.content.len()
+                let img_first = nt > 0u64 && (ps.content[0] is ContentToken.Image { .. })
+                let img_last = nt > 0u64 && (ps.content[nt - 1u64] is ContentToken.Image { .. })
+                let sp_w = if (img_first && lead_ws) || (img_last && trail_ws) {
+                    measure_text_intrinsic(fonts, "a a", ps, state.hyph).max_w - measure_text_intrinsic(fonts, "aa", ps, state.hyph).max_w
+                } else {
+                    0.0
+                }
+                let n_sp = (if img_first && lead_ws { 1.0 } else { 0.0 }) + (if img_last && trail_ws { 1.0 } else { 0.0 })
+                let pm = iw.min_w
+                let px = iw.max_w + sp_w * n_sp
+                for t in ps.content {
+                    if t is ContentToken.Image { url } {
+                        let w = content_image_intrinsic_w(state, url)
+                        pm = std.f64.max(pm, w)
+                        px = px + w
+                    }
+                }
+                let mm = ml + mr
+                return PseudoIntrinsic { iw: IntrinsicWidths { min_w: pm + mm, max_w: px + mm }, lead_ws, trail_ws }
+            }
             return PseudoIntrinsic { iw, lead_ws, trail_ws }
         }
     }
@@ -2167,6 +2235,19 @@ priv fn measure_node_intrinsic(
     fonts: FontRegistry,
     node_id: u32,
     depth: u32,
+) -> IntrinsicWidths {
+    measure_node_intrinsic_impl(state, fonts, node_id, depth, false)
+}
+
+// `content_only`: the widths of the node's content (with its padding, border and margins), not
+// of a width it sets itself: a table cell's min-content contribution (Blink: a fixed-width
+// column still shrinks to its content's min-content in a table too narrow for its widths).
+priv fn measure_node_intrinsic_impl(
+    state: LayoutState,
+    fonts: FontRegistry,
+    node_id: u32,
+    depth: u32,
+    content_only: bool,
 ) -> IntrinsicWidths {
     if depth > 48u32 {
         return IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
@@ -2199,7 +2280,7 @@ priv fn measure_node_intrinsic(
     let h_margin = std.f64.max(0.0, margin.left) + std.f64.max(0.0, margin.right)
 
     // Explicit Pt width short-circuits intrinsic width
-    if s.width.kind == LengthKind.Pt {
+    if s.width.kind == LengthKind.Pt && !content_only {
         let cw = to_content_w(s, s.width.value, pad, border)
         let outer = cw + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
@@ -4655,6 +4736,12 @@ priv fn push_styled_atom(
     })
 }
 
+// The most inline pieces (words, spaces) one block's lines are laid out from at once: about
+// 30,000 words. Each piece costs about 330 bytes, twice while its lines are broken, so a block
+// of 400,000 words (2 MB of text in one <p>) would need over 500 MB: a 80 MB engine trapped.
+// Past this a block's text is cut and the render warns, so the caller can use another renderer.
+priv const MAX_INLINE_ATOMS: u64 = 60000
+
 priv fn push_text_atoms(
     mut atoms: Vec<InlineAtom>,
     mut fonts: FontRegistry,
@@ -4863,6 +4950,11 @@ priv fn push_text_atoms_impl(
     let n = text.len()
     let i: u64 = 0
     while i < n {
+        if atoms.len() >= MAX_INLINE_ATOMS {
+            // Too much text in one block to lay out within the memory cap: the rest is left out
+            // (flush_block_frame_inline warns).
+            break
+        }
         let b = text.byte(i)
         if b == 10u8 && preserve_nl {
             push_plain_atom(mut atoms, InlineAtomKind.HardBreak, props, font_id, 0.0, ascent, descent, lh, link_href)
@@ -9161,6 +9253,9 @@ priv const MC_NO_BREAK: u64 = 0xFFFFFFFFFFFFFFFFu64
 // like Blink, but only in columns at least four times as tall as the group
 // (`rep_ts`, `rep_bs`): the header moves the content after the break down by
 // `rep_t`, the footer ends this column `rep_b` lower (see mc_brk_at).
+// The break after a block that ends with lines and block-end padding or
+// border records where its last line ends (`lb`, else -1) and that run of
+// lines (`lrun`): see mc_fill_at.
 @derive(Copy)
 priv struct McBreak {
     b: f64
@@ -9177,6 +9272,8 @@ priv struct McBreak {
     rep_ts: f32
     rep_b: f32
     rep_bs: f32
+    lb: f32
+    lrun: u32
 }
 
 // A run of lines (the lines of one paragraph): its extent, length, orphans,
@@ -9210,7 +9307,7 @@ priv struct McPos {
 priv fn mc_brk(b: f64, t: f64, appeal: u8, elastic: bool) -> McBreak {
     McBreak {
         b, t, appeal, elastic, run: 0u32, k: 0u32, n: 0u32, orphans: 0u32, widows: 0u32
-        forced: false, rep_t: 0.0f32, rep_ts: 0.0f32, rep_b: 0.0f32, rep_bs: 0.0f32
+        forced: false, rep_t: 0.0f32, rep_ts: 0.0f32, rep_b: 0.0f32, rep_bs: 0.0f32, lb: -1.0f32, lrun: 0u32
     }
 }
 
@@ -9349,6 +9446,8 @@ priv fn mc_collect_breaks(
     let run_start: u64 = 0
     let run_end: u64 = 0
     for i in 0..n {
+        let end_lb: f64 = -1.0
+        let end_lrun: u32 = 0u32
         let is_line = boxes[i].kind == BoxKind.TextLine
         if is_line && (i == 0u64 || boxes[i - 1u64].kind != BoxKind.TextLine) {
             run_start = i
@@ -9382,6 +9481,15 @@ priv fn mc_collect_breaks(
                 boxes[i].children.view_of(), styles, edges, extras, std.num.max(1u64, cs.orphans.to_u64()),
                 std.num.max(1u64, cs.widows.to_u64()), ccap, depth + 1u32, boxes[i].style_id, mut out, mut solids, mut runs,
             )
+            let kids_e = boxes[i].children.view_of()
+            let last_kid = kids_e[kids_e.len() - 1u64]
+            let last_bot = last_kid.rect.y + last_kid.rect.h
+            if cs.height.is_auto() && last_kid.kind == BoxKind.TextLine
+                && boxes[i].rect.y + boxes[i].rect.h > last_bot + MC_EPS
+            {
+                end_lb = last_bot
+                end_lrun = runs.len().to_u32()
+            }
             if !avoid && !cs.height.is_auto() {
                 // A fixed-height block can break in the space below its content.
                 let e = edges.edges[boxes[i].edges_id.to_u64()]
@@ -9435,6 +9543,10 @@ priv fn mc_collect_breaks(
                 }
             }
             br.appeal = appeal
+            if end_lrun > 0u32 && !br.forced {
+                br.lb = end_lb.to_f32()
+                br.lrun = end_lrun
+            }
             mc_push_break(mut out, br)
         }
     }
@@ -9660,6 +9772,28 @@ priv fn mc_fill_at(breaks: [McBreak], start: McPos, flow_end: f64, h: f64, max_c
             }
             j = j + 1u64
         }
+        // Like Blink: when a block's last line fits in the column but its
+        // block-end padding or border does not, the block breaks inside, at
+        // its own best break between lines, even when a break before the
+        // block would be better (orphans, widows).
+        if j < nb && breaks[j].lrun > 0u32 && breaks[j].lb.to_f64() <= limit + MC_EPS {
+            let ib: u64 = MC_NO_BREAK
+            let ia: u8 = 0u8
+            for q in k..j {
+                if breaks[q].run == breaks[j].lrun && breaks[q].b > s + MC_EPS {
+                    let ap = mc_appeal(breaks[q], col)
+                    if ib == MC_NO_BREAK || ap >= ia {
+                        ib = q
+                        ia = ap
+                    }
+                }
+            }
+            if ib != MC_NO_BREAK {
+                best = ib
+                best_pos = breaks[ib].b
+                best_appeal = ia
+            }
+        }
         let sh = 0.0
         if best == MC_NO_BREAK {
             best = k
@@ -9678,7 +9812,10 @@ priv fn mc_fill_at(breaks: [McBreak], start: McPos, flow_end: f64, h: f64, max_c
                 let m = best + 1u64
                 while m < nb {
                     if breaks[m].b > limit + MC_EPS && mc_appeal(breaks[m], col) >= want {
-                        nxt = breaks[m].b
+                        // Blink stretches the columns by what the first line
+                        // that did not fit needs, not by the padding or border
+                        // after it.
+                        nxt = if breaks[m].lrun > 0u32 && breaks[m].lb.to_f64() > limit + MC_EPS { breaks[m].lb.to_f64() } else { breaks[m].b }
                         break
                     }
                     m = m + 1u64
@@ -11389,14 +11526,16 @@ priv fn finish_block_child(
     }
     let has_clearance = clear_y > f.cursor_y + hyp_adv + 0.001
     // Blink also takes a self-collapsing child as cleared when the floats it clears reach below
-    // the parent's content top plus the margins before it, as if the earlier in-flow content took
-    // no space (probed: float, <p> with a bottom margin, then `<div style="clear:both">`: the
-    // next block's top margin no longer collapses with the <p>'s).
+    // the parent's border-box top plus the margins before it, as if the earlier in-flow content
+    // and the parent's top border and padding took no space (probed: float, <p> with a bottom
+    // margin, then `<div style="clear:both">`: the next block's top margin no longer collapses
+    // with the <p>'s; a float reaching exactly that far is not cleared).
+    let parent_top = f.setup.content_y - f.setup.border.top - f.setup.pad.top
     let self_cleared = child_is_self_collapsing
         && !has_clearance
         && clear_y > NO_CLEARANCE
         && (f.has_prev_block || prevent_top_collapse)
-        && clear_y >= f.setup.content_y + hyp_adv - 0.01
+        && clear_y > parent_top + hyp_adv + 0.001
     if has_clearance || self_cleared {
         let top_y = std.f64.max(clear_y, f.cursor_y + hyp_adv)
         let child_x = f.setup.content_x + float_extra_x + ml
@@ -11970,6 +12109,9 @@ priv fn flush_block_frame_inline(
         frame.clear_strut = false
     }
     let flush_atoms = std.mem.take(mut frame.pending_inline)
+    if flush_atoms.len() >= MAX_INLINE_ATOMS {
+        push_warning_once(mut state, "content too large: a block holds more than 30000 words; its text is cut")
+    }
     let in_floats = std.mem.take(mut frame.inline_floats)
     // ::first-line: these atoms start the block's first line when no line or in-flow block came
     // before; the ::first-line is the block's own or that of an ancestor whose first line it is
@@ -12230,7 +12372,8 @@ priv fn block_is_quirky_container(state: LayoutState, node_id: u32) -> bool {
 // (ComputedStyle.margin_top_quirk), which a quirky container drops.
 priv fn quirky_collapsed_margin_top(state: LayoutState, cid: u32, cb_w: f64, depth: u32) -> (f64, f64) {
     let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
-    let mt = if cs.margin_top.is_auto() { 0.0 } else { cs.margin_top.resolve(cb_w) }
+    // As resolve_margin quantizes the box's margins (to LayoutUnits)
+    let mt = if cs.margin_top.is_auto() { 0.0 } else { blink_layout_unit_signed_pt(cs.margin_top.resolve(cb_w)) }
     let kept = if cs.margin_top_quirk { 0.0 } else { mt }
     let pad = resolve_padding(cs, cb_w)
     let bdr = resolve_border(cs)
@@ -12265,6 +12408,65 @@ priv fn quirky_collapsed_margin_top(state: LayoutState, cid: u32, cb_w: f64, dep
         return (collapse_margins(mt, c_all), collapse_margins(kept, c_kept))
     }
     (mt, kept)
+}
+
+// The bottom margin block `cid` carries down through margin collapsing (through its last
+// in-flow block children while no border, padding, set height or new formatting context is
+// between), and the same without the quirky UA bottom margins (margin_bottom_quirk), which a
+// quirky container drops at its end (Blink NGMarginStrut::QuirkyContainerSum).
+priv fn quirky_collapsed_margin_bottom(state: LayoutState, cid: u32, cb_w: f64, depth: u32) -> (f64, f64) {
+    let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+    let mb = if cs.margin_bottom.is_auto() { 0.0 } else { blink_layout_unit_signed_pt(cs.margin_bottom.resolve(cb_w)) }
+    let kept = if cs.margin_bottom_quirk { 0.0 } else { mb }
+    let pad = resolve_padding(cs, cb_w)
+    let bdr = resolve_border(cs)
+    let flows_through = cs.display == Display.Block || (cs.display == Display.ListItem && !cs.list_style_inside)
+    if !flows_through || cs.overflow != Overflow.Visible || pad.bottom > 0.0 || bdr.bottom > 0.0 || !cs.height.is_auto()
+        || depth >= 8u32
+    {
+        return (mb, kept)
+    }
+    let last = quirky_last_inflow_block(state, cid)
+    if last == DOM_NONE {
+        return (mb, kept)
+    }
+    let (c_all, c_kept) = quirky_collapsed_margin_bottom(state, last, cb_w, depth + 1u32)
+    (collapse_margins(mb, c_all), collapse_margins(kept, c_kept))
+}
+
+// The last in-flow child of `pid` when it is a block (skipping white space, floats and
+// out-of-flow boxes), else DOM_NONE (text or an inline-level box ends it).
+priv fn quirky_last_inflow_block(state: LayoutState, pid: u32) -> u32 {
+    let found: u32 = DOM_NONE
+    let ch = state.dom.first_child(pid)
+    while ch != DOM_NONE {
+        let n = state.dom.nodes[ch.to_u64()]
+        if n.kind == NodeKind.Text {
+            if !is_ascii_whitespace_only(state.dom.node_text(ch)) {
+                found = DOM_NONE
+            }
+        } else if n.kind == NodeKind.Element && !is_skipped_tag(state.dom.node_tag(ch)) {
+            let chs = state.styled.pool.styles[state.styled.node_style_id(ch).to_u64()]
+            let out_of_flow = chs.display == Display.None || chs.position == Position.Absolute
+                || chs.position == Position.Fixed || chs.float != FloatKind.None
+            if !out_of_flow {
+                found = if is_inline_level_display(chs.display) { DOM_NONE } else { ch }
+            }
+        }
+        ch = state.dom.next_sibling(ch)
+    }
+    found
+}
+
+// Quirks mode: the margin that ends quirky container `node_id` (a table cell) without the
+// quirky UA margins of its last children, when `end_m` is the margin they collapse to.
+priv fn quirky_container_end_margin(state: LayoutState, node_id: u32, cb_w: f64, end_m: f64) -> f64 {
+    let last = quirky_last_inflow_block(state, node_id)
+    if last == DOM_NONE {
+        return end_m
+    }
+    let (all_m, kept_m) = quirky_collapsed_margin_bottom(state, last, cb_w, 0u32)
+    if std.f64.abs(all_m - end_m) < 0.01 { kept_m } else { end_m }
 }
 
 // CSS 2.1 §9.5.2: the y the border edge of a block with `clear` must reach
@@ -12734,7 +12936,16 @@ priv fn layout_block_push_into(
             place_leftover_inline_floats(mut state, mut frame)
             if frame.has_prev_block {
                 if frame.setup.has_bot_collapse_barrier || frame.clear_strut {
-                    frame.cursor_y = frame.cursor_y + frame.prev_margin_bottom
+                    // Quirks mode: a table cell drops the quirky UA bottom margins that end it
+                    // (the body's end margins collapse away into the page anyway).
+                    let end_m = if state.dom.quirks && !frame.clear_strut && frame.setup.is_body_or_cell
+                        && block_is_quirky_container(state, frame.node_id)
+                    {
+                        quirky_container_end_margin(state, frame.node_id, frame.setup.flow_w, frame.prev_margin_bottom)
+                    } else {
+                        frame.prev_margin_bottom
+                    }
+                    frame.cursor_y = frame.cursor_y + end_m
                 } else if !frame.setup.is_body_or_cell {
                     frame.margin.bottom = collapse_margins(frame.margin.bottom, frame.prev_margin_bottom)
                 }
@@ -15897,7 +16108,7 @@ priv fn table_cell_col_contrib(
             fixed = if cs.box_sizing == BoxSizing.BorderBox { aw } else { aw + content_box_add }
         }
     }
-    let iw = measure_node_intrinsic(state, fonts, cell.node_id, 0u32)
+    let iw = measure_node_intrinsic_impl(state, fonts, cell.node_id, 0u32, true)
     let collapse_trim = if is_collapse { 0.5 * (cell_bl + cell_br) } else { 0.0 }
     let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim)
     let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim)
@@ -18423,11 +18634,13 @@ priv fn pseudo_content_is_empty_text(ps: ComputedStyle) -> bool {
 // Whether a ::before / ::after in wrapping context `ctx` is laid out as a box of its own, like
 // a child element with the pseudo-element's style: every flex or grid item, and in normal
 // flow a fixed one, a float, or a text inline-block, block, flex or grid (which then size,
-// pad, frame, float and align like an element). Plain inline ones, pictures, absolute ones
-// (position_absolute_pseudo_box), `content: ""` boxes in flow (build_empty_pseudo_box) and
-// table displays keep the pseudo-element paths.
+// pad, frame, float and align like an element); with pictures too (the pictures become inline
+// content of that box, at their natural size, as in Chrome). Plain inline ones, absolute ones
+// (position_absolute_pseudo_box), pictures in flow that are not floated or fixed
+// (push_pseudo_content_atoms), `content: ""` boxes in flow (build_empty_pseudo_box) and table
+// displays keep the pseudo-element paths.
 priv fn anon_pseudo_takes_own_box(ps: ComputedStyle, ctx: u8) -> bool {
-    if pseudo_content_has_image(ps) || ps.position == Position.Absolute {
+    if ps.position == Position.Absolute {
         return false
     }
     if ctx == ANON_CTX_FLEX || ctx == ANON_CTX_GRID {
@@ -18439,7 +18652,7 @@ priv fn anon_pseudo_takes_own_box(ps: ComputedStyle, ctx: u8) -> bool {
     if ps.float != FloatKind.None || ps.position == Position.Fixed {
         return true
     }
-    if pseudo_content_is_empty_text(ps) {
+    if pseudo_content_is_empty_text(ps) || pseudo_content_has_image(ps) {
         return false
     }
     ps.display == Display.InlineBlock

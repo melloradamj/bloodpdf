@@ -1095,6 +1095,24 @@ test "engine registered image beside a streamed table is written from the regist
     assert engine_test_bytes_equal(reg.pdf_bytes.view_of(), again.pdf_bytes.view_of())
 }
 
+// One block with far more words than fit the memory cap (a 2 MB <p> trapped an 80 MB engine):
+// its text is cut and the render warns instead; a block under the limit does not warn.
+test "engine a block with too many words warns and its text is cut" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let big = "<html><body><p>"
+    for _i in 0..40000 { big.push("word ") }
+    big.push("</p></body></html>")
+    let res = render_html_to_pdf_with_registries(big, RenderOptions.default(), mut fonts, mut imgs)
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0].starts_with("content too large")
+    let small = "<html><body><p>"
+    for _i in 0..2000 { small.push("word ") }
+    small.push("</p></body></html>")
+    let res2 = render_html_to_pdf_with_registries(small, RenderOptions.default(), mut fonts, mut imgs)
+    assert res2.warnings.is_empty()
+}
+
 test "engine bloodpdf scheme reference to an unregistered image warns once per name" {
     let fonts = FontRegistry.new()
     let imgs = ImageCache.new()

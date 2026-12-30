@@ -3024,6 +3024,36 @@ test "goldmine inline BiDi: bdi isolate, bdo override, dir=auto" {
     assert auto_runs[0].x > 100.0
 }
 
+test "layout multi-column breaks a block before its last line when only its end border misses the column" {
+    // Blink stretches balanced columns until the next line fits, not the
+    // border below it; the block then breaks before its last line (an
+    // orphan) instead of moving whole to the next column.
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; margin-bottom: 20pt; }
+      .mc div { margin: 0 0 6pt 0; }
+      .e div { border-bottom: 1pt solid #888; }
+    </style></head><body>
+      <div id="mc1" class="mc e"><div>a1<br>a2</div><div id="b2">b1<br>b2</div><div>c1<br>c2</div></div>
+      <div id="mc2" class="mc"><div>a1<br>a2</div><div id="d2">b1<br>b2</div><div>c1<br>c2</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc1 = lt_must_id(lo, "mc1")
+    let r1: Vec<Rect> = []
+    lt_collect_lines(mc1, mut r1)
+    assert lt_count_lines_at_x(r1.view_of(), mc1.rect.x) == 3u32
+    assert lt_count_lines_at_x(r1.view_of(), mc1.rect.x + 110.0) == 3u32
+    assert lt_approx(lt_must_id(lo, "b2").rect.x, mc1.rect.x, 0.5)
+    // Without the border the two-line block is kept whole (orphans).
+    let mc2 = lt_must_id(lo, "mc2")
+    let r2: Vec<Rect> = []
+    lt_collect_lines(mc2, mut r2)
+    assert lt_count_lines_at_x(r2.view_of(), mc2.rect.x) == 4u32
+    assert lt_count_lines_at_x(r2.view_of(), mc2.rect.x + 110.0) == 2u32
+}
+
 test "goldmine pre-wrap hanging trailing spaces justify & multicol orphans/widows" {
     // 1. white-space: pre-wrap + text-align: justify matches white-space: normal line widths
     let html_pw = "<div id=\"pw\" style=\"width:120pt;font-size:10pt;white-space:pre-wrap;text-align:justify;\">one two three four five six seven eight nine ten</div><div id=\"nm\" style=\"width:120pt;font-size:10pt;white-space:normal;text-align:justify;\">one two three four five six seven eight nine ten</div>"
@@ -4609,6 +4639,35 @@ test "layout float after inline text sits on that line when it fits like Chrome"
     assert lines6[lines6.len() - 1u64].y >= f6.rect.y + f6.rect.h - 0.01
 }
 
+// Quirks mode in Chrome: a table cell's `height` includes its padding and border, and a cell drops
+// the quirky UA bottom margin of a <p> (or <pre>) that ends it, also through a <div> or a list
+// item; the bottom margins of lists and headings are not quirky and stay. min-height does not
+// apply to table cells in either mode.
+test "layout quirks mode table cell height and end margins like Chrome" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 16px; } table { border-collapse: separate; border-spacing: 0; }
+      td { padding: 0; vertical-align: top; } p, li { height: 10px; }
+    </style></head><body>
+      <table><tr><td id="h" style="height:120px;padding:5px;border:2px solid">x</td></tr></table>
+      <table><tr><td id="m" style="min-height:120px">x</td></tr></table>
+      <table><tr><td id="p"><div><p>a</p></div></td></tr></table>
+      <table><tr><td id="u"><ul><li><p>a</p></li></ul></td></tr></table>
+      <table><tr><td id="pp" style="padding:3px"><p>a</p></td></tr></table>
+    </body></html>
+    """
+    let q = lt_run_layout_quirks(html, 400.0, 800.0)
+    let s = lt_run_layout(html, 400.0, 800.0)
+    assert lt_approx(lt_must_id(q, "h").rect.h, 90.0, 0.01)
+    assert lt_approx(lt_must_id(s, "h").rect.h, 100.5, 0.01)
+    assert lt_must_id(s, "m").rect.h < 30.0
+    // <p>: 10px, its 16px bottom margin dropped (top too: quirky at the cell's start)
+    assert lt_approx(lt_must_id(q, "p").rect.h, 7.5, 0.01)
+    // <ul>: its 16px bottom margin stays
+    assert lt_approx(lt_must_id(q, "u").rect.h, 19.5, 0.01)
+    assert lt_approx(lt_must_id(q, "pp").rect.h, 12.0, 0.01)
+}
+
 // Blink's line height quirk (quirks.spec.whatwg.org §3.3), measured in Chrome without a doctype:
 // a line with only an image (or inline-block) is the image's height, in a div and in a table cell
 // (20px, not 24px with Inter 16px); a doctype keeps the strut.
@@ -5418,6 +5477,38 @@ priv fn lt_rect_is(r: Rect, w: f64, h: f64) -> bool {
     lt_approx(r.w, w, 0.02) && lt_approx(r.h, h, 0.02)
 }
 
+// A ::before / ::after with content: url() that is a flex or grid item, a float or fixed keeps
+// its own box (padding, border, size), with the picture inside at its natural size, and the
+// picture counts in the box's shrink-to-fit width (it used to be a bare picture in the line).
+test "content url pseudo-elements in flex, grid and floats keep their box" {
+    let u = lt_svg_uri("width='16' height='16'")
+    let png = lt_make_rgb_png_data_uri(20u32, 10u32)
+    let html = lt_svg_img_page("""
+    <style>
+      .r { display: flex; width: 300px; }
+      .r::before { content: url("$u"); padding: 6px; }
+      .g { display: grid; grid-template-columns: auto 1fr; width: 300px; }
+      .g::before { content: url("$png"); border: 2px solid red; }
+      .f::before { content: url("$u"); float: left; padding: 4px; border: 1px solid #999; margin-right: 8px; }
+      .b { display: flex; width: 300px; }
+      .b::before { content: url("$u") " L"; }
+    </style>
+    <div class="r"><span id="t1">x</span></div>
+    <div class="g"><span id="t2">x</span></div>
+    <p class="f"><span id="t3" style="display:inline-block">x</span></p>
+    <div id="bb" class="b"><span>x</span></div>
+    """)
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // 16px picture + 2 x 6px padding
+    assert lt_approx(lt_must_id(lo, "t1").rect.x, 21.0, 0.01)
+    // 20px picture + 2 x 2px border
+    assert lt_approx(lt_must_id(lo, "t2").rect.x, 18.0, 0.01)
+    // 16px + 2 x 4px + 2 x 1px + 8px margin
+    assert lt_approx(lt_must_id(lo, "t3").rect.x, 25.5, 0.1)
+    // The space after the picture counts: "L" stays on the picture's line (one line, not two).
+    assert lt_must_id(lo, "bb").rect.h < 20.0
+}
+
 // The first ClipRect of a box's own draw commands (an SVG picture's viewport), if any.
 priv fn lt_first_clip(lo: LayoutOutput, b: LayoutBox, skip: u64) -> Option<Rect> {
     if b.extra_id == BOX_EXTRA_NONE { return .None }
@@ -5751,27 +5842,87 @@ test "layout: a fieldset or button whose borders the page removes draws none" {
     assert lt_count_fill_color(page, Color.rgb(148u8, 163u8, 184u8)) == 0u32
 }
 
+// The hole points of the even-odd clip paths an inset shadow fills through: every MoveTo.
+priv fn lt_inset_clip_moves(page: PageDisplayList) -> Vec<(f64, f64, u32)> {
+    let out: Vec<(f64, f64, u32)> = []
+    for cmd in page.commands {
+        if cmd is DrawCommand.ClipPath { ops, fill_rule } {
+            if fill_rule == FillRule.EvenOdd {
+                let curves: u32 = 0u32
+                for op in ops {
+                    if op is PathOp.CurveTo { .. } { curves += 1u32 }
+                }
+                for op in ops {
+                    if op is PathOp.MoveTo { x, y } { out.push((x, y, curves)) }
+                }
+            }
+        }
+    }
+    out
+}
+
 // Tailwind v3's ring is `inset 0 0 0 0px #fff, inset 0 0 0 1px <color>` with ring-inset: the
-// 0px shadow paints nothing and the 1px one is 1px (0.75pt) wide.
+// 0px shadow paints nothing and the 1px one is 1px (0.75pt) wide: the box filled outside a hole
+// 0.75pt in from each side.
 test "paint: an inset box-shadow band is as wide as its spread" {
     let html = """
     <html><body style="margin:0"><div style="width:100pt;height:50pt;box-shadow:inset 0 0 0 0px #00ff00, inset 0 0 0 1px #ff0000"></div></body></html>
     """
     let page = lt_paint_single_page(html, 400.0, 400.0)
     assert lt_count_fill_color(page, Color.rgb(0u8, 255u8, 0u8)) == 0u32
-    let n: u32 = 0u32
+    assert lt_count_fill_color(page, Color.rgb(255u8, 0u8, 0u8)) == 1u32
+    let moves = lt_inset_clip_moves(page)
+    let hole = false
+    for m in moves {
+        let (x, y, _) = m
+        if lt_approx(x, 0.75, 0.001) && lt_approx(y, 0.75, 0.001) { hole = true }
+    }
+    assert hole
+}
+
+// Chrome prints page content clipped to the page area: nothing shows left of it or above it
+// (a scaled box past the left edge, outside list markers in the margin). A page whose content
+// may reach there is clipped at the page area's left and top edges; other pages get no clip.
+priv fn lt_has_page_edge_clip(page: PageDisplayList) -> bool {
     for cmd in page.commands {
-        match cmd {
-            DrawCommand.FillRect { rect, color, .. } => {
-                if color == Color.rgb(255u8, 0u8, 0u8) {
-                    n += 1u32
-                    assert lt_approx(std.f64.min(rect.w, rect.h), 0.75, 0.001)
-                }
-            }
-            _ => ()
+        if cmd is DrawCommand.ClipRect { rect, .. } {
+            if lt_approx(rect.x, 0.0, 0.001) && lt_approx(rect.y, 0.0, 0.001) && rect.w >= 1.0e5 { return true }
         }
     }
-    assert n == 4u32
+    false
+}
+
+test "paint: page content is clipped at the page area's left and top edges when it may reach past them" {
+    let scaled = lt_paint_single_page("<html><body style=\"margin:0\"><div style=\"width:100pt;height:20pt;background:#00f;transform:scale(1.5)\">c</div></body></html>", 400.0, 400.0)
+    assert lt_has_page_edge_clip(scaled)
+    let marker = lt_paint_single_page("<html><body style=\"margin:0\"><ul style=\"margin:0;padding:0\"><li>item</li></ul></body></html>", 400.0, 400.0)
+    assert lt_has_page_edge_clip(marker)
+    let plain = lt_paint_single_page("<html><body style=\"margin:0\"><div style=\"width:100pt;height:20pt;background:#00f\">c</div></body></html>", 400.0, 400.0)
+    assert !lt_has_page_edge_clip(plain)
+    // a drop-shadow filter or a border-image outset (merged paint-effects / masks-clipping) can
+    // reach past the edges too
+    let shadowed = lt_paint_single_page("<html><body style=\"margin:0\"><div style=\"width:100pt;height:20pt;background:#00f;filter:drop-shadow(-4px -4px 0 red)\">c</div></body></html>", 400.0, 400.0)
+    assert lt_has_page_edge_clip(shadowed)
+    let outset = lt_paint_single_page("<html><body style=\"margin:0\"><div style=\"width:100pt;height:20pt;border:4px solid;border-image:linear-gradient(red, blue) 1;border-image-outset:6px\">c</div></body></html>", 400.0, 400.0)
+    assert lt_has_page_edge_clip(outset)
+}
+
+// CSS Backgrounds 3 §7.1.3: an inset shadow's hole is the padding box shrunk by the spread with
+// the padding box's corner radii less the spread, so a rounded ring has rounded inner corners
+// (it used to be four straight bands with square inner corners). Borders are outside it.
+test "paint: an inset ring on a rounded box has rounded inner corners inside the border" {
+    let html = """
+    <html><body style="margin:0"><div style="width:100pt;height:50pt;border-radius:16px;border:2px solid #000;box-shadow:inset 0 0 0 4px #ff0000"></div></body></html>
+    """
+    let page = lt_paint_single_page(html, 400.0, 400.0)
+    // Padding box from (1.5, 1.5), radii 10.5pt; hole from (4.5, 4.5) with radii 7.5pt: its
+    // path starts after the top-left curve, at (12, 4.5), and has four corner curves.
+    let found = false
+    for m in lt_inset_clip_moves(page) {
+        let (x, y, curves) = m
+        if lt_approx(x, 12.0, 0.001) && lt_approx(y, 4.5, 0.001) && curves >= 4u32 { found = true }
+    }
+    assert found
 }
 
 // CSS Text 3 §5.1: a soft wrap opportunity before and after each atomic inline, even with no
@@ -5821,6 +5972,49 @@ test "content after an empty cleared block starts from its top margin edge" {
     assert lt_approx(cw.h, 19.5, 0.01)
     let _ = lt_must_id(lo, "c")
     assert lt_approx(lt_must_id(lo, "cp").rect.y - (cw.y + cw.h), 4.5, 0.01)
+}
+
+// A fixed-width cell's min-content contribution is its content's, not its width (Blink): in a
+// table too narrow for its columns' widths, fixed columns shrink like the others instead of
+// making the table overflow (and the printed page shrink to fit it).
+test "layout table fixed-width columns shrink to fit a narrower table" {
+    let html = """
+    <html><body style="margin:0;font-family:Helvetica;font-size:12px">
+    <table id="t" style="border-collapse:collapse"><tr><td id="a" style="width:400pt;padding:0">aaa</td><td id="b" style="width:400pt;padding:0">bbb</td></tr></table>
+    <table id="u" style="border-collapse:collapse;width:100%"><tr><td id="c" style="width:28pt;padding:0 6pt;box-sizing:border-box"><span style="display:inline-block;width:12pt;height:12pt"></span></td><td style="padding:0"><div style="width:600pt;height:5pt"></div></td></tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "t").rect.w, 500.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 250.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 250.0, 0.5)
+    // Over-wide content elsewhere: the fixed 28pt column keeps only its content's 24pt.
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 24.0, 0.5)
+}
+
+// Blink takes an empty `clear` block as cleared when the float reaches strictly below the
+// parent's border-box top plus the margins collapsed before it: a float ending exactly there
+// is not cleared (its margins collapse through with the next block's), and the parent's top
+// border and padding do not count.
+test "an empty clear block is cleared only by a float below the parent border-box top plus its margins" {
+    let html = """
+    <html><head><style>body{margin:0;font-family:Helvetica;font-size:12px}.box{border:1px solid #999;width:300px}.f{float:left;width:60px}p{margin:16px 0;height:10px}.c{clear:both;margin-top:10px}</style></head><body>
+    <div class="box"><div style="height:40px"></div><div><div class="f" style="height:20px"></div><p id="pa" style="margin:0 0 20px">a</p><div class="c"></div><p id="ap">x</p></div></div>
+    <div class="box" style="padding-top:6px"><div class="f" style="height:23px"></div><p id="pb" style="margin:0 0 30px">b</p><div class="c"></div><p id="bp">x</p></div>
+    <div class="box" style="padding-top:6px"><div class="f" style="height:24px"></div><p id="pc" style="margin:0 0 30px">c</p><div class="c"></div><p id="cp">x</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // Float bottom = wrapper top + 20px = the <p>'s 20px margin: not cleared, all the margins
+    // collapse.
+    let pa = lt_must_id(lo, "pa").rect
+    assert lt_approx(lt_must_id(lo, "ap").rect.y - (pa.y + pa.h), 15.0, 0.01)
+    // 1px border + 6px padding + 23px float = 30px: not cleared; 24px: cleared, and the next
+    // <p> starts 16px below the clear block's top margin edge (6px lower).
+    let pb = lt_must_id(lo, "pb").rect
+    assert lt_approx(lt_must_id(lo, "bp").rect.y - (pb.y + pb.h), 22.5, 0.01)
+    let pc = lt_must_id(lo, "pc").rect
+    assert lt_approx(lt_must_id(lo, "cp").rect.y - (pc.y + pc.h), 27.0, 0.01)
 }
 
 // CSS Grid §6.2 / Box Alignment §6.1: `normal` self-alignment (the initial value) stretches a

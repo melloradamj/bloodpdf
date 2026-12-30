@@ -1892,6 +1892,9 @@ pub struct ComputedStyle {
     // color-scheme resolves to dark (inherited): light-dark() takes its dark colour and system
     // colours their dark forms
     pub dark_scheme: bool = false
+    // Quirks mode: margin-bottom is the UA's quirky one (<p>, <pre>), which a table cell drops
+    // at its end.
+    pub margin_bottom_quirk: bool = false
     pub text_indent_pct: f64
     // display: contents (with display Inline): the element makes no box of its own; the layout's
     // DOM fixup lays its children out in its place (contents_fixup_dom)
@@ -2615,7 +2618,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !len_eq(a.background_position.y, b.background_position.y)
         || a.background_repeat != b.background_repeat
         || !len_eq(a.vertical_align_offset, b.vertical_align_offset)
-        || a.margin_top_quirk != b.margin_top_quirk || a.transform_3d != b.transform_3d
+        || a.margin_top_quirk != b.margin_top_quirk || a.margin_bottom_quirk != b.margin_bottom_quirk || a.transform_3d != b.transform_3d
         || a.blend_mode != b.blend_mode || a.paint_fx != b.paint_fx
         || a.bg_blend != b.bg_blend
         || !filter_ops_eq(a.filters.view_of(), b.filters.view_of())

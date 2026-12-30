@@ -673,6 +673,97 @@ priv fn page_content_clip(pb: PageBuilder) -> Rect {
     Rect { x: pb.content_x, y: pb.content_y, w, h: far }
 }
 
+// Whether anything in `boxes` may paint left of `x0` or above `y0` (the page area's start):
+// a box or text run placed there (negative margins, relative offsets, outside list markers), or
+// a transform, box-shadow, outline, text-shadow, filter or rare effect that can reach past its
+// box. Conservative.
+priv fn boxes_may_paint_before(
+    boxes: [LayoutBox],
+    x0: f64,
+    y0: f64,
+    styles: StylePool,
+    runs: TextRunPool,
+    extras: [LayoutExtra],
+    depth: u32,
+) -> bool {
+    for b in boxes {
+        if b.rect.x < x0 - 0.01 || b.rect.y < y0 - 0.01 {
+            return true
+        }
+        // Drawn markers (a list item's bullet) sit outside the box
+        if b.kind != BoxKind.Svg && b.kind != BoxKind.Image && b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len()
+            && draw_cmds_reach_before(extras[b.extra_id.to_u64()].svg_commands.view_of(), x0, y0)
+        {
+            return true
+        }
+        let s = styles.styles[b.style_id.to_u64()]
+        // filter (drop-shadow) and the rare effects (border-image outset, text stroke) can too
+        if !s.transforms.is_empty() || !s.box_shadows.is_empty() || s.outline.width > 0.0 || !s.text_shadows.is_empty()
+            || !s.filters.is_empty() || !s.fx.is_empty() || s.text_stroke_w > 0.0f32
+        {
+            return true
+        }
+        let rs = b.run_start.to_u64()
+        for ri in rs..(rs + b.run_len.to_u64()) {
+            if ri < runs.len() && runs.get(ri).x.to_f64() < x0 - 0.01 {
+                return true
+            }
+        }
+        if depth < 256u32 && boxes_may_paint_before(b.children.view_of(), x0, y0, styles, runs, extras, depth + 1u32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn draw_cmds_reach_before(cmds: [DrawCommand], x0: f64, y0: f64) -> bool {
+    for c in cmds {
+        match c {
+            DrawCommand.DrawPath { path } => {
+                for op in path.ops {
+                    match op {
+                        PathOp.MoveTo { x, y } | PathOp.LineTo { x, y } => {
+                            if x < x0 - 0.01 || y < y0 - 0.01 { return true }
+                        }
+                        PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+                            if std.f64.min(x, std.f64.min(x1, x2)) < x0 - 0.01 || std.f64.min(y, std.f64.min(y1, y2)) < y0 - 0.01 {
+                                return true
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            DrawCommand.FillRect { rect, .. } | DrawCommand.StrokeRect { rect, .. } | DrawCommand.DrawImage { rect, .. } => {
+                if rect.x < x0 - 0.01 || rect.y < y0 - 0.01 { return true }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+// Chrome prints page content clipped to the page area: nothing shows left of it or above it
+// (outside list markers in the margin, a box pulled or scaled past the edge). Clips an
+// unscaled page's content there when something may reach past (a shrunk page is clipped by
+// begin_page_content_scale). Returns whether a clip was opened (close with RestoreState).
+priv fn begin_page_edge_clip(
+    mut cmds: Vec<DrawCommand>,
+    pb: PageBuilder,
+    boxes: [LayoutBox],
+    styles: StylePool,
+    runs: TextRunPool,
+    extras: [LayoutExtra],
+) -> bool {
+    if pb.scale < 1.0 || !boxes_may_paint_before(boxes, pb.content_x, pb.content_y, styles, runs, extras, 0u32) {
+        return false
+    }
+    let far: f64 = 1.0e6
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.ClipRect { rect: Rect { x: pb.content_x, y: pb.content_y, w: far, h: far }, radii: CornerRadii.zero() })
+    true
+}
+
 // position: fixed boxes are laid out in page-box coordinates (they may sit in the margins), so
 // they are only culled against the sheet itself.
 priv fn page_sheet_clip(pw: f64, ph: f64) -> Rect {
@@ -1111,10 +1202,14 @@ priv fn flush_ready_pages(
         if needs_writer {
             paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
             begin_page_content_scale(mut p.stream_cmds, p.pages[pg_u])
+            let edge_clip = begin_page_edge_clip(mut p.stream_cmds, p.pages[pg_u], boxes.view_of(), p.style_pool, p.run_pool, p.extras.view_of())
             paint_children_z_ordered(
                 mut p.stream_cmds, move boxes, p.style_pool, p.edge_pool,
                 p.run_pool, mut p.extras, fonts, images, page_clip,
             )
+            if edge_clip {
+                p.stream_cmds.push(DrawCommand.RestoreState)
+            }
             end_page_content_scale(mut p.stream_cmds, pg_scale)
             paint_fixed_boxes_into(
                 mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
@@ -1144,6 +1239,7 @@ priv fn flush_ready_pages(
             }
             paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
             begin_page_content_scale(mut p.stream_cmds, p.pages[pg_u])
+            let edge_clip = begin_page_edge_clip(mut p.stream_cmds, p.pages[pg_u], boxes.view_of(), p.style_pool, p.run_pool, p.extras.view_of())
             let n_top = boxes.len()
             let any_z = for bi in 0..n_top {
                 if box_z_index(boxes[bi], p.extras.view_of()) != 0 {
@@ -1205,6 +1301,9 @@ priv fn flush_ready_pages(
                         flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images, page_clip)
                     }
                 }
+            }
+            if edge_clip {
+                p.stream_cmds.push(DrawCommand.RestoreState)
             }
             end_page_content_scale(mut p.stream_cmds, pg_scale)
             paint_fixed_boxes_into(
@@ -5908,12 +6007,62 @@ priv fn fx_subtree_has_blend(boxes: [LayoutBox], style_pool: StylePool, depth: u
     false
 }
 
-priv fn push_inset_fill(mut cmds: Vec<DrawCommand>, x: f64, y: f64, w: f64, h: f64, color: Color) -> () {
-    if w > 0.0 && h > 0.0 {
-        cmds.push(DrawCommand.FillRect { rect: Rect { x, y, w, h }, radii: CornerRadii.zero(), color })
+// The padding box of a border box `r` with corner radii `rad` (already clamped to `r`) and
+// border widths `bd`: each inner radius is the outer one less the border on that side
+// (CSS Backgrounds 3 §5.2).
+priv fn padding_box_and_radii(r: Rect, rad: CornerRadii, bd: EdgeValues) -> (Rect, CornerRadii) {
+    let pr = Rect {
+        x: r.x + bd.left
+        y: r.y + bd.top
+        w: std.f64.max(0.0, r.w - bd.left - bd.right)
+        h: std.f64.max(0.0, r.h - bd.top - bd.bottom)
     }
+    if rad.is_zero() {
+        return (pr, rad)
+    }
+    let tl_y = if rad.tl_y < 0.0f32 { rad.tl } else { rad.tl_y.to_f64() }
+    let tr_y = if rad.tr_y < 0.0f32 { rad.tr } else { rad.tr_y.to_f64() }
+    let br_y = if rad.br_y < 0.0f32 { rad.br } else { rad.br_y.to_f64() }
+    let bl_y = if rad.bl_y < 0.0f32 { rad.bl } else { rad.bl_y.to_f64() }
+    let inner = CornerRadii.elliptical(
+        std.f64.max(0.0, rad.tl - bd.left),
+        std.f64.max(0.0, rad.tr - bd.right),
+        std.f64.max(0.0, rad.br - bd.right),
+        std.f64.max(0.0, rad.bl - bd.left),
+        std.f64.max(0.0, tl_y - bd.top),
+        std.f64.max(0.0, tr_y - bd.top),
+        std.f64.max(0.0, br_y - bd.bottom),
+        std.f64.max(0.0, bl_y - bd.bottom),
+    )
+    (pr, inner)
 }
 
+// Corner radii of an inset shadow's hole: the padding box's less the spread (more for a
+// negative one; a square corner stays square).
+priv fn inset_hole_radii(r: CornerRadii, ins: f64) -> CornerRadii {
+    if ins >= 0.0 { shrink_radii(r, ins) } else if r.is_zero() { r } else { expand_radii(r, -ins) }
+}
+
+// Fills `rect` outside the hole `hole` (with its corner radii): one layer of an inset shadow.
+priv fn push_inset_layer(mut cmds: Vec<DrawCommand>, rect: Rect, hole: Rect, hole_rad: CornerRadii, color: Color) -> () {
+    if hole.w <= 0.0 || hole.h <= 0.0 {
+        cmds.push(DrawCommand.FillRect { rect, radii: CornerRadii.zero(), color })
+        return
+    }
+    let ops: Vec<PathOp> = Vec.with_capacity<PathOp>(20u64)
+    let outer = Rect { x: rect.x - 1.0, y: rect.y - 1.0, w: rect.w + 2.0, h: rect.h + 2.0 }
+    push_rounded_rect_path_ops(mut ops, outer, CornerRadii.zero())
+    push_rounded_rect_path_ops(mut ops, hole, clamp_radii_to_rect(hole_rad, hole))
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.ClipPath { ops: move ops, fill_rule: FillRule.EvenOdd })
+    cmds.push(DrawCommand.FillRect { rect, radii: CornerRadii.zero(), color })
+    cmds.push(DrawCommand.RestoreState)
+}
+
+// Inset box shadows inside the padding box `rect` (corner radii `radii`): each paints the box
+// outside its hole, the padding box shrunk by the spread and moved by the offset, whose corner
+// radii are the padding box's less the spread (CSS Backgrounds 3 §7.1.3), so rounded boxes get
+// rounded inner edges.
 priv fn paint_inset_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerRadii, shadows: [BoxShadow]) -> () {
     let any_inset = for i in 0..shadows.len() {
         if shadows[i].inset && !shadows[i].color.is_transparent() {
@@ -5933,24 +6082,44 @@ priv fn paint_inset_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: C
         if !sh.inset || sh.color.is_transparent() {
             continue
         }
-        let steps: u32 = if sh.blur > 0.5 { 4u32 } else { 1u32 }
+        if sh.blur <= 0.5 {
+            // `inset 0 0 0 0px` (Tailwind v3's ring offset shadow) paints nothing.
+            if sh.spread <= 0.0 && sh.offset_x == 0.0 && sh.offset_y == 0.0 {
+                continue
+            }
+            let hole = Rect {
+                x: rect.x + sh.spread + sh.offset_x
+                y: rect.y + sh.spread + sh.offset_y
+                w: rect.w - sh.spread * 2.0
+                h: rect.h - sh.spread * 2.0
+            }
+            push_inset_layer(mut cmds, rect, hole, inset_hole_radii(radii, sh.spread), sh.color)
+            continue
+        }
+        // Blurred: the same Gaussian shells as outer shadows (sigma = blur / 2), the hole edge
+        // moved in by z * sigma; the first shell is the smallest hole (faintest).
+        let sigma = sh.blur * 0.5
+        let z_vals: [f64; 10] = [2.00, 1.50, 1.10, 0.75, 0.40, 0.05, -0.30, -0.65, -1.05, -1.60]
+        let cdf_vals: [f64; 10] = [0.0228, 0.0668, 0.1357, 0.2266, 0.3446, 0.4801, 0.6179, 0.7422, 0.8531, 0.9452]
         let base_alpha = sh.color.alpha_f64()
-        for step in 0..steps {
-            let t = (step + 1u32).to_f64() / steps.to_f64()
-            // The band is the spread (plus some blur), offset to one side: `inset 0 0 0 0px`
-            // (Tailwind v3's ring offset shadow) paints nothing, and a 1px ring is 1px wide.
-            let band = sh.spread + sh.blur * t * 0.65
-            let layer_a = if steps == 1u32 { base_alpha } else { base_alpha * (1.0 - t * 0.55) / 2.2 }
-            let alpha_u8 = std.f64.clamp(layer_a * 255.0, 1.0, 255.0).to_u8()
+        let acc_alpha = 0.0
+        for step in 0..10u64 {
+            let target_a = base_alpha * cdf_vals[step]
+            let step_a = if acc_alpha < 0.999 && target_a > acc_alpha { (target_a - acc_alpha) / (1.0 - acc_alpha) } else { 0.0 }
+            let alpha_u8 = std.f64.floor(std.f64.clamp(step_a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
+            if alpha_u8 == 0u8 {
+                continue
+            }
+            acc_alpha = acc_alpha + (alpha_u8.to_f64() / 255.0) * (1.0 - acc_alpha)
+            let ins = sh.spread + sigma * z_vals[step]
+            let hole = Rect {
+                x: rect.x + ins + sh.offset_x
+                y: rect.y + ins + sh.offset_y
+                w: rect.w - ins * 2.0
+                h: rect.h - ins * 2.0
+            }
             let col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, alpha_u8)
-            let top_h = std.f64.min(std.f64.max(0.0, band + sh.offset_y), rect.h)
-            let bot_h = std.f64.min(std.f64.max(0.0, band - sh.offset_y), rect.h)
-            let left_w = std.f64.min(std.f64.max(0.0, band + sh.offset_x), rect.w)
-            let right_w = std.f64.min(std.f64.max(0.0, band - sh.offset_x), rect.w)
-            push_inset_fill(mut cmds, rect.x, rect.y, rect.w, top_h, col)
-            push_inset_fill(mut cmds, rect.x, rect.y + rect.h - bot_h, rect.w, bot_h, col)
-            push_inset_fill(mut cmds, rect.x, rect.y, left_w, rect.h, col)
-            push_inset_fill(mut cmds, rect.x + rect.w - right_w, rect.y, right_w, rect.h, col)
+            push_inset_layer(mut cmds, rect, hole, inset_hole_radii(radii, ins), col)
         }
     }
     cmds.push(DrawCommand.RestoreState)
@@ -7376,6 +7545,14 @@ priv fn run_paint_stack(
                     }
                     box_clip = if is_pure_translate && paint_clip_active(box_clip) {
                         Rect { x: box_clip.x - mat.e, y: box_clip.y - mat.f, w: box_clip.w, h: box_clip.h }
+                    } else if mat.b == 0.0 && mat.c == 0.0 && mat.a > 0.0 && mat.d > 0.0 && paint_clip_active(box_clip) {
+                        // A scale (and translate): the clip in the box's own coordinates.
+                        Rect {
+                            x: (box_clip.x - mat.e) / mat.a
+                            y: (box_clip.y - mat.f) / mat.d
+                            w: box_clip.w / mat.a
+                            h: box_clip.h / mat.d
+                        }
                     } else {
                         paint_clip_unbounded()
                     }
@@ -7546,7 +7723,8 @@ priv fn run_paint_stack(
                         cmds.push(DrawCommand.EndOpacityGroup)
                     }
                     if !style_pool.styles[sid].box_shadows.is_empty() {
-                        paint_inset_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of())
+                        let (pad_r, pad_rad) = padding_box_and_radii(paint_r, radii, box_e.border)
+                        paint_inset_box_shadows(mut cmds, pad_r, pad_rad, style_pool.styles[sid].box_shadows.view_of())
                     }
                 }
 
@@ -8692,9 +8870,13 @@ priv fn paint_single_page_builder(
 
     // Paint page flow boxes in z-index order (moves boxes & text runs with 0 clones!)
     let page_clip = page_content_clip(pb)
+    let edge_clip = begin_page_edge_clip(mut cmds, pb, pb.boxes.view_of(), style_pool, run_pool, extras.view_of())
     let page_boxes = move pb.boxes
     order_floats_for_paint(mut page_boxes, style_pool)
     paint_children_z_ordered(mut cmds, move page_boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
+    if edge_clip {
+        cmds.push(DrawCommand.RestoreState)
+    }
     end_page_content_scale(mut cmds, pg_scale)
 
     // Paint position: fixed elements on EVERY page, against its page area

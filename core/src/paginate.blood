@@ -146,6 +146,10 @@ priv struct Paginator {
     // The current page was started by a forced break: the next box keeps its top margin
     // (CSS Fragmentation 3 §5.2; margins after unforced breaks are truncated).
     after_forced_break: bool
+    // Where the last slice of a monolithic box taller than a page ended (page, y): the gap
+    // before the box after it is truncated there, as after a break (Chrome).
+    mono_slice_page: u32 = 0xFFFFFFFFu32
+    mono_slice_y: f64 = -1.0
     depth: u32
     root_dir: Direction
     canvas_bg: Color
@@ -2039,6 +2043,48 @@ priv fn box_has_fixed_block_size(b: LayoutBox, style_pool: StylePool, edge_pool:
     pct_free || cr.y + cr.h > content_end + 1.0
 }
 
+// A paragraph item whose lines all fit in `avail` but not its block-end padding and border:
+// Chrome breaks it before its last line (which keeps those with it), even against orphans,
+// rather than move the row (measured in grid and wrapping flex rows).
+priv fn lines_fit_without_end_inset(b: LayoutBox, avail: f64) -> bool {
+    if b.children.len() < 2u64 || !all_children_are_text_lines(b) {
+        return false
+    }
+    let last = b.children[b.children.len() - 1u64]
+    last.rect.y + last.rect.h - b.rect.y <= avail + FRAG_EPS
+}
+
+// Whether a grid item sits lower in its area than its top: aligned to the end or the centre
+// (align-self, else the container's align-items), or with an auto top margin.
+priv fn grid_item_aligned_down(style_pool: StylePool, it: LayoutBox, container_align: AlignItems) -> bool {
+    let st = style_pool.styles[it.style_id.to_u64()]
+    if st.margin_top.is_auto() {
+        return true
+    }
+    match st.align_self {
+        AlignSelf.FlexEnd | AlignSelf.Center => true
+        AlignSelf.Auto => container_align == AlignItems.FlexEnd || container_align == AlignItems.Center
+        _ => false
+    }
+}
+
+// The height a block box needs for its in-flow children (with their block-end margins) and its
+// block-end padding and border: less than its height when it was stretched past its content.
+priv fn block_content_need(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool) -> f64 {
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    let end = b.rect.y + e.border.top + e.padding.top
+    for i in 0..b.children.len() {
+        let c = b.children[i]
+        let cpos = style_pool.styles[c.style_id.to_u64()].position
+        if cpos == Position.Absolute || cpos == Position.Fixed {
+            continue
+        }
+        let mb = std.f64.max(0.0, edge_pool.edges[c.edges_id.to_u64()].margin.bottom)
+        end = std.f64.max(end, c.rect.y + c.rect.h + mb)
+    }
+    end + e.padding.bottom + e.border.bottom - b.rect.y
+}
+
 // Block space used since (start_page, start_y): a page left at a break counts as filled to its
 // end, as a fragment that breaks takes the rest of its page (CSS Fragmentation 3 §4.3).
 priv fn Paginator.flow_used_since(p: Paginator, start_page: u32, start_y: f64) -> f64 {
@@ -2071,7 +2117,17 @@ priv fn Paginator.place_block_end_inset(mut p: Paginator, bot: f64) -> () {
 // Fragmentation 3 §5.2), but a gap that runs past the page end still moves the next box to the
 // next page, as in Chrome.
 priv fn Paginator.apply_flow_gap(mut p: Paginator, gap: f64, next_h: f64, next_top_margin: f64) -> () {
+    if p.cur_page == p.mono_slice_page && std.f64.abs(p.cursor_y - p.mono_slice_y) < 0.001 && gap > 0.0 {
+        return
+    }
     if p.page_is_empty {
+        // Margins are truncated at a break, not at the start of the document: on the first page
+        // a margin that does not collapse with its parent's (a first child in a flow-root block
+        // without top padding or border) keeps its space, as in Chrome.
+        if p.cur_page == 0u32 && gap > 0.0 && gap <= p.remaining_h() {
+            p.cursor_y = p.cursor_y + gap
+            return
+        }
         p.keep_margin_after_forced_break(next_top_margin)
         return
     }
@@ -2236,6 +2292,12 @@ priv fn Paginator.place_atomic(mut p: Paginator, move box: LayoutBox, x_offset: 
     if box.rect.h > rem + FRAG_EPS && !p.page_is_empty {
         p.advance_page()
     }
+    // Monolithic content taller than the page: Chrome slices it at each page end and prints
+    // the rest on the next pages; what follows comes after its end there.
+    if box.rect.h > p.remaining_h() + FRAG_EPS && p.page_is_empty && p.page_content_h() > 1.0 {
+        p.place_sliced_monolithic(move box, x_offset)
+        return
+    }
     // In-flow content overflowing the box past the page end continues on the next page.
     let page_end_y = box.rect.y + p.remaining_h()
     if box.rect.h <= p.remaining_h() + FRAG_EPS
@@ -2262,6 +2324,68 @@ priv fn Paginator.place_atomic(mut p: Paginator, move box: LayoutBox, x_offset: 
         p.page_is_empty = false
     }
     let _ = page_h
+}
+
+// Places a monolithic box taller than the space left on an empty page as one slice per page:
+// each a copy of the box moved up by what the pages before it showed, in a box clipping it to
+// that page's share (wide enough to keep what overflows it sideways), as Chrome prints it.
+priv fn Paginator.place_sliced_monolithic(mut p: Paginator, move box: LayoutBox, x_offset: f64) -> () {
+    let total = box.rect.h
+    let clip_st = ComputedStyle.default()
+    clip_st.overflow = Overflow.Hidden
+    let clip_sid = p.style_pool.intern(move clip_st)
+    let clip_eid = p.edge_pool.intern(BoxEdges { margin: EdgeValues.zero(), padding: EdgeValues.zero(), border: EdgeValues.zero() })
+    let side: f64 = 10000.0
+    let done = 0.0
+    let first = true
+    let first_page = p.cur_page
+    let guard = 0u32
+    let src: Option<LayoutBox> = .Some(move box)
+    while guard < 4096u32 {
+        guard = guard + 1u32
+        let rem = p.remaining_h()
+        let take = std.f64.min(rem, total - done)
+        let is_last = done + take >= total - FRAG_EPS || rem <= 0.0
+        let piece = if is_last {
+            if std.mem.take(mut src) is .Some(b) { b } else { break }
+        } else if src is .Some(b) {
+            clone_box_tree_pools(b, mut p.run_pool, mut p.extras)
+        } else {
+            break
+        }
+        let page_idx = p.cur_page
+        let dx = p.page_origin_x() + x_offset
+        let top_y = p.page_origin_y() + p.cursor_y
+        let dy = top_y - done - piece.rect.y
+        shift_box_tree_pools(mut piece, dx, dy, mut p.run_pool, mut p.extras)
+        if first {
+            record_subtree_metadata(mut p, piece, page_idx)
+        }
+        let clip = LayoutBox {
+            kind: BoxKind.Block
+            flags: 0u8
+            style_id: clip_sid
+            edges_id: clip_eid
+            extra_id: BOX_EXTRA_NONE
+            rect: Rect { x: piece.rect.x - side, y: top_y, w: piece.rect.w + side * 2.0, h: take }
+            run_start: 0u32
+            run_len: 0u16
+            children: [move piece]
+        }
+        p.pages[page_idx.to_u64()].boxes.push(move clip)
+        p.page_is_empty = false
+        first = false
+        done = done + take
+        if is_last {
+            p.cursor_y = p.cursor_y + take
+            if p.cur_page != first_page {
+                p.mono_slice_page = p.cur_page
+                p.mono_slice_y = p.cursor_y
+            }
+            break
+        }
+        p.advance_page()
+    }
 }
 
 priv fn wrap_box_slots(move boxes: Vec<LayoutBox>) -> Vec<Option<LayoutBox>> {
@@ -3290,12 +3414,16 @@ priv fn Paginator.place_text_block(
             fit = 1u64
         }
 
-        // Enforce widows rule (Blink precedence: if pulling lines for widows would violate orphans, keep orphans here)
+        // Enforce widows rule (Blink precedence: orphans first): pull lines to the next page for
+        // the widows, as many as the orphans let go (measured: 5 lines with orphans and widows 3
+        // break 3 + 2).
         let remaining_after = total_lines - (idx + fit)
         if remaining_after > 0u64 && remaining_after < widows {
             let needed = widows - remaining_after
             if fit > needed && (fit - needed) >= orphans {
                 fit = fit - needed
+            } else if fit > orphans {
+                fit = orphans
             }
         }
 
@@ -3650,6 +3778,8 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
         order[j] = key_idx
     }
 
+    let is_grid = box.kind == BoxKind.Grid
+    let grid_align = p.style_pool.styles[box.style_id.to_u64()].align_items
     let first_page = p.cur_page
     let first_y = p.page_origin_y() + p.cursor_y
     record_box_own_metadata(mut p, box, first_page, first_y)
@@ -3796,7 +3926,14 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
                 for k in 0..items.len() {
                     if items[k] is .Some(it) {
                         let a_k = avail - rels[k]
-                        if a_k > 0.05 && rels[k] + it.rect.h > avail + FRAG_EPS && frag_min_first_h(p, it, 0u32, false, true) > a_k + FRAG_EPS {
+                        if a_k > 0.05 && rels[k] + it.rect.h > avail + FRAG_EPS && frag_min_first_h(p, it, 0u32, false, true) > a_k + FRAG_EPS
+                            && !lines_fit_without_end_inset(it, a_k)
+                        {
+                            can_split = false
+                        }
+                        // A grid item moved down its area by its alignment (end, center) or an auto
+                        // top margin that starts past the page end: Chrome breaks before the row.
+                        if is_grid && rels[k] > 0.5 && rels[k] >= avail - 0.05 && grid_item_aligned_down(p.style_pool, it, grid_align) {
                             can_split = false
                         }
                     }
@@ -3818,6 +3955,16 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
             let next_items: Vec<Option<LayoutBox>> = []
             let next_rels: Vec<f64> = []
             let next_stretch: Vec<bool> = []
+            // Whether an item's content made the row this tall (else a track size or a min-height
+            // did, and the stretched items keep that height).
+            let content_row = false
+            for k in 0..items.len() {
+                if items[k] is .Some(it) {
+                    if rels[k] + it.rect.h >= cur_h - 0.5 && !box_is_fill_driven(it, p.style_pool, p.edge_pool, p.extras.view_of()) {
+                        content_row = true
+                    }
+                }
+            }
             for k in 0..items.len() {
                 if std.mem.take(mut items[k]) is .Some(item) {
                     let rel = rels[k]
@@ -3854,17 +4001,25 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
             p.cursor_y = p.cursor_y + avail
             p.page_is_empty = false
             bands_on_page = bands_on_page + 1u64
+            // The row's next fragment is as tall as its items' content needs. A stretched block
+            // item's own height there counts only its content: the empty part it was stretched by
+            // absorbs a line its break pushed down (Chrome sizes the row, then stretches it).
             let row_h = 0.0
             for k in 0..next_items.len() {
-                if !next_stretch[k] {
-                    if next_items[k] is .Some(it) {
+                if next_items[k] is .Some(it) {
+                    let shrinkable = next_stretch[k] && content_row && it.run_len == 0u16
+                    if !next_stretch[k] {
                         row_h = std.f64.max(row_h, next_rels[k] + it.rect.h)
+                    } else if shrinkable {
+                        row_h = std.f64.max(row_h, next_rels[k] + block_content_need(it, p.style_pool, p.edge_pool))
                     }
                 }
             }
-            // The only row of a container with a set height is as tall as its content box:
-            // its next fragment is what is left of it, and so are its stretched items (content
-            // a break pushed down overflows them, like Chrome).
+            // A row whose height a track, the container's set height or a min-height gave (not
+            // its content) keeps that height across the break: its stretched items take the rest
+            // of it, whatever content their breaks pushed down (it overflows them, as in Chrome).
+            // The only row of a container with a set height is as tall as its content box.
+            let fixed_rest = cur_h - avail
             let fixed_row = fixed_size
                 && band_start_y <= content_box.y + 0.5
                 && band_end_y >= content_box.y + content_box.h - 0.5
@@ -3873,9 +4028,12 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
             for k in 0..next_items.len() {
                 if next_stretch[k] {
                     if std.mem.take(mut next_items[k]) is .Some(it) {
+                        let shrinkable = content_row && it.run_len == 0u16
                         if fixed_row {
-                            set_box_slice_edges(mut p, mut it, true, true, std.f64.max(0.0, cur_h - avail))
-                        } else if row_h > it.rect.h {
+                            set_box_slice_edges(mut p, mut it, true, true, std.f64.max(0.0, fixed_rest))
+                        } else if !content_row && row_h <= 0.0 && fixed_rest > 0.0 && it.run_len == 0u16 {
+                            set_box_slice_edges(mut p, mut it, true, true, fixed_rest)
+                        } else if row_h > it.rect.h || (shrinkable && row_h > 0.0 && row_h < it.rect.h) {
                             set_box_slice_edges(mut p, mut it, true, true, row_h)
                         }
                         next_items[k] = .Some(move it)
@@ -4633,7 +4791,12 @@ priv fn split_box_vertical(
                 break
             }
         }
-        let too_few = fit == 0u64 || (fit < orphans && fit < n)
+        // All the lines fit and only the block-end padding/border does not: Chrome breaks before
+        // the last line to keep those with it, even against orphans (widows still pull lines
+        // when the orphans let them: 6 lines break 4 + 2, 2 lines 1 + 1).
+        let end_inset_break = fit + 1u64 == n && fit > 0u64 && !fill_driven
+            && used + all_kids[fit].rect.h <= avail_h + FRAG_EPS
+        let too_few = !end_inset_break && (fit == 0u64 || (fit < orphans && fit < n))
         if too_few && !force_progress && !allow_empty_head {
             box.children = move all_kids
             return (.None, .Some(move box))
@@ -5226,7 +5389,12 @@ priv fn Paginator.place_table(
         && !first_row_avoid
         && first_tb_avoid_h <= 0.0
         && row_can_fragment_in(p, body_rows[0], avail_for_first_row)
-    if !p.page_is_empty
+    // A <thead> too tall to repeat (over a quarter of the page) may end the page alone, the
+    // rows starting on the next one: Chrome breaks between it and the first row then. (It
+    // breaks before the table when the header repeats: the next page shows it anyway.)
+    let head_may_end_page = thead_h > 0.0 && repeat_thead_h <= 0.0
+        && top_cap_h + table_top_inset + head_spacing + thead_h <= p.remaining_h() + FRAG_EPS
+    if !p.page_is_empty && !head_may_end_page
         && ((first_tb_avoid_h > 0.0
                 && (top_cap_h + table_top_inset + thead_h + first_tb_avoid_h) > p.remaining_h() + FRAG_EPS)
             || (first_need_h > p.remaining_h() + FRAG_EPS
@@ -8881,10 +9049,13 @@ priv fn paginate_into_builders_impl(
     }
 
     p.drain_overflow_pending()
-    // Trim trailing completely empty page if > 1 page (preserve explicit blank parity pages)
+    // Trim trailing completely empty page if > 1 page (preserve explicit blank parity pages).
+    // A page the flow reached into (the rest of a box with nothing to draw: its empty part or
+    // padding) stays, as in Chrome.
     let last_idx = p.pages.len() - 1u64
     let last_was_flushed = p.stream_active && last_idx < p.stream_flushed_up_to
-    if p.pages.len() > 1u64 && !last_was_flushed && p.pages[last_idx].boxes.is_empty() && !p.pages[last_idx].is_blank {
+    let flow_on_last = p.cur_page.to_u64() == last_idx && p.cursor_y > 0.5
+    if p.pages.len() > 1u64 && !last_was_flushed && p.pages[last_idx].boxes.is_empty() && !p.pages[last_idx].is_blank && !flow_on_last {
         let _ = try { p.pages.pop()? } catch { std.NotFound { .. } => new_page_builder(sheet, options, 0u32) }
     }
 

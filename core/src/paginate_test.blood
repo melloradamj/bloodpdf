@@ -1952,6 +1952,134 @@ test "paginate grid row of breakable items breaks inside the items in parallel" 
     assert pt_approx(h0 + h1, 150.0, 1.5)
 }
 
+// A stretched grid item whose break pushed a line down does not make the row's next fragment
+// taller: its empty stretched part takes that space, as in Chrome (the row is as tall as the
+// tallest content, then its items are stretched to it).
+test "paginate grid row break: a stretched item's pushed line does not lengthen the row" {
+    let left = "<p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p><p>L</p>"
+    let right = "<p style=\"line-height: 30pt\">R1</p><p style=\"line-height: 30pt\">R2</p><p style=\"line-height: 30pt\">R3</p><p style=\"line-height: 30pt\">R4</p>"
+    let html = pt_frag_html("<div style=\"height: 700pt\"></div><div style=\"display: grid; grid-template-columns: 1fr 1fr\"><div style=\"background: #ff0000\">$left</div><div style=\"background: #00ff00\">$right</div></div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let red1 = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    let green1 = pt_page_fills(out.pages[1], 0u8, 255u8, 0u8)
+    assert !red1.is_empty() && !green1.is_empty()
+    // 57pt left on page 1: four 12pt lines of the left item fit, one 30pt line of the right
+    // one. The left item's 192pt rest sets the row; the right item ends with it, not 18pt lower.
+    let red_b = pt_fills_bottom(red1.view_of())
+    assert pt_approx(red_b - pt_fills_top(red1.view_of()), 192.0, 1.0)
+    assert pt_approx(pt_fills_bottom(green1.view_of()), red_b, 0.5)
+}
+
+// A header over a quarter of the page does not repeat, and Chrome lets it end a page alone when
+// the first row (break-inside: avoid) does not fit after it; a header that repeats moves with
+// the rows to the next page instead.
+test "paginate table: a header too tall to repeat stays on the page, the rows go to the next" {
+    let rows = "<tr><td style=\"height: 220pt\">ROW-A</td></tr><tr><td style=\"height: 220pt\">ROW-B</td></tr>"
+    let tall = pt_frag_html("<div style=\"height: 450pt\"></div><table style=\"border-collapse: collapse\"><thead><tr><th style=\"height: 220pt\">TALL-HEAD</th></tr></thead><tbody>$rows</tbody></table><style>tr { break-inside: avoid }</style>")
+    let out = pt_run_paginate(tall, RenderOptions.default())
+    assert pt_page_contains_text(out.pages[0], "TALL-HEAD")
+    assert !pt_page_contains_text(out.pages[0], "ROW-A")
+    assert pt_page_contains_text(out.pages[1], "ROW-A")
+    assert !pt_page_contains_text(out.pages[1], "TALL-HEAD")
+    let small = pt_frag_html("<div style=\"height: 600pt\"></div><table style=\"border-collapse: collapse\"><thead><tr><th style=\"height: 100pt\">SMALL-HEAD</th></tr></thead><tbody>$rows</tbody></table><style>tr { break-inside: avoid }</style>")
+    let out2 = pt_run_paginate(small, RenderOptions.default())
+    assert !pt_page_contains_text(out2.pages[0], "SMALL-HEAD")
+    assert pt_page_contains_text(out2.pages[1], "SMALL-HEAD") && pt_page_contains_text(out2.pages[1], "ROW-A")
+}
+
+// Monolithic content taller than a page is sliced at the page end and continues on the next
+// page, and what follows starts after its end there with its top margin truncated (Chrome).
+test "paginate picture taller than a page is sliced across pages" {
+    let pic = lt_make_rgb_png_data_uri(4u32, 4u32)
+    let html = pt_frag_html("<p>MONO-INTRO</p><img src=\"$pic\" style=\"display: block; width: 100pt; height: 1000pt\"><p style=\"margin-top: 20pt\">MONO-AFTER</p>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert pt_page_images(out.pages[0]).is_empty()
+    let i1 = pt_page_images(out.pages[1])
+    let i2 = pt_page_images(out.pages[2])
+    assert i1.len() == 1u64 && i2.len() == 1u64
+    let top = 42.52
+    let page_h = out.pages[1].height - 2.0 * 42.52
+    // Page 2 shows its first page_h, page 3 the rest (the same picture moved up by page_h)
+    assert pt_approx(i1[0].y, top, 0.5) && pt_approx(i1[0].h, 1000.0, 0.5)
+    assert pt_approx(i2[0].y, top - page_h, 0.5)
+    let .Some(after) = pt_page_find_text_run(out.pages[2], "MONO-AFTER") else { assert false; return }
+    // after the 243pt left of the picture, without its 20pt top margin
+    let rest = 1000.0 - page_h
+    assert after.y > top + rest && after.y < top + rest + 12.0
+}
+
+// A grid item aligned to the end of its row that would start past the page end makes Chrome
+// break before the whole row (it splits the row only when every item starts on the page).
+test "paginate grid row with an end-aligned item past the page end moves whole" {
+    let tall = "<p>T1</p><p>T2</p><p>T3</p><p>T4</p><p>T5</p><p>T6</p><p>T7</p><p>T8</p><p>T9</p><p>T10</p>"
+    let html = pt_frag_html("<div style=\"height: 700pt\"></div><div style=\"display: grid; grid-template-columns: 1fr 1fr\"><div>$tall</div><div style=\"align-self: end\"><p>END-ITEM</p></div></div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "T1")
+    assert pt_page_contains_text(out.pages[1], "T1") && pt_page_contains_text(out.pages[1], "END-ITEM")
+    // start-aligned, the row breaks inside the tall item
+    let html2 = pt_frag_html("<div style=\"height: 700pt\"></div><div style=\"display: grid; grid-template-columns: 1fr 1fr\"><div>$tall</div><div style=\"align-self: start\"><p>START-ITEM</p></div></div>")
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert pt_page_contains_text(out2.pages[0], "T1") && pt_page_contains_text(out2.pages[0], "START-ITEM")
+}
+
+// A two-line grid item whose lines fit at the page end but not its bottom padding breaks 1 + 1
+// (the last line keeps the padding), as Chrome does in grid and flex rows and in normal flow.
+test "paginate grid item breaks before its last line when only its bottom padding does not fit" {
+    let item = "<div style=\"padding: 6pt; font-size: 10pt; line-height: 12pt; background: #ff0000\">GL-ONE<br>GL-TWO</div>"
+    let html = pt_frag_html("<div style=\"height: 723.96pt\"></div><div style=\"display: grid\">$item</div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "GL-ONE")
+    assert pt_page_contains_text(out.pages[1], "GL-TWO")
+    // with room for neither the second line, the item moves whole (orphans)
+    let html2 = pt_frag_html("<div style=\"height: 730pt\"></div><div style=\"display: grid\">$item</div>")
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert !pt_page_contains_text(out2.pages[0], "GL-ONE")
+}
+
+// Widows pull lines to the next page as far as orphans let them: five lines with orphans and
+// widows 3 and room for four break 3 + 2 (Chrome), not 4 + 1.
+test "paginate widows pull lines as far as orphans allow" {
+    let lines = "W-L1<br>W-L2<br>W-L3<br>W-L4<br>W-L5"
+    let html = pt_frag_html("<div style=\"height: 708.96pt\"></div><div style=\"orphans: 3; widows: 3; font-size: 10pt; line-height: 12pt\">$lines</div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "W-L3")
+    assert !pt_page_contains_text(out.pages[0], "W-L4")
+    assert pt_page_contains_text(out.pages[1], "W-L4")
+}
+
+// A fixed-height flex row keeps its height across a break: a stretched item whose centred
+// picture was pushed to the next page takes the rest of the row, not more (Chrome).
+test "paginate fixed-height flex row: a stretched item does not grow past the row after a break" {
+    let pic = lt_make_rgb_png_data_uri(4u32, 4u32)
+    let stub = "<div style=\"width: 100pt; display: flex; flex-direction: column; justify-content: center; background: #00ff00\"><img src=\"$pic\" style=\"width: 50pt; height: 80pt\"></div>"
+    let html = pt_frag_html("<div style=\"height: 636.96pt\"></div><div style=\"display: flex; height: 300pt; background: #ff0000\"><div style=\"flex: 1\"><p>ROW-TEXT</p></div>$stub</div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let red1 = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    let green1 = pt_page_fills(out.pages[1], 0u8, 255u8, 0u8)
+    assert !red1.is_empty() && !green1.is_empty()
+    // 120pt of the row on page 1 (the picture, centred at 110pt, crosses the break and moves
+    // on), the other 180pt on page 2; the stub ends with the row
+    assert pt_approx(pt_fills_bottom(red1.view_of()) - pt_fills_top(red1.view_of()), 180.0, 1.0)
+    assert pt_approx(pt_fills_bottom(green1.view_of()), pt_fills_bottom(red1.view_of()), 0.5)
+}
+
+// A box with nothing to draw that runs past the last page's end still makes the next page, as
+// in Chrome (only a page the flow did not reach, after a margin, is left out).
+test "paginate an invisible box running past the end makes a last page" {
+    let html = pt_frag_html("<p>INV-FIRST</p><div style=\"height: 740pt\"></div><div style=\"padding: 15pt; height: 75pt\"></div>")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let html2 = pt_frag_html("<p>MRG-FIRST</p><div style=\"height: 740pt; margin-bottom: 80pt\"></div>")
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert out2.pages.len() == 1u64
+}
+
 test "paginate bottom-anchored absolute child of a fragmented block lands on its last page" {
     let html = pt_frag_html("<div style=\"position: relative; height: 900pt; border-bottom: 10pt solid #0000ff\"><p>ABS-TOP</p><div style=\"position: absolute; bottom: 20pt; left: 0\"><p>ABS-BOTTOM</p></div></div>")
     let out = pt_run_paginate(html, RenderOptions.default())
@@ -2673,4 +2801,16 @@ test "paint fx: background-position with edge offsets" {
         }
     }
     assert n == 1u32
+}
+
+// The first child of a flow-root block keeps its top margin at the start of the document, also
+// when the block does not fit on the page (it was truncated as if after a break).
+test "paginate first page keeps a margin inside a flow-root block that runs on" {
+    let short = "<html><head><style>body { margin: 20px; font-size: 12px } .wrap { display: flow-root } h1 { font-size: 24px; margin: 16px 0 }</style></head><body><div class=\"wrap\"><h1>LONGX</h1><p>after</p></div></body></html>"
+    let tall = "<html><head><style>body { margin: 20px; font-size: 12px } .wrap { display: flow-root } h1 { font-size: 24px; margin: 16px 0 }</style></head><body><div class=\"wrap\"><h1>LONGX</h1><p>after</p><div style=\"height: 2000px\"></div></div></body></html>"
+    let o1 = pt_run_paginate(short, RenderOptions.default())
+    let o2 = pt_run_paginate(tall, RenderOptions.default())
+    let .Some(t1) = pt_page_find_text_run(o1.pages[0], "LONGX") else { assert false; return }
+    let .Some(t2) = pt_page_find_text_run(o2.pages[0], "LONGX") else { assert false; return }
+    assert pt_approx(t1.y, t2.y, 0.1)
 }

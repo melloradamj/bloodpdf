@@ -6686,3 +6686,52 @@ test "layout inline-block and float are at least as wide as their longest word" 
     assert ib.w > 150.0
     assert lt_approx(ib.w, fl.w, 0.5)
 }
+
+// The empty <p> a stray </p> makes keeps its margins: they collapse to one 1em gap before the
+// next block, as in Chrome (the paragraph was closed by the <div> inside it).
+test "html stray end p: the empty paragraph's margin separates the next block" {
+    let html = """
+    <html><head><style>body { margin: 0; font-size: 16px; line-height: 20px } div { height: 10px }</style></head><body>
+      <p>before <div></div> after</p><div id="n"></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    // p: 16px margin, 20px line, 16px margin; div 10px; " after" 20px; empty p 16px; then #n
+    let y = lt_must_id(lo, "n").rect.y
+    assert lt_approx(y, (16.0 + 20.0 + 16.0 + 10.0 + 20.0 + 16.0) * 0.75, 0.01)
+}
+
+// Auto block-axis margins on a grid item take the free space of its area: the item keeps its
+// content height and sits at the end (margin-top: auto), the start, or the middle (both).
+test "grid item auto block margins align it in its area instead of stretching it" {
+    let html = """
+    <html><head><style>body { margin: 0 } .g { display: grid; grid-template-columns: repeat(4, 100px) } .g > div { height: auto }</style></head><body>
+      <div class="g"><div style="height: 100px"></div><div id="t" style="margin-top: auto"><div style="height: 20px"></div></div><div id="b" style="margin-bottom: auto"><div style="height: 20px"></div></div><div id="c" style="margin: auto 0"><div style="height: 20px"></div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let t = lt_must_id(lo, "t").rect
+    let b = lt_must_id(lo, "b").rect
+    let c = lt_must_id(lo, "c").rect
+    assert lt_approx(t.h, 15.0, 0.01) && lt_approx(b.h, 15.0, 0.01) && lt_approx(c.h, 15.0, 0.01)
+    assert lt_approx(t.y, 60.0, 0.01)
+    assert lt_approx(b.y, 0.0, 0.01)
+    assert lt_approx(c.y, 30.0, 0.01)
+}
+
+// Shrink-to-fit (CSS 2 §10.3.5, §10.3.9) is min(max(min-content, available), max-content): an
+// inline-block or float whose longest word plus padding pass the line keeps that width, so its
+// other words are not broken narrower than the longest one.
+test "shrink-to-fit inline-block and float never go under their min-content width" {
+    let html = """
+    <html><head><style>body { margin: 0; font-family: T; font-size: 10px } .c { width: 60px }
+      .n { display: inline-block; padding: 0 20px } .f { float: left; padding: 0 20px }</style></head><body>
+      <div class="c"><div class="n" id="ib">aaaaaa bb cc</div></div>
+      <div class="c"><div class="f" id="fl">aaaaaa bb cc</div></div>
+    </body></html>
+    """
+    let lo = lt_layout_with_font(html, "T", lt_build_avg_width_ttf(500u16, 1000u16))
+    // min-content: "aaaaaa" 30px + 40px padding = 70px (over the 60px line); "bb cc" fits beside
+    assert lt_approx(lt_must_id(lo, "ib").rect.w, 70.0 * 0.75, 0.1)
+    assert lt_approx(lt_must_id(lo, "fl").rect.w, 70.0 * 0.75, 0.1)
+}

@@ -910,6 +910,12 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
     if html_is_void_element(tag_lower) && b.svg_depth == 0 {
         return
     }
+    // HTML 13.2.6.4.7, an end tag "p" with no <p> in button scope: insert an empty <p> (whose
+    // margins take space, as in Chrome), e.g. the `</p>` after a <div> that closed the paragraph.
+    if tag_lower == "p" && b.svg_depth == 0 && b.capped_stack.is_empty() && !b.has_p_in_button_scope() {
+        b.insert_empty_p()
+        return
+    }
     // First search any flattened elements above MAX_DOM_DEPTH so closing
     // deeper tags does not prematurely close ancestors on open_stack.
     let cidx: i64 = b.capped_stack.len().to_i64() - 1
@@ -960,6 +966,40 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
         }
         idx -= 1
     }
+}
+
+// Is a <p> open in button scope (HTML 13.2.4.2)? The scope ends at applet, caption, html,
+// table, td, th, marquee, object, template and button, and at SVG content (a foreignObject).
+priv fn HtmlBuilder.has_p_in_button_scope(b: HtmlBuilder) -> bool {
+    let idx: i64 = b.open_stack.len().to_i64() - 1
+    while idx > 0 {
+        let node = b.nodes[b.open_stack[idx.to_u64()].to_u64()]
+        if node.is_svg {
+            return false
+        }
+        let t: view str = b.tag_pool[node.tag_id.to_u64()]
+        if t == "p" {
+            return true
+        }
+        if packed_str_has(";applet;caption;html;table;td;th;marquee;object;template;button;", t) {
+            return false
+        }
+        idx -= 1
+    }
+    false
+}
+
+// The empty <p> a stray `</p>` makes, in the current element. Not outside <body> (this
+// builder does not make the implied body) or in table structure (where HTML would move it
+// before the table).
+priv fn HtmlBuilder.insert_empty_p(mut b: HtmlBuilder) {
+    let pid = b.current_parent()
+    let ptag: view str = b.tag_pool[b.nodes[pid.to_u64()].tag_id.to_u64()]
+    if packed_str_has(";#document;html;head;table;tbody;thead;tfoot;tr;colgroup;select;", ptag) {
+        return
+    }
+    let p_tid = b.intern_tag("p")
+    let _ = b.append_node(NodeKind.Element, p_tid, false, b.attrs.len().to_u32(), 0u32)
 }
 
 priv fn html_find_closing_raw_tag(input: str, start: u64, tag_lower: str) -> (u64, u64) {

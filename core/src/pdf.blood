@@ -540,6 +540,8 @@ priv struct PageResourceTracker {
     gs_obj_ids: Vec<u32>
     shading_obj_ids: Vec<u32>
     form_obj_ids: Vec<u32>
+    // Tiling patterns (/P<index>), used inside the form a pattern fill draws with
+    pattern_obj_ids: Vec<u32> = []
     defer_gs_objects: bool
     // Streamed pages (StreamingPdfWriter): the shared /Font and /XObject dicts, written after
     // the last page. A form XObject is then named /Fm<object id> and listed in the shared
@@ -2869,6 +2871,13 @@ priv fn push_resources_dict(
         }
         b.push_str(" >>")
     }
+    if !tr.pattern_obj_ids.is_empty() {
+        b.push_str(" /Pattern <<")
+        for pi in 0..tr.pattern_obj_ids.len() {
+            push_res_ref(mut b, " /P", pi, tr.pattern_obj_ids[pi])
+        }
+        b.push_str(" >>")
+    }
     b.push_str(" >>")
 }
 
@@ -2894,7 +2903,106 @@ priv fn push_shared_resources_dict(mut b: std.bytes.Bytes, tr: PageResourceTrack
         }
         b.push_str(" >>")
     }
+    if !tr.pattern_obj_ids.is_empty() {
+        b.push_str(" /Pattern <<")
+        for pi in 0..tr.pattern_obj_ids.len() {
+            push_res_ref(mut b, " /P", pi, tr.pattern_obj_ids[pi])
+        }
+        b.push_str(" >>")
+    }
     b.push_str(" >>")
+}
+
+// A pattern fill (SVG <pattern>): a tiling pattern whose cell is `fill.cell`, used by a form
+// XObject that fills the shape. Pattern space is the default space of the page or form it is
+// used in, so the fill is a form drawn at the current transform, and the pattern's /Matrix maps
+// the cell to the form's space.
+priv fn emit_pattern_fill(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    mut s: std.bytes.Bytes,
+    fill: PatternFill,
+    page_h: f64,
+    fonts: [PdfFontResource],
+    font_res_ids: [u32],
+    font_obj_ids: [u32],
+    img_res_ids: [u32],
+    img_obj_ids: [u32],
+    compress: bool,
+    group_depth: u32,
+    tt_end_id: u32,
+) -> () {
+    if fill.ops.is_empty() || fill.cell_w <= 0.0 || fill.cell_h <= 0.0 || fill.opacity <= 0.0 {
+        return
+    }
+    // The cell: its commands in cell space (y down, height cell_h)
+    let cell_tr = tracker_new_sub(tr)
+    let cell_s = std.bytes.Bytes.with_capacity(fill.cell.len() * 48 + 64)
+    let cell_st = PdfStreamState.unknown()
+    emit_draw_commands_range(
+        mut w, mut cell_tr, mut cell_s, mut cell_st, fill.cell.view_of(), 0u64, fill.cell.len(),
+        fill.cell_w, fill.cell_h, fonts, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids,
+        compress, group_depth + 1u32, tt_end_id,
+    )
+    end_text_if_open(mut cell_st, mut cell_s)
+    let m = fill.matrix
+    let pd = std.bytes.Bytes.with_capacity(256)
+    pd.push_str("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 ")
+    push_num(mut pd, fill.cell_w)
+    pd.push_byte(32u8)
+    push_num(mut pd, fill.cell_h)
+    pd.push_str("] /XStep ")
+    push_num(mut pd, fill.cell_w)
+    pd.push_str(" /YStep ")
+    push_num(mut pd, fill.cell_h)
+    // Cell (u, v up) -> form space with y up: x = a u - c v + (c h + e), y = -b u + d v + (H - d h - f)
+    pd.push_str(" /Matrix [")
+    let vals: [f64; 6] = [m.a, 0.0 - m.b, 0.0 - m.c, m.d, m.c * fill.cell_h + m.e, page_h - m.d * fill.cell_h - m.f]
+    for k in 0u64..6u64 {
+        if k > 0u64 { pd.push_byte(32u8) }
+        push_num_6(mut pd, vals[k])
+    }
+    pd.push_str("] /Resources ")
+    push_resources_dict(mut pd, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, cell_tr)
+    let cell_vec = std.bytes.Bytes.into_vec(move cell_s)
+    let pat_id = pdf_add_stream_object(mut w, pd.view_of(), cell_vec.view_of(), compress)
+
+    // The form that fills the shape with the pattern
+    let form_tr = tracker_new_sub(tr)
+    form_tr.pattern_obj_ids.push(pat_id)
+    let fs = std.bytes.Bytes.with_capacity(fill.ops.len() * 32 + 64)
+    fs.push_str("/Pattern cs /P0 scn\n")
+    push_path_ops(mut fs, fill.ops.view_of(), page_h)
+    fs.push_str(if fill.fill_rule == FillRule.EvenOdd { "f*\n" } else { "f\n" })
+    let bb = compute_path_bbox(fill.ops.view_of())
+    let fd = std.bytes.Bytes.with_capacity(256)
+    fd.push_str("/Type /XObject /Subtype /Form /BBox [")
+    push_num(mut fd, bb.x - 1.0)
+    fd.push_byte(32u8)
+    push_num(mut fd, page_h - bb.y - bb.h - 1.0)
+    fd.push_byte(32u8)
+    push_num(mut fd, bb.x + bb.w + 1.0)
+    fd.push_byte(32u8)
+    push_num(mut fd, page_h - bb.y + 1.0)
+    fd.push_str("] /Resources ")
+    push_resources_dict(mut fd, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, form_tr)
+    let fs_vec = std.bytes.Bytes.into_vec(move fs)
+    let form_obj_id = pdf_add_stream_object(mut w, fd.view_of(), fs_vec.view_of(), compress)
+    // Streamed: named by object id, and the forms inside the cell are listed in the shared dict
+    let fm_name = if tr.shared_xobj_dict != 0u32 { form_obj_id.to_u64() } else { tr.form_obj_ids.len() }
+    if tr.shared_xobj_dict != 0u32 {
+        for fi in 0..cell_tr.form_obj_ids.len() {
+            tr.form_obj_ids.push(cell_tr.form_obj_ids[fi])
+        }
+    }
+    tr.form_obj_ids.push(form_obj_id)
+    s.push_str("q\n")
+    if fill.opacity < 0.999 {
+        push_gs_op(mut s, get_or_add_gs(mut w, mut tr, fill.opacity, 1.0))
+    }
+    s.push_str("/Fm")
+    s.push_u64(fm_name)
+    s.push_str(" Do\nQ\n")
 }
 
 priv fn emit_draw_commands_range(
@@ -3118,6 +3226,15 @@ priv fn emit_draw_commands_range(
             }
             DrawCommand.DrawText { run } => {
                 emit_text_run(mut w, mut tr, mut s, mut st, run, page_h, fonts, tt_end_id)
+            }
+            DrawCommand.FillPattern { fill } => {
+                end_text_if_open(mut st, mut s)
+                if group_depth < 8u32 {
+                    emit_pattern_fill(
+                        mut w, mut tr, mut s, fill, page_h, fonts, font_res_ids, font_obj_ids,
+                        img_res_ids, img_obj_ids, compress, group_depth, tt_end_id,
+                    )
+                }
             }
             DrawCommand.DrawImage { image_id, rect } => {
                 if rect.w > 0.0 && rect.h > 0.0 {
@@ -3633,7 +3750,8 @@ priv fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
             | DrawCommand.FillLinearGradient { .. }
             | DrawCommand.FillRadialGradient { .. }
             | DrawCommand.FillConicGradient { .. }
-            | DrawCommand.FillGradientTiles { .. } => return true
+            | DrawCommand.FillGradientTiles { .. }
+            | DrawCommand.FillPattern { .. } => return true
             DrawCommand.DrawPath { path } => {
                 if path.fill_gradient.is_some() || path.fill_radial_gradient.is_some() {
                     return true

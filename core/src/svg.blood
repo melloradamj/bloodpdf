@@ -901,6 +901,7 @@ priv struct SvgDefs {
     radial_grad_ids: Map<str, u32>
     radial_grads: Vec<RadialGradient>
     clip_paths: Map<str, u32>
+    patterns: Map<str, u32>
     ids: Map<str, u32>
     // The page's style sheet declarations of the elements (ComputedStyle.svg_props), by node
     props: Map<u32, str>
@@ -1045,10 +1046,14 @@ priv fn svg_collect_defs_single(dom: DomTree, node_id: u32, paint_ok: bool, mut 
     if !paint_ok {
         return tag == "lineargradient" || tag == "radialgradient"
     }
-    if tag == "clippath" {
+    if tag == "clippath" || tag == "pattern" {
         if svg_get_attr_ci(dom, node_id, "id") is .Some(cid) {
             let trimmed = cid.trim()
-            if !trimmed.is_empty() && defs.clip_paths.lookup(trimmed).is_none() {
+            if tag == "pattern" {
+                if !trimmed.is_empty() && defs.patterns.lookup(trimmed).is_none() {
+                    defs.patterns.insert(trimmed, node_id)
+                }
+            } else if !trimmed.is_empty() && defs.clip_paths.lookup(trimmed).is_none() {
                 defs.clip_paths.insert(trimmed, node_id)
             }
         }
@@ -1102,6 +1107,7 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32) -> SvgDefs {
         radial_grad_ids: Map.new<str, u32>()
         radial_grads: []
         clip_paths: Map.new<str, u32>()
+        patterns: Map.new<str, u32>()
         ids: Map.new<str, u32>()
         props: Map.new<u32, str>()
         roots: [root_id]
@@ -1739,6 +1745,143 @@ priv fn svg_emit_image(
     cmds.push(DrawCommand.RestoreState)
 }
 
+priv fn svg_ops_bbox(ops: [PathOp]) -> Rect {
+    let x0 = 1.0e300
+    let y0 = 1.0e300
+    let x1 = -1.0e300
+    let y1 = -1.0e300
+    for i in 0..ops.len() {
+        let pts: Vec<Point> = match ops[i] {
+            PathOp.MoveTo { x, y } => [Point { x, y }]
+            PathOp.LineTo { x, y } => [Point { x, y }]
+            PathOp.CurveTo { x1: ax, y1: ay, x2: bx, y2: by, x, y } => [Point { x: ax, y: ay }, Point { x: bx, y: by }, Point { x, y }]
+            PathOp.Close => []
+        }
+        for p in pts {
+            x0 = std.f64.min(x0, p.x)
+            y0 = std.f64.min(y0, p.y)
+            x1 = std.f64.max(x1, p.x)
+            y1 = std.f64.max(y1, p.y)
+        }
+    }
+    if x1 < x0 { Rect.zero() } else { Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } }
+}
+
+// A <pattern> attribute, from the pattern or the patterns it inherits from with href.
+priv fn svg_pattern_attr(dom: DomTree, pat: u32, name: str, defs: SvgDefs) -> Option<str> {
+    let n = pat
+    for _ in 0..8 {
+        if svg_get_attr_ci(dom, n, name) is .Some(v) {
+            return .Some(v)
+        }
+        let .Some(rid) = svg_parse_href_id(dom, n) else { return .None }
+        let .Some(next) = defs.patterns.lookup(rid) else { return .None }
+        n = next
+    }
+    .None
+}
+
+// The pattern whose viewBox (want_viewbox) or children a pattern uses: itself or the first
+// one it inherits from with href that has them (the last one of the chain if none has).
+priv fn svg_pattern_source(dom: DomTree, pat: u32, defs: SvgDefs, want_viewbox: bool) -> u32 {
+    let n = pat
+    for _ in 0..8 {
+        let has = if want_viewbox {
+            svg_parse_viewbox(dom, n).is_some()
+        } else {
+            let c = dom.first_child(n)
+            while c != DOM_NONE && dom.nodes[c.to_u64()].kind != NodeKind.Element {
+                c = dom.next_sibling(c)
+            }
+            c != DOM_NONE
+        }
+        if has {
+            return n
+        }
+        let .Some(rid) = svg_parse_href_id(dom, n) else { return n }
+        let .Some(next) = defs.patterns.lookup(rid) else { return n }
+        n = next
+    }
+    n
+}
+
+// A pattern length: a fraction of the bounding box (objectBoundingBox units: a number or a
+// percentage) or a user space length.
+priv fn svg_pattern_len(raw: Option<str>, obb: bool, box_len: f64, vp_len: f64, font_size: f64) -> f64 {
+    let .Some(r) = raw else { return 0.0 }
+    let t = r.trim()
+    if obb {
+        let f = if t.ends_with("%") { svg_parse_f64(t, 0.0) / 100.0 } else { svg_parse_f64(t, 0.0) }
+        f * box_len
+    } else {
+        svg_parse_length(t, vp_len, font_size) ?? 0.0
+    }
+}
+
+// The fill of a shape (raw_ops: user space) with a <pattern> (SVG 2 §14.3): the tile x, y, width,
+// height (patternUnits), its content (patternContentUnits or viewBox) and patternTransform.
+priv fn svg_pattern_fill(
+    dom: DomTree,
+    pat: u32,
+    raw_ops: [PathOp],
+    st: SvgState,
+    vb_w: f64,
+    vb_h: f64,
+    defs: SvgDefs,
+    depth: u32,
+    mut reg: FontRegistry,
+) -> Option<PatternFill> {
+    let bbox = svg_ops_bbox(raw_ops)
+    let obb = svg_lower_ascii((svg_pattern_attr(dom, pat, "patternunits", defs) ?? "objectBoundingBox").trim()) != "userspaceonuse"
+    let content_obb = svg_lower_ascii((svg_pattern_attr(dom, pat, "patterncontentunits", defs) ?? "userSpaceOnUse").trim()) == "objectboundingbox"
+    let fs = st.font_size
+    let x = (if obb { bbox.x } else { 0.0 }) + svg_pattern_len(svg_pattern_attr(dom, pat, "x", defs), obb, bbox.w, vb_w, fs)
+    let y = (if obb { bbox.y } else { 0.0 }) + svg_pattern_len(svg_pattern_attr(dom, pat, "y", defs), obb, bbox.h, vb_h, fs)
+    let w = svg_pattern_len(svg_pattern_attr(dom, pat, "width", defs), obb, bbox.w, vb_w, fs)
+    let h = svg_pattern_len(svg_pattern_attr(dom, pat, "height", defs), obb, bbox.h, vb_h, fs)
+    if w <= 0.0 || h <= 0.0 {
+        return .None
+    }
+    let pt = if svg_pattern_attr(dom, pat, "patterntransform", defs) is .Some(t) { parse_svg_transform(t) } else { Matrix2D.identity() }
+    let matrix = Matrix2D.mul(Matrix2D.mul(st.ctm, pt), Matrix2D.translate(x, y))
+    // The content's coordinates in the tile (origin at its top-left)
+    let vb_node = svg_pattern_source(dom, pat, defs, true)
+    let (content_m, cvb_w, cvb_h): (Matrix2D, f64, f64) = if svg_parse_viewbox(dom, vb_node) is .Some((vx, vy, vw, vh)) {
+        let par = svg_pattern_attr(dom, pat, "preserveaspectratio", defs) ?? "xMidYMid meet"
+        (svg_viewbox_matrix(vx, vy, vw, vh, Rect { x: 0.0, y: 0.0, w, h }, par), vw, vh)
+    } else if content_obb {
+        (Matrix2D.scale(bbox.w, bbox.h), 1.0, 1.0)
+    } else {
+        (Matrix2D.identity(), vb_w, vb_h)
+    }
+    // The children: of the pattern, or of the first one it inherits from that has some
+    let holder = svg_pattern_source(dom, pat, defs, false)
+    // The content inherits from the pattern, not from the filled shape
+    let cell_st = svg_default_state(content_m, st.color)
+    cell_st.font_family = st.font_family.clone()
+    cell_st.font_size = st.font_size
+    svg_apply_node_attrs(mut cell_st, dom, pat, cvb_w, defs)
+    cell_st.ctm = content_m
+    let cell: Vec<DrawCommand> = []
+    let cid = dom.first_child(holder)
+    while cid != DOM_NONE {
+        svg_render_element(dom, cid, cell_st, cvb_w, cvb_h, defs, depth + 1, mut reg, mut cell)
+        cid = dom.next_sibling(cid)
+    }
+    if cell.is_empty() {
+        return .None
+    }
+    .Some(PatternFill {
+        ops: svg_transform_ops(raw_ops, st.ctm)
+        fill_rule: st.fill_rule
+        opacity: std.f64.clamp(st.opacity * st.fill_opacity, 0.0, 1.0)
+        cell
+        cell_w: w
+        cell_h: h
+        matrix
+    })
+}
+
 priv fn svg_render_element(
     dom: DomTree,
     node_id: u32,
@@ -1758,7 +1901,7 @@ priv fn svg_render_element(
         return
     }
     let tag = svg_lower_ascii(dom.node_tag(node_id))
-    if packed_str_has(";defs;title;desc;metadata;style;lineargradient;radialgradient;clippath;mask;symbol;", tag) {
+    if packed_str_has(";defs;title;desc;metadata;style;lineargradient;radialgradient;clippath;mask;symbol;pattern;", tag) {
         return
     }
 
@@ -1846,7 +1989,18 @@ priv fn svg_render_element(
         svg_emit_image(dom, node_id, st, vb_w, vb_h, defs, mut reg, mut cmds)
     } else if packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;", tag) {
         let ops = svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size)
-        svg_emit_shape(ops, st, defs, tag != "line", mut cmds)
+        let pattern_id: Option<u32> = if tag != "line" && !st.fill.gradient_id.is_empty() { defs.patterns.lookup(st.fill.gradient_id) } else { .None }
+        if pattern_id is .Some(pat) {
+            // Fill with the pattern, then the stroke over it
+            if st.visible && st.opacity * st.fill_opacity > 0.0 && !ops.is_empty() {
+                if svg_pattern_fill(dom, pat, ops.view_of(), st, vb_w, vb_h, defs, depth, mut reg) is .Some(pf) {
+                    cmds.push(DrawCommand.FillPattern { fill: pf })
+                }
+            }
+            svg_emit_shape(ops, st, defs, false, mut cmds)
+        } else {
+            svg_emit_shape(ops, st, defs, tag != "line", mut cmds)
+        }
     } else if tag == "text" {
         let ux = svg_attr_len(dom, node_id, "x", vb_w, st.font_size)
         let uy = svg_attr_len(dom, node_id, "y", vb_h, st.font_size)

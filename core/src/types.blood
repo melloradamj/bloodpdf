@@ -2665,6 +2665,20 @@ pub enum DrawCommand {
     DrawPath { path: VectorPath }
     DrawText { run: TextRun }
     DrawImage { image_id: u32, rect: Rect }
+    // A shape filled with a repeating tile (SVG <pattern>): a PDF tiling pattern
+    FillPattern { fill: PatternFill }
+}
+
+// The shape `ops` (current coordinates, y down) filled with `cell` repeated every cell_w x cell_h
+// in tile space; `matrix` maps tile space (y down) to the current coordinates.
+pub struct PatternFill {
+    pub ops: Vec<PathOp>
+    pub fill_rule: FillRule
+    pub opacity: f64
+    pub cell: Vec<DrawCommand>
+    pub cell_w: f64
+    pub cell_h: f64
+    pub matrix: Matrix2D
 }
 
 pub const BOX_EXTRA_NONE: u32 = 0xFFFF_FFFFu32

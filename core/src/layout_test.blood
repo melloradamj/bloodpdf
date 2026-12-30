@@ -5764,3 +5764,22 @@ test "a grid item image keeps its natural size unless stretch is explicit" {
     // a non-replaced item still stretches
     assert lt_rect_is(lt_must_id(lo, "e").rect, 75.0, 37.5)
 }
+
+// A picture with only a natural ratio (an SVG with a viewBox and no size) adds no width to a
+// shrink-to-fit box and fills what it is given: 0 there, so Chrome draws nothing. The box's
+// 0.05pt text slack used to give it a sliver to fill; an inline <svg> counted 100pt.
+test "a picture with only a ratio in a shrink-to-fit box has no size" {
+    let u = lt_svg_uri("viewBox='0 0 40 20'")
+    let body = """
+    <span id="a" style="display:inline-block;border:1px solid #000"><img id="ai" src="$u"></span> after
+    <div id="b" style="float:left;border:1px solid #000"><img id="bi" src="$u"></div>
+    <span id="c" style="display:inline-block;border:1px solid #000"><svg id="ci" viewBox="0 0 40 20"><rect width="40" height="20"/></svg></span>
+    """
+    let lo = lt_run_layout(lt_svg_img_page(body), 500.0, 800.0)
+    assert lt_must_id(lo, "ai").rect.w < 0.001
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 1.5, 0.001)
+    assert lt_must_id(lo, "bi").rect.w < 0.001
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 1.5, 0.001)
+    assert lt_must_id(lo, "ci").rect.w < 0.001
+    assert lt_approx(lt_must_id(lo, "c").rect.w, 1.5, 0.001)
+}

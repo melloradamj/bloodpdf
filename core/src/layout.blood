@@ -2099,11 +2099,15 @@ priv fn measure_node_intrinsic(
     // Inline <svg>
     if is_svg_tag(tag, node.is_svg) {
         let sz = svg_intrinsic_size(state.dom, node_id)
-        // width="0" is no width; no size and no viewBox: the 300 x 150 default
+        // width="0" is no width; no size and no viewBox: the 300 x 150 default; only a ratio
+        // (a viewBox): no natural width, so it adds nothing (Chrome: it fills what it is given,
+        // 0 in a shrink-to-fit box), unless a CSS height gives it one
         let w = if sz.has_width || (sz.has_height && sz.has_viewbox) {
             sz.width
         } else if !sz.has_viewbox && sz.width_frac <= 0.0 {
             225.0
+        } else if sz.width_frac <= 0.0 {
+            if s.height.kind == LengthKind.Pt && sz.aspect_ratio > 0.0 { to_content_h(s, s.height.value, pad, border) * sz.aspect_ratio } else { 0.0 }
         } else {
             100.0
         }
@@ -6724,7 +6728,10 @@ priv fn layout_atomic_inline(
     } else {
         let iw = measure_node_intrinsic(state, fonts, node_id, 0u32)
         let h_margin = std.f64.max(0.0, margin.left) + std.f64.max(0.0, margin.right)
-        let border_box_nat = std.f64.max(0.0, std.f64.max(iw.min_w, iw.max_w) - h_margin) + 0.05
+        // (+0.05: rounding slack for text; none for empty content, where a picture with only a
+        // ratio would fill it)
+        let nat_inner = std.f64.max(iw.min_w, iw.max_w) - h_margin
+        let border_box_nat = std.f64.max(0.0, nat_inner) + (if nat_inner > pad.left + pad.right + border.left + border.right + 0.001 { 0.05 } else { 0.0 })
         let max_avail = std.f64.max(1.0, avail_w - h_margin)
         let fit_box = std.f64.min(border_box_nat, max_avail)
         let cw = clamp_content_width(
@@ -7265,7 +7272,9 @@ priv fn layout_float_box(
     } else {
         let iw = measure_node_intrinsic(state, fonts, cid, 0u32)
         let hm = std.f64.max(0.0, fl_margin.left) + std.f64.max(0.0, fl_margin.right)
-        std.f64.min(std.f64.max(0.0, iw.max_w - hm) + 0.05, std.f64.max(1.0, flow_w - hm))
+        let fl_chrome = fl_pad.left + fl_pad.right + fl_border.left + fl_border.right
+        let slack = if iw.max_w - hm > fl_chrome + 0.001 { 0.05 } else { 0.0 }
+        std.f64.min(std.f64.max(0.0, iw.max_w - hm) + slack, std.f64.max(1.0, flow_w - hm))
     }
     layout_element(mut state, mut fonts, cid, flow_w, child_avail_h, href, .Some(fl_w))
 }

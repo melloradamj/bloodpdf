@@ -3097,13 +3097,22 @@ test "engine warns once per render for each CSS property it does not read" {
     let u = engine_test_unsupported(res)
     // Rules first (in order), then style="" attributes; each name once.
     // Page CSS reaches SVG shapes (svg rect { fill }), and an SVG element's style="" fill is read.
-    assert u.len() == 6
-    assert u[0] == "filter"
-    assert u[1] == "mask-image"
-    assert u[2] == "-webkit-box-reflect"
-    assert u[3] == "writing-mode"
-    assert u[4] == "paint-order"
-    assert u[5] == "text-emphasis-style"
+    // filter is read: its blur() warns as a value it does not draw.
+    assert u.len() == 5
+    assert u[0] == "mask-image"
+    assert u[1] == "-webkit-box-reflect"
+    assert u[2] == "writing-mode"
+    assert u[3] == "paint-order"
+    assert u[4] == "text-emphasis-style"
+    assert engine_test_warned_once(res, "unsupported CSS value: filter blur (drawn without the blur)")
+}
+
+priv fn engine_test_warned_once(res: RenderResult, msg: str) -> bool {
+    let n: u64 = 0
+    for w in res.warnings {
+        if w == msg { n += 1 }
+    }
+    n == 1u64
 }
 
 test "engine warns only for unread CSS properties in rules an element matches" {
@@ -3134,12 +3143,13 @@ test "engine warns only for unread CSS properties in rules an element matches" {
     """
     let r2 = render_html_to_pdf(used, RenderOptions.default())
     let u = engine_test_unsupported(r2)
-    assert u.len() == 5
+    assert u.len() == 4
     assert u[0] == "zoom"
-    assert u[1] == "filter"
-    assert u[2] == "mask-image"
-    assert u[3] == "text-emphasis-style"
-    assert u[4] == "hanging-punctuation"
+    assert u[1] == "mask-image"
+    assert u[2] == "text-emphasis-style"
+    assert u[3] == "hanging-punctuation"
+    assert engine_test_warned_once(r2, "unsupported CSS value: filter blur (drawn without the blur)")
+    assert !engine_test_warned_once(res, "unsupported CSS value: filter blur (drawn without the blur)")
 }
 
 test "engine warns for a rule first matched by a late row of a streamed table" {
@@ -3159,9 +3169,9 @@ test "engine warns for a rule first matched by a late row of a streamed table" {
     sb.push_str("</tbody></table><p class=\"tail\">tail</p></body></html>")
     let res = render_html_to_pdf(std.text.from_utf8_lossy(sb.view_of()), RenderOptions.default())
     let u = engine_test_unsupported(res)
-    assert u.len() == 2
-    assert u[0] == "filter"
-    assert u[1] == "zoom"
+    assert u.len() == 1
+    assert u[0] == "zoom"
+    assert engine_test_warned_once(res, "unsupported CSS value: filter blur (drawn without the blur)")
 }
 
 test "engine warns for unread CSS properties in the late rows of a streamed table" {
@@ -3284,4 +3294,122 @@ test "engine streamed table rows match tr:last-child only at the table's end" {
     assert res.page_count >= 3u32
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "1 0 0 rg") == 1u32
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0 1 0 rg") == 1u32
+}
+
+// ============================================================================
+// Paint effects: mix-blend-mode, isolation, background-blend-mode, filter, opacity groups
+// ============================================================================
+
+// Chrome's PDF draws a box with mix-blend-mode as a transparency group composited with the PDF
+// blend mode; an inline element too. The property used to warn as unread.
+test "engine draws mix-blend-mode as a group with its PDF blend mode" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><body><div style=\"background:#00f;padding:8px\"><div style=\"background:#f00;height:20px;mix-blend-mode:multiply\"></div><p>a <span style=\"mix-blend-mode:color-dodge\">t</span></p></div></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/BM /Multiply")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/BM /ColorDodge")
+    assert res.warnings.is_empty()
+}
+
+// Blending stops at the nearest stacking context (Compositing 1 §3.2): isolation: isolate and a
+// transformed parent are isolated groups; a relative box without z-index is not.
+test "engine isolation and stacking contexts group the blending boxes inside" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let kid = "<div style=\"mix-blend-mode:screen;background:#0f0;height:10px\"></div>"
+    let html = "<html><body><div style=\"isolation:isolate\">$kid</div><div style=\"transform:translateX(2px)\">$kid</div><div style=\"position:relative\">$kid</div></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Subtype /Form") == 5u32
+    assert res.warnings.is_empty()
+}
+
+test "engine background-blend-mode blends the layers in a group of their own" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><body><div style=\"height:20px;background:linear-gradient(#f00,#00f),#0f0;background-blend-mode:screen\"></div></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/BM /Screen")
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Subtype /Form") == 1u32
+    assert res.warnings.is_empty()
+}
+
+// Chrome applies grayscale() etc. in sRGB (#cc0000 -> 43,43,43; blue -> 18,18,18).
+test "engine filter colour functions recolour boxes and text like Chrome" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><body><div style=\"filter:grayscale(1);background:#cc0000;color:#0000ff\">x</div><div style=\"filter:invert(100%);background:#cc0000;height:5px\"></div></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "0.169 0.169 0.169 rg")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "0.071 0.071 0.071 rg")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "0.2 1 1 rg")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "0.8 0 0 rg")
+    assert res.warnings.is_empty()
+}
+
+// Chrome clamps each pixel after the matrix: a gradient gets stops where a channel leaves 0..1.
+test "engine filter on a gradient clamps like Chrome's per-pixel filter" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><body><div style=\"filter:brightness(1.5);height:10px;background:linear-gradient(90deg,#0088ff,#ffcc00)\"></div></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/C1 [0.749 1 0.753]")
+}
+
+// An image is not decoded: a copy of it is written with a DeviceN colour space whose tint
+// transform applies the filter.
+test "engine filter on an image writes it through a DeviceN tint transform" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVQI12M8w8DAwMAAAATWAM6m+hTDAAAAAElFTkSuQmCC"
+    let html = "<html><body><img style=\"width:20px\" src=\"$png\"><img style=\"width:20px;filter:grayscale(1)\" src=\"$png\"></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ColorSpace [/DeviceN [/BloodpdfR /BloodpdfG /BloodpdfB] /DeviceRGB ")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/FunctionType 4")
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Subtype /Image") == 2u32
+    assert res.warnings.is_empty()
+}
+
+test "engine filter drop-shadow draws the box's shapes in the shadow colour under it" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><body><div style=\"filter:drop-shadow(2px 2px 0 rgba(0,128,0,.5));background:#ff0;width:30px;height:10px\"></div></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "1 0 0 1 1.5 -1.5 cm")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "0 0.502 0 rg")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ca 0.502")
+    assert res.warnings.is_empty()
+}
+
+// Chrome rasterises blur(); url() needs an SVG filter: both warn (so a caller can print with
+// Chrome). Chrome's print does not draw backdrop-filter at all.
+test "engine filter blur and url() warn; backdrop-filter does not" {
+    let r1 = render_html_to_pdf("<html><body><p style=\"filter:blur(2px)\">a</p><p style=\"filter:url(#f)\">b</p><p style=\"backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)\">c</p></body></html>", RenderOptions.default())
+    assert engine_test_warned_once(r1, "unsupported CSS value: filter blur (drawn without the blur)")
+    assert engine_test_warned_once(r1, "unsupported CSS value: filter url() (an SVG filter, not drawn)")
+    assert r1.warnings.len() == 2u64
+    let r2 = render_html_to_pdf("<html><body><p style=\"filter:blur(0) grayscale(0)\">a</p></body></html>", RenderOptions.default())
+    assert r2.warnings.is_empty()
+}
+
+// An inline element without background or border had no box of its own: its opacity (and
+// blend mode, filter) was dropped. Its text and the inline boxes inside are drawn faded.
+test "engine opacity on an inline element fades its text and the boxes inside" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><body><p>a <span style=\"opacity:.3\">faded <b>bold</b> <mark>m</mark></span> z</p></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ca 0.3")
+    // one group for each piece: the span's own text, <b> and <mark>
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Subtype /Form") >= 3u32
+}
+
+// Two inline boxes with backgrounds side by side were one run, drawn with the first's colour.
+test "engine adjacent inline boxes with backgrounds keep their own colours" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><body><p>A <span style=\"background:#f00\">red</span><span style=\"background:#00f\">blue</span> B</p></body></html>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "1 0 0 rg")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "0 0 1 rg")
 }

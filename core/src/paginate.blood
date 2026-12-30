@@ -718,6 +718,10 @@ priv fn is_plain_table_style(st: ComputedStyle) -> bool {
         _ => false
     }
     st.opacity >= 0.999
+        && st.blend_mode == BLEND_NORMAL
+        && st.paint_fx == 0u8
+        && st.filters.is_empty()
+        && st.bg_blend == 0u32
         && st.visibility != Visibility.Hidden
         && st.transforms.is_empty()
         && no_clip
@@ -1878,6 +1882,9 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
         || style_pool.styles[sid].overflow == Overflow.Hidden
         || style_pool.styles[sid].opacity < 1.0
         || !style_pool.styles[sid].transforms.is_empty()
+        || style_pool.styles[sid].blend_mode != BLEND_NORMAL
+        || style_pool.styles[sid].paint_fx != 0u8
+        || !style_pool.styles[sid].filters.is_empty()
 }
 
 // True when a block's height comes from height / min-height / stretching rather than from its
@@ -5465,43 +5472,435 @@ priv fn paint_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerR
             let srad = expand_radii(radii, sh.spread)
             cmds.push(DrawCommand.FillRect { rect: sr, radii: srad, color: sh.color })
         } else {
-            // Exact 10-shell Gaussian CDF approximation matched to Skia SkMaskFilter blur (sigma = blur * 0.5):
-            // shells span from +2.0*sigma (outer) down to -1.6*sigma (inner) so alpha = 0.5 * base_alpha at spread edge.
-            let sigma = sh.blur * 0.5
-            let z_vals: [f64; 10] = [2.00, 1.50, 1.10, 0.75, 0.40, 0.05, -0.30, -0.65, -1.05, -1.60]
-            let cdf_vals: [f64; 10] = [0.0228, 0.0668, 0.1357, 0.2266, 0.3446, 0.4801, 0.6179, 0.7422, 0.8531, 0.9452]
-            let base_alpha = sh.color.alpha_f64()
-            let acc_alpha = 0.0
-            for step in 0..10u64 {
-                let target_a = base_alpha * cdf_vals[step]
-                let step_a = if acc_alpha < 0.999 && target_a > acc_alpha {
-                    (target_a - acc_alpha) / (1.0 - acc_alpha)
-                } else {
-                    0.0
+            push_blurred_rect_shells(mut cmds, rect, radii, sh)
+        }
+    }
+    cmds.push(DrawCommand.RestoreState)
+}
+
+// A blurred box shadow (sh.blur > 0) of `rect` as 10 nested fills: an exact 10-shell Gaussian
+// CDF approximation matched to Skia's SkMaskFilter blur (sigma = blur / 2), offset and spread
+// by the shadow.
+priv fn push_blurred_rect_shells(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerRadii, sh: BoxShadow) -> () {
+    // Exact 10-shell Gaussian CDF approximation matched to Skia SkMaskFilter blur (sigma = blur * 0.5):
+    // shells span from +2.0*sigma (outer) down to -1.6*sigma (inner) so alpha = 0.5 * base_alpha at spread edge.
+    let sigma = sh.blur * 0.5
+    let z_vals: [f64; 10] = [2.00, 1.50, 1.10, 0.75, 0.40, 0.05, -0.30, -0.65, -1.05, -1.60]
+    let cdf_vals: [f64; 10] = [0.0228, 0.0668, 0.1357, 0.2266, 0.3446, 0.4801, 0.6179, 0.7422, 0.8531, 0.9452]
+    let base_alpha = sh.color.alpha_f64()
+    let acc_alpha = 0.0
+    for step in 0..10u64 {
+        let target_a = base_alpha * cdf_vals[step]
+        let step_a = if acc_alpha < 0.999 && target_a > acc_alpha {
+            (target_a - acc_alpha) / (1.0 - acc_alpha)
+        } else {
+            0.0
+        }
+        let alpha_u8 = std.f64.floor(std.f64.clamp(step_a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
+        if alpha_u8 > 0u8 {
+            let eff_a = alpha_u8.to_f64() / 255.0
+            acc_alpha = acc_alpha + eff_a * (1.0 - acc_alpha)
+            let expand = sh.spread + sigma * z_vals[step]
+            let sw = rect.w + expand * 2.0
+            let sh_h = rect.h + expand * 2.0
+            if sw > 0.0 && sh_h > 0.0 {
+                let layer_col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, alpha_u8)
+                let sr = Rect {
+                    x: rect.x + sh.offset_x - expand
+                    y: rect.y + sh.offset_y - expand
+                    w: sw
+                    h: sh_h
                 }
-                let alpha_u8 = std.f64.floor(std.f64.clamp(step_a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
-                if alpha_u8 > 0u8 {
-                    let eff_a = alpha_u8.to_f64() / 255.0
-                    acc_alpha = acc_alpha + eff_a * (1.0 - acc_alpha)
-                    let expand = sh.spread + sigma * z_vals[step]
-                    let sw = rect.w + expand * 2.0
-                    let sh_h = rect.h + expand * 2.0
-                    if sw > 0.0 && sh_h > 0.0 {
-                        let layer_col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, alpha_u8)
-                        let sr = Rect {
-                            x: rect.x + sh.offset_x - expand
-                            y: rect.y + sh.offset_y - expand
-                            w: sw
-                            h: sh_h
-                        }
-                        let srad = expand_radii(radii, expand)
-                        cmds.push(DrawCommand.FillRect { rect: sr, radii: srad, color: layer_col })
+                let srad = expand_radii(radii, expand)
+                cmds.push(DrawCommand.FillRect { rect: sr, radii: srad, color: layer_col })
+            }
+        }
+    }
+}
+
+// ============================================================================
+// CSS filter (Filter Effects 1) and blending (Compositing and Blending 1)
+// ============================================================================
+
+// Chrome prints a box with a filter as a picture of the box drawn through the filter. The
+// colour functions are affine in sRGB, so drawing each colour of the box through them gives
+// that picture (images get theirs in the PDF writer, DrawImageFiltered); drop-shadow() is the
+// box's shapes in the shadow colour under it; opacity() a group. blur() and url() are not
+// drawn (the render warns).
+
+// The commands from `start` on, moved out of `cmds` in order.
+priv fn fx_take_tail(mut cmds: Vec<DrawCommand>, start: u64) -> Vec<DrawCommand> {
+    let rev: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cmds.len() - start)
+    while cmds.len() > start {
+        let c_opt: Option<DrawCommand> = try { .Some(cmds.pop()?) } catch { std.NotFound { .. } => .None }
+        let .Some(c) = c_opt else { break }
+        rev.push(move c)
+    }
+    let out: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(rev.len())
+    while !rev.is_empty() {
+        let c_opt: Option<DrawCommand> = try { .Some(rev.pop()?) } catch { std.NotFound { .. } => .None }
+        let .Some(c) = c_opt else { break }
+        out.push(move c)
+    }
+    out
+}
+
+// A gradient's stops through `cm`. Chrome clamps each pixel after the matrix: where a channel
+// leaves 0..1 between two stops, a stop is added there, so the clamped gradient is exact. That
+// needs the stop positions as fractions: stops with lengths or colour hints are only recoloured.
+priv fn fx_recolor_stops(mut stops: Vec<GradientStop>, cm: ColorMatrix) -> () {
+    let n = stops.len()
+    let plain = n >= 2 && (for st in stops {
+        if st.unit == GRADIENT_STOP_LENGTH || st.hint || st.extra_pt != 0.0 { break false }
+    } else {
+        true
+    })
+    if !plain {
+        for st in mut stops {
+            st.color = cm.apply(st.color)
+        }
+        return
+    }
+    // The positions as fractions (CSS Images 3 §3.5.3: first 0, last 1, the ones in between
+    // spread evenly, none before the one ahead of it).
+    let pos: Vec<f64> = Vec.filled(n, 0.0)
+    if stops[0].unit == GRADIENT_STOP_FRACTION { pos[0] = stops[0].offset }
+    let last_set = stops[n - 1u64].unit == GRADIENT_STOP_FRACTION
+    pos[n - 1u64] = if last_set { stops[n - 1u64].offset } else { 1.0 }
+    let i: u64 = 1
+    while i < n {
+        if stops[i].unit == GRADIENT_STOP_FRACTION || i == n - 1u64 {
+            if i < n - 1u64 { pos[i] = stops[i].offset }
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n - 1u64 && stops[j].unit != GRADIENT_STOP_FRACTION { j += 1 }
+        let p0 = pos[i - 1u64]
+        let p1 = if j == n - 1u64 { pos[n - 1u64] } else { stops[j].offset }
+        let span = (j - i + 1u64).to_f64()
+        for k in i..j {
+            pos[k] = p0 + (p1 - p0) * (k - i + 1u64).to_f64() / span
+        }
+        i = j
+    }
+    for k in 1..n {
+        if pos[k] < pos[k - 1u64] { pos[k] = pos[k - 1u64] }
+    }
+    let out: Vec<GradientStop> = Vec.with_capacity<GradientStop>(n + 4u64)
+    for k in 0..n {
+        if k > 0u64 && pos[k] > pos[k - 1u64] {
+            let a = stops[k - 1u64].color
+            let b = stops[k].color
+            let ua = fx_unclamped(cm, a)
+            let ub = fx_unclamped(cm, b)
+            let ts: Vec<f64> = []
+            for ch in 0..3u64 {
+                let d = ub[ch] - ua[ch]
+                if d == 0.0 { continue }
+                for edge in [0.0f64, 1.0] {
+                    let t = (edge - ua[ch]) / d
+                    if t > 0.001 && t < 0.999 { ts.push(t) }
+                }
+            }
+            ts.sort_by(|x: f64, y: f64| -> Ordering { if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal } })
+            for t in ts {
+                let mid = Color {
+                    r: fx_lerp_u8(a.r, b.r, t)
+                    g: fx_lerp_u8(a.g, b.g, t)
+                    b: fx_lerp_u8(a.b, b.b, t)
+                    a: fx_lerp_u8(a.a, b.a, t)
+                }
+                out.push(GradientStop { offset: pos[k - 1u64] + (pos[k] - pos[k - 1u64]) * t, color: cm.apply(mid) })
+            }
+        }
+        out.push(GradientStop { offset: pos[k], color: cm.apply(stops[k].color) })
+    }
+    stops = out
+}
+
+priv fn fx_lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    std.f64.floor(std.f64.clamp(a.to_f64() + (b.to_f64() - a.to_f64()) * t + 0.5, 0.0, 255.0)).to_u8()
+}
+
+// The colour through `cm` before clamping, as 0..1 channels.
+priv fn fx_unclamped(cm: ColorMatrix, c: Color) -> [f64; 3] {
+    let r = c.r.to_f64() / 255.0
+    let g = c.g.to_f64() / 255.0
+    let b = c.b.to_f64() / 255.0
+    let m = cm.m
+    [m[0] * r + m[1] * g + m[2] * b + m[3], m[4] * r + m[5] * g + m[6] * b + m[7], m[8] * r + m[9] * g + m[10] * b + m[11]]
+}
+
+priv fn fx_recolor_opt(c: Option<Color>, cm: ColorMatrix) -> Option<Color> {
+    match c {
+        .Some(x) => .Some(cm.apply(x))
+        .None => .None
+    }
+}
+
+// `c` with each of its colours through `cm`; an image gets `cm` as a step of its filter.
+priv fn fx_recolor_cmd(move c: DrawCommand, cm: ColorMatrix) -> DrawCommand {
+    match c {
+        DrawCommand.FillRect { rect, radii, color } => DrawCommand.FillRect { rect, radii, color: cm.apply(color) }
+        DrawCommand.StrokeRect { rect, radii, color, width, style } => {
+            DrawCommand.StrokeRect { rect, radii, color: cm.apply(color), width, style }
+        }
+        DrawCommand.FillLinearGradient { rect, radii, gradient } => {
+            let g = gradient
+            fx_recolor_stops(mut g.stops, cm)
+            DrawCommand.FillLinearGradient { rect, radii, gradient: move g }
+        }
+        DrawCommand.FillRadialGradient { rect, radii, gradient } => {
+            let g = gradient
+            fx_recolor_stops(mut g.stops, cm)
+            DrawCommand.FillRadialGradient { rect, radii, gradient: move g }
+        }
+        DrawCommand.FillConicGradient { rect, radii, gradient } => {
+            let g = gradient
+            fx_recolor_stops(mut g.stops, cm)
+            DrawCommand.FillConicGradient { rect, radii, gradient: move g }
+        }
+        DrawCommand.FillGradientTiles { clip, radii, tiles } => {
+            let t = tiles
+            if std.mem.take(mut t.linear) is .Some(g0) {
+                let g = g0
+                fx_recolor_stops(mut g.stops, cm)
+                t.linear = .Some(move g)
+            }
+            if std.mem.take(mut t.radial) is .Some(g0) {
+                let g = g0
+                fx_recolor_stops(mut g.stops, cm)
+                t.radial = .Some(move g)
+            }
+            if std.mem.take(mut t.conic) is .Some(g0) {
+                let g = g0
+                fx_recolor_stops(mut g.stops, cm)
+                t.conic = .Some(move g)
+            }
+            DrawCommand.FillGradientTiles { clip, radii, tiles: move t }
+        }
+        DrawCommand.DrawLine { x1, y1, x2, y2, color, width, style } => {
+            DrawCommand.DrawLine { x1, y1, x2, y2, color: cm.apply(color), width, style }
+        }
+        DrawCommand.DrawTextDecoration { x1, y1, x2, y2, color, width, style } => {
+            DrawCommand.DrawTextDecoration { x1, y1, x2, y2, color: cm.apply(color), width, style }
+        }
+        DrawCommand.DrawPath { path } => {
+            let p = path
+            p.fill_color = fx_recolor_opt(p.fill_color, cm)
+            p.stroke_color = fx_recolor_opt(p.stroke_color, cm)
+            if std.mem.take(mut p.fill_gradient) is .Some(g0) {
+                let g = g0
+                fx_recolor_stops(mut g.stops, cm)
+                p.fill_gradient = .Some(move g)
+            }
+            if std.mem.take(mut p.fill_radial_gradient) is .Some(g0) {
+                let g = g0
+                fx_recolor_stops(mut g.stops, cm)
+                p.fill_radial_gradient = .Some(move g)
+            }
+            DrawCommand.DrawPath { path: move p }
+        }
+        DrawCommand.DrawText { run } => {
+            let r = run
+            r.color = cm.apply(r.color)
+            for sh in mut r.shadows {
+                sh.color = cm.apply(sh.color)
+            }
+            DrawCommand.DrawText { run: move r }
+        }
+        DrawCommand.DrawImage { image_id, rect } => DrawCommand.DrawImageFiltered { image_id, rect, cms: [cm.clone()] }
+        DrawCommand.DrawImageFiltered { image_id, rect, cms } => {
+            let v = cms
+            v.push(cm.clone())
+            DrawCommand.DrawImageFiltered { image_id, rect, cms: move v }
+        }
+        DrawCommand.FillPattern { fill } => {
+            let f = fill
+            let cell = std.mem.take(mut f.cell)
+            for cc in move cell {
+                f.cell.push(fx_recolor_cmd(move cc, cm))
+            }
+            DrawCommand.FillPattern { fill: move f }
+        }
+        other => other
+    }
+}
+
+// Whether image `id` covers its whole box (no alpha channel); a registered image's streams are
+// not at hand, so it counts as not opaque.
+priv fn fx_image_opaque(images: [DecodedImage], id: u32) -> bool {
+    for im in images {
+        if im.id == id {
+            return im.named_ref == 0u32 && im.alpha.is_empty() && im.alpha_parts.is_empty() && im.format != ImageFormat.Svg
+        }
+    }
+    false
+}
+
+priv fn fx_shadow_box(rect: Rect, radii: CornerRadii, col: Color, blur: f64, mut out: Vec<DrawCommand>) -> () {
+    if blur > 0.5 {
+        push_blurred_rect_shells(mut out, rect, radii, BoxShadow { offset_x: 0.0, offset_y: 0.0, blur, spread: 0.0, color: col, inset: false })
+    } else {
+        out.push(DrawCommand.FillRect { rect, radii, color: col })
+    }
+}
+
+// The drop-shadow() copy of `c` (drawn translated by the shadow offset, in a group with the
+// shadow's alpha): its shapes in the shadow colour with their own alpha. A blur is drawn on
+// boxes (like a box-shadow) and text (like a text-shadow); other shapes keep sharp edges.
+priv fn fx_push_shadow_cmd(mut out: Vec<DrawCommand>, move c: DrawCommand, sh: BoxShadow, images: [DecodedImage], fonts: FontRegistry) -> () {
+    let flat = ColorMatrix.flat(sh.color)
+    match c {
+        DrawCommand.FillRect { rect, radii, color } => {
+            if color.a == 0u8 { return }
+            fx_shadow_box(rect, radii, Color.rgba(sh.color.r, sh.color.g, sh.color.b, color.a), sh.blur, mut out)
+        }
+        DrawCommand.DrawText { run } => {
+            let r = run
+            if r.color.a == 0u8 { return }
+            // Outlines, not text: the text is found once by copy-and-paste and search. A run
+            // with no embedded TrueType font has no outlines and casts no shadow.
+            r.shadows = [BoxShadow {
+                offset_x: 0.0
+                offset_y: 0.0
+                blur: sh.blur
+                spread: 0.0
+                color: Color.rgba(sh.color.r, sh.color.g, sh.color.b, r.color.a)
+                inset: false
+            }]
+            push_text_shadow_paths(mut out, mut r, fonts)
+        }
+        DrawCommand.DrawImage { image_id, rect } => {
+            if fx_image_opaque(images, image_id) {
+                fx_shadow_box(rect, CornerRadii.zero(), Color.rgb(sh.color.r, sh.color.g, sh.color.b), sh.blur, mut out)
+            } else {
+                out.push(DrawCommand.DrawImageFiltered { image_id, rect, cms: [flat] })
+            }
+        }
+        // A blurred gradient box is a blurred box of its most opaque stop's alpha.
+        DrawCommand.FillLinearGradient { rect, radii, gradient } => {
+            if sh.blur > 0.5 {
+                fx_shadow_box(rect, radii, fx_stops_shadow_color(gradient.stops.view_of(), sh.color), sh.blur, mut out)
+            } else {
+                out.push(fx_recolor_cmd(DrawCommand.FillLinearGradient { rect, radii, gradient }, flat))
+            }
+        }
+        DrawCommand.FillRadialGradient { rect, radii, gradient } => {
+            if sh.blur > 0.5 {
+                fx_shadow_box(rect, radii, fx_stops_shadow_color(gradient.stops.view_of(), sh.color), sh.blur, mut out)
+            } else {
+                out.push(fx_recolor_cmd(DrawCommand.FillRadialGradient { rect, radii, gradient }, flat))
+            }
+        }
+        DrawCommand.FillConicGradient { rect, radii, gradient } => {
+            if sh.blur > 0.5 {
+                fx_shadow_box(rect, radii, fx_stops_shadow_color(gradient.stops.view_of(), sh.color), sh.blur, mut out)
+            } else {
+                out.push(fx_recolor_cmd(DrawCommand.FillConicGradient { rect, radii, gradient }, flat))
+            }
+        }
+        // A blurred stroke (a border, an outline) is a wider, fainter stroke: its centre reaches
+        // the peak a blurred line of that width does (erf(w / (2 sqrt(2) sigma))), as text-shadow.
+        DrawCommand.StrokeRect { rect, radii, color, width, style } => {
+            if color.a == 0u8 { return }
+            let (w2, a2) = fx_blurred_stroke(width, color.alpha_f64(), sh.blur)
+            out.push(DrawCommand.StrokeRect { rect, radii, color: fx_shadow_alpha(sh.color, a2), width: w2, style })
+        }
+        DrawCommand.DrawLine { x1, y1, x2, y2, color, width, style } => {
+            if color.a == 0u8 { return }
+            let (w2, a2) = fx_blurred_stroke(width, color.alpha_f64(), sh.blur)
+            out.push(DrawCommand.DrawLine { x1, y1, x2, y2, color: fx_shadow_alpha(sh.color, a2), width: w2, style })
+        }
+        DrawCommand.DrawImageFiltered { image_id, rect, .. } => {
+            if fx_image_opaque(images, image_id) {
+                fx_shadow_box(rect, CornerRadii.zero(), Color.rgb(sh.color.r, sh.color.g, sh.color.b), sh.blur, mut out)
+            } else {
+                out.push(DrawCommand.DrawImageFiltered { image_id, rect, cms: [flat] })
+            }
+        }
+        other => out.push(fx_recolor_cmd(move other, flat))
+    }
+}
+
+// The shadow colour with alpha `a` (0..1).
+priv fn fx_shadow_alpha(c: Color, a: f64) -> Color {
+    Color.rgba(c.r, c.g, c.b, std.f64.floor(std.f64.clamp(a, 0.0, 1.0) * 255.0 + 0.5).to_u8())
+}
+
+priv fn fx_stops_shadow_color(stops: [GradientStop], c: Color) -> Color {
+    let a: u8 = 0u8
+    for st in stops {
+        if st.color.a > a { a = st.color.a }
+    }
+    Color.rgba(c.r, c.g, c.b, a)
+}
+
+// Width and alpha of a stroke of `width` and alpha `a` blurred by a shadow blur radius `blur`.
+priv fn fx_blurred_stroke(width: f64, a: f64, blur: f64) -> (f64, f64) {
+    let sigma = blur * 0.5
+    if sigma < 0.3 { return (width, a) }
+    (width + sigma * 2.0, a * shadow_erf(width / (2.8284271247 * sigma)))
+}
+
+// Applies a box's `filter` functions, in order, to its commands (from `start` on).
+priv fn fx_apply_filters(mut cmds: Vec<DrawCommand>, start: u64, filters: [FilterOp], images: [DecodedImage], fonts: FontRegistry) -> () {
+    for op in filters {
+        if cmds.len() <= start { return }
+        match op {
+            FilterOp.Matrix { cm } => {
+                let tail = fx_take_tail(mut cmds, start)
+                for c in move tail {
+                    cmds.push(fx_recolor_cmd(move c, cm))
+                }
+            }
+            FilterOp.Opacity { alpha } => {
+                if alpha < 0.999 {
+                    let tail = fx_take_tail(mut cmds, start)
+                    cmds.push(DrawCommand.BeginOpacityGroup { alpha, blend: BLEND_NORMAL })
+                    for c in move tail {
+                        cmds.push(move c)
+                    }
+                    cmds.push(DrawCommand.EndOpacityGroup)
+                }
+            }
+            FilterOp.DropShadow { shadow } => {
+                if shadow.color.a != 0u8 {
+                    let tail = fx_take_tail(mut cmds, start)
+                    cmds.push(DrawCommand.BeginOpacityGroup { alpha: shadow.color.alpha_f64(), blend: BLEND_NORMAL })
+                    cmds.push(DrawCommand.SaveState)
+                    cmds.push(DrawCommand.Transform { matrix: Matrix2D.translate(shadow.offset_x, shadow.offset_y) })
+                    for i in 0..tail.len() {
+                        fx_push_shadow_cmd(mut cmds, tail[i].clone(), shadow, images, fonts)
+                    }
+                    cmds.push(DrawCommand.RestoreState)
+                    cmds.push(DrawCommand.EndOpacityGroup)
+                    for c in move tail {
+                        cmds.push(move c)
                     }
                 }
             }
         }
     }
-    cmds.push(DrawCommand.RestoreState)
+}
+
+// A box that makes a stacking context (CSS 2.1 §9.9.1, Compositing 1 §3.2), which blending
+// inside it does not reach through. Its own opacity, blend mode and isolation are checked by
+// the caller; z-index 0 and auto are not told apart here.
+priv fn fx_is_stacking_context(st: ComputedStyle) -> bool {
+    !st.transforms.is_empty() || !st.filters.is_empty()
+        || st.position == Position.Fixed || st.position == Position.Sticky
+        || (st.position != Position.Static && st.z_index != 0)
+}
+
+priv fn fx_subtree_has_blend(boxes: [LayoutBox], style_pool: StylePool, depth: u32) -> bool {
+    if depth >= MAX_PAGINATE_DEPTH { return false }
+    for b in boxes {
+        if style_pool.styles[b.style_id.to_u64()].blend_mode != BLEND_NORMAL { return true }
+        if fx_subtree_has_blend(b.children.view_of(), style_pool, depth + 1u32) { return true }
+    }
+    false
 }
 
 priv fn push_inset_fill(mut cmds: Vec<DrawCommand>, x: f64, y: f64, w: f64, h: f64, color: Color) -> () {
@@ -6401,6 +6800,9 @@ priv fn cull_run_to_clip(move run: TextRun, clip: Rect, fonts: FontRegistry) -> 
     .Some(run)
 }
 
+// PaintTask.Exit.fx_start of a box with no filter
+const FX_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
 priv enum PaintTask {
     Enter { box: LayoutBox, depth: u32 }
     Exit {
@@ -6411,6 +6813,9 @@ priv enum PaintTask {
         pushed_clip_path: bool
         pushed_transform: bool
         pushed_opacity: bool
+        // Where the box's filtered commands start (FX_NONE: no filter), and its style
+        fx_start: u64
+        fx_sid: u32
         is_collapsed_cell: bool
         is_table_box: bool
         border_top: BorderSide
@@ -6558,10 +6963,18 @@ priv fn run_paint_stack(
                 }
                 let sid = b.style_id.to_u64()
                 let opacity_v = style_pool.styles[sid].opacity
+                let blend = style_pool.styles[sid].blend_mode
+                // A transparency group for opacity, a blend mode (plus-lighter draws like normal
+                // in Chrome's PDF), isolation, or a stacking context with blending inside.
                 let pushed_opacity = opacity_v < 0.999
+                    || blend != BLEND_NORMAL
+                    || (style_pool.styles[sid].paint_fx & FX_ISOLATE) != 0u8
+                    || (style_pool.any_blend && fx_is_stacking_context(style_pool.styles[sid])
+                        && fx_subtree_has_blend(b.children.view_of(), style_pool, depth))
                 if pushed_opacity {
-                    let alpha = std.f64.clamp(opacity_v, 0.0, 1.0)
-                    cmds.push(DrawCommand.BeginOpacityGroup { alpha })
+                    let alpha = if opacity_v < 0.999 { std.f64.clamp(opacity_v, 0.0, 1.0) } else { 1.0 }
+                    let pdf_blend = if blend == BLEND_PLUS_LIGHTER { BLEND_NORMAL } else { blend }
+                    cmds.push(DrawCommand.BeginOpacityGroup { alpha, blend: pdf_blend })
                 }
 
                 let visible = style_pool.styles[sid].visibility != Visibility.Hidden
@@ -6598,6 +7011,8 @@ priv fn run_paint_stack(
                 } else {
                     false
                 }
+                // The box and its content are drawn from here; Exit applies the filter to them.
+                let fx_start = if style_pool.styles[sid].filters.is_empty() { FX_NONE } else { cmds.len() }
 
                 let radii = clamp_radii_to_rect(style_pool.styles[sid].border_radius, paint_r)
                 // An inline box fragment that layout left open on a side (no padding/border room there:
@@ -6649,6 +7064,12 @@ priv fn run_paint_stack(
                             bg_rad = shrink_radii(radii, ins)
                         }
                     }
+                    // background-blend-mode: the layers blend with the ones under them and the
+                    // background colour, in a group of their own (Compositing 1 §8).
+                    let bg_blends = style_pool.styles[sid].bg_blend != 0u32
+                    if bg_blends {
+                        cmds.push(DrawCommand.BeginOpacityGroup { alpha: 1.0, blend: BLEND_NORMAL })
+                    }
                     if !style_pool.styles[sid].background_color.is_transparent() {
                         cmds.push(DrawCommand.FillRect {
                             rect: bg_r
@@ -6663,13 +7084,26 @@ priv fn run_paint_stack(
                     while li > 0u64 {
                         let layer = style_pool.styles[sid].bg_more_images[li - 1u64]
                         let more_id: Option<u32> = if layer.img_id != 0u32 { .Some(layer.img_id) } else { .None }
+                        let lb = if bg_blends { bg_blend_of(style_pool.styles[sid], li) } else { BLEND_NORMAL }
+                        if lb != BLEND_NORMAL {
+                            cmds.push(DrawCommand.SaveState)
+                            cmds.push(DrawCommand.SetBlendMode { blend: lb })
+                        }
                         paint_bg_layer(
                             mut cmds, layer.linear, layer.radial, layer.conic, more_id,
                             bg_layer_props(style_pool.styles[sid], li), paint_r, radii, bg_r, bg_rad, bg_bdr, images,
                         )
+                        if lb != BLEND_NORMAL {
+                            cmds.push(DrawCommand.RestoreState)
+                        }
                         li -= 1u64
                     }
                     let first_id: Option<u32> = if has_extra { extras[b.extra_id.to_u64()].background_image_id } else { .None }
+                    let lb0 = if bg_blends { bg_blend_of(style_pool.styles[sid], 0u64) } else { BLEND_NORMAL }
+                    if lb0 != BLEND_NORMAL {
+                        cmds.push(DrawCommand.SaveState)
+                        cmds.push(DrawCommand.SetBlendMode { blend: lb0 })
+                    }
                     paint_bg_layer(
                         mut cmds,
                         style_pool.styles[sid].background_gradient,
@@ -6678,6 +7112,12 @@ priv fn run_paint_stack(
                         first_id,
                         bg_layer_props(style_pool.styles[sid], 0u64), paint_r, radii, bg_r, bg_rad, bg_bdr, images,
                     )
+                    if lb0 != BLEND_NORMAL {
+                        cmds.push(DrawCommand.RestoreState)
+                    }
+                    if bg_blends {
+                        cmds.push(DrawCommand.EndOpacityGroup)
+                    }
                     if !style_pool.styles[sid].box_shadows.is_empty() {
                         paint_inset_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of())
                     }
@@ -6844,6 +7284,8 @@ priv fn run_paint_stack(
                     pushed_clip_path
                     pushed_transform
                     pushed_opacity
+                    fx_start
+                    fx_sid: sid.to_u32()
                     is_collapsed_cell
                     is_table_box
                     border_top: style_pool.styles[sid].border_top
@@ -6864,6 +7306,8 @@ priv fn run_paint_stack(
                 pushed_clip_path,
                 pushed_transform,
                 pushed_opacity,
+                fx_start,
+                fx_sid,
                 is_collapsed_cell,
                 is_table_box,
                 border_top,
@@ -6920,6 +7364,9 @@ priv fn run_paint_stack(
                         width: ow
                         style: outline.style
                     })
+                }
+                if fx_start != FX_NONE {
+                    fx_apply_filters(mut cmds, fx_start, style_pool.styles[fx_sid.to_u64()].filters.view_of(), images, fonts)
                 }
                 if pushed_clip_path {
                     cmds.push(DrawCommand.RestoreState)
@@ -7692,6 +8139,10 @@ priv fn box_tree_needs_writer_objects(
     for i in 0..boxes.len() {
         let sid = boxes[i].style_id.to_u64()
         if style_pool.styles[sid].opacity < 0.999
+            || style_pool.styles[sid].blend_mode != BLEND_NORMAL
+            || style_pool.styles[sid].paint_fx != 0u8
+            || !style_pool.styles[sid].filters.is_empty()
+            || style_pool.styles[sid].bg_blend != 0u32
             || style_pool.styles[sid].background_gradient.is_some()
             || style_pool.styles[sid].background_radial_gradient.is_some()
             || style_pool.styles[sid].background_conic_gradient.is_some()

@@ -1618,7 +1618,7 @@ test "pdf isolated opacity transparency group and skpdf page-space ctm" {
         width: 594.96
         height: 841.92
         commands: [
-            DrawCommand.BeginOpacityGroup { alpha: 0.5 }
+            DrawCommand.BeginOpacityGroup { alpha: 0.5, blend: 0u8 }
             DrawCommand.FillRect {
                 rect: Rect { x: 20.0, y: 20.0, w: 120.0, h: 40.0 }
                 radii: CornerRadii.zero()

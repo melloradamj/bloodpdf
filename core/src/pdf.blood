@@ -298,10 +298,59 @@ priv struct PdfWriter {
     objects: Vec<PdfObject>
     next_id: u32
     deflate: DeflateScratch
+    // Images drawn through a CSS filter (DrawImageFiltered): each is written as a copy of its
+    // image with the colour space that applies the filter, next to the image
+    image_variants: Vec<ImageVariant> = []
+}
+
+// An image as a filter draws it: /Im<name> is image `base` with its colours through `cms`.
+priv struct ImageVariant {
+    name: u32
+    base: u32
+    cms: Vec<ColorMatrix>
 }
 
 priv fn pdf_writer_new() -> PdfWriter {
     PdfWriter { objects: [], next_id: 1, deflate: DeflateScratch.new() }
+}
+
+// The /Im name of image `base` through `cms`: a hash with the top bit set (image ids are
+// small), so every writer (streamed pages write theirs apart) names a variant alike.
+@overflow(wrap)
+priv fn image_variant_name(base: u32, cms: [ColorMatrix]) -> u32 {
+    let h: u64 = 0xCBF29CE484222325u64
+    h = (h ^ base.to_u64()) * 0x100000001B3u64
+    for cm in cms {
+        for k in 0..12u64 {
+            let q = std.f64.floor(cm.m[k] * 100000.0 + 0.5)
+            let qi: i64 = q.to_i64()
+            h = (h ^ (qi.to_u64())) * 0x100000001B3u64
+        }
+    }
+    0x8000_0000u32 | ((h ^ (h >> 31u64)) & 0x7FFF_FFFFu64).to_u32()
+}
+
+// Records the variant of image `base` through `cms` (once) and returns its /Im name.
+priv fn register_image_variant(mut w: PdfWriter, base: u32, cms: [ColorMatrix]) -> u32 {
+    let name = image_variant_name(base, cms)
+    for v in w.image_variants {
+        if v.name == name { return name }
+    }
+    w.image_variants.push(ImageVariant { name, base, cms: cms.to_vec() })
+    name
+}
+
+// The variants of the DrawImageFiltered commands in `cmds` (pattern cells too).
+priv fn register_image_variants_in(mut w: PdfWriter, cmds: [DrawCommand]) -> () {
+    for c in cmds {
+        match c {
+            DrawCommand.DrawImageFiltered { image_id, cms, .. } => {
+                let _ = register_image_variant(mut w, image_id, cms.view_of())
+            }
+            DrawCommand.FillPattern { fill } => register_image_variants_in(mut w, fill.cell.view_of())
+            _ => {}
+        }
+    }
 }
 
 priv fn pdf_alloc_id(mut w: PdfWriter) -> u32 {
@@ -610,6 +659,45 @@ priv fn get_or_add_gs(mut w: PdfWriter, mut tr: PageResourceTracker, fill_a: f64
     } else {
         tr.gs_obj_ids.push(0u32)
     }
+    idx
+}
+
+// PDF's name of a blend mode (BLEND_* 1..15); 0 and plus-lighter are /Normal.
+priv fn pdf_blend_name(blend: u8) -> str {
+    match blend {
+        1u8 => "/Multiply", 2u8 => "/Screen", 3u8 => "/Overlay", 4u8 => "/Darken", 5u8 => "/Lighten"
+        6u8 => "/ColorDodge", 7u8 => "/ColorBurn", 8u8 => "/HardLight", 9u8 => "/SoftLight"
+        10u8 => "/Difference", 11u8 => "/Exclusion", 12u8 => "/Hue", 13u8 => "/Saturation"
+        14u8 => "/Color", 15u8 => "/Luminosity"
+        _ => "/Normal"
+    }
+}
+
+// An /ExtGState with alpha `a` (fill and stroke) and blend mode `blend`: written at once (also
+// on a page whose alpha pairs are deferred) and listed once per page under a key no alpha
+// pair has (ca_milli 2000 + blend).
+priv fn get_or_add_blend_gs(mut w: PdfWriter, mut tr: PageResourceTracker, a: f64, blend: u8) -> u32 {
+    if blend == 0u8 || blend > 15u8 {
+        return get_or_add_gs(mut w, mut tr, a, a)
+    }
+    let key = AlphaPair { ca_milli: 2000u16 + blend.to_u16(), cap_milli: clamp_alpha_milli(a) }
+    for i in 0..tr.gs_list.len() {
+        if tr.gs_list[i] == key {
+            return i.to_u32()
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("<< /Type /ExtGState /ca ")
+    push_num(mut b, key.cap_milli.to_f64() / 1000.0)
+    b.push_str(" /CA ")
+    push_num(mut b, key.cap_milli.to_f64() / 1000.0)
+    b.push_str(" /BM ")
+    b.push_str(pdf_blend_name(blend))
+    b.push_str(" >>")
+    let obj_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move b))
+    let idx = tr.gs_list.len().to_u32()
+    tr.gs_list.push(key)
+    tr.gs_obj_ids.push(obj_id)
     idx
 }
 
@@ -3044,7 +3132,11 @@ priv fn emit_draw_commands_range(
                 end_text_if_open(mut st, mut s)
                 push_gs_op(mut s, get_or_add_gs(mut w, mut tr, fill_alpha, stroke_alpha))
             }
-            DrawCommand.BeginOpacityGroup { alpha } => {
+            DrawCommand.SetBlendMode { blend } => {
+                end_text_if_open(mut st, mut s)
+                push_gs_op(mut s, get_or_add_blend_gs(mut w, mut tr, 1.0, blend))
+            }
+            DrawCommand.BeginOpacityGroup { alpha, blend } => {
                 end_text_if_open(mut st, mut s)
                 // Find matching EndOpacityGroup (respecting nested groups)
                 let depth: u32 = 1u32
@@ -3102,7 +3194,7 @@ priv fn emit_draw_commands_range(
                         }
                     }
                     tr.form_obj_ids.push(form_obj_id)
-                    let gs_idx = get_or_add_gs(mut w, mut tr, alpha, alpha)
+                    let gs_idx = get_or_add_blend_gs(mut w, mut tr, alpha, blend)
                     s.push_str("q\n/GS")
                     s.push_u64(gs_idx.to_u64())
                     s.push_str(" gs\n/Fm")
@@ -3110,7 +3202,7 @@ priv fn emit_draw_commands_range(
                     s.push_str(" Do\nQ\n")
                     i = inner_end
                 } else {
-                    let gs_idx = get_or_add_gs(mut w, mut tr, alpha, alpha)
+                    let gs_idx = get_or_add_blend_gs(mut w, mut tr, alpha, blend)
                     s.push_str("q\n/GS")
                     s.push_u64(gs_idx.to_u64())
                     s.push_str(" gs\n")
@@ -3243,22 +3335,33 @@ priv fn emit_draw_commands_range(
             DrawCommand.DrawImage { image_id, rect } => {
                 if rect.w > 0.0 && rect.h > 0.0 {
                     end_text_if_open(mut st, mut s)
-                    s.push_str("q\n")
-                    push_num(mut s, rect.w)
-                    s.push_str(" 0 0 ")
-                    push_num(mut s, rect.h)
-                    s.push_byte(32u8)
-                    push_num(mut s, rect.x)
-                    s.push_byte(32u8)
-                    push_num(mut s, page_h - rect.y - rect.h)
-                    s.push_str(" cm\n/Im")
-                    s.push_u64(image_id.to_u64())
-                    s.push_str(" Do\nQ\n")
+                    push_image_do(mut s, image_id, rect, page_h)
+                }
+            }
+            DrawCommand.DrawImageFiltered { image_id, rect, cms } => {
+                if rect.w > 0.0 && rect.h > 0.0 {
+                    end_text_if_open(mut st, mut s)
+                    let name = register_image_variant(mut w, image_id, cms.view_of())
+                    push_image_do(mut s, name, rect, page_h)
                 }
             }
         }
         i = i + 1u64
     }
+}
+
+priv fn push_image_do(mut s: std.bytes.Bytes, name: u32, rect: Rect, page_h: f64) -> () {
+    s.push_str("q\n")
+    push_num(mut s, rect.w)
+    s.push_str(" 0 0 ")
+    push_num(mut s, rect.h)
+    s.push_byte(32u8)
+    push_num(mut s, rect.x)
+    s.push_byte(32u8)
+    push_num(mut s, page_h - rect.y - rect.h)
+    s.push_str(" cm\n/Im")
+    s.push_u64(name.to_u64())
+    s.push_str(" Do\nQ\n")
 }
 
 priv fn build_page_content_stream_into(
@@ -3751,6 +3854,8 @@ pub fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
     for i in 0..cmds.len() {
         match cmds[i] {
             DrawCommand.BeginOpacityGroup { .. }
+            | DrawCommand.SetBlendMode { .. }
+            | DrawCommand.DrawImageFiltered { .. }
             | DrawCommand.FillLinearGradient { .. }
             | DrawCommand.FillRadialGradient { .. }
             | DrawCommand.FillConicGradient { .. }
@@ -4567,6 +4672,13 @@ priv fn sw_adopt_encoder_objects(mut sw: StreamingPdfWriter, mut w: PdfWriter, f
     if w.next_id > sw.w.next_id {
         sw.w.next_id = w.next_id
     }
+    if !w.image_variants.is_empty() {
+        let vs = std.mem.take(mut w.image_variants)
+        for v in move vs {
+            let have = for x in sw.w.image_variants { if x.name == v.name { break true } } else { false }
+            if !have { sw.w.image_variants.push(move v) }
+        }
+    }
     if !w.objects.is_empty() {
         let objs = std.mem.take(mut w.objects)
         for obj in move objs {
@@ -4706,10 +4818,15 @@ priv fn sw_write_image_stream(
 
 // An image XObject and its /SMask, written straight into the output (no object body built first,
 // which would be a second copy of a large image). The SMask is numbered first, as before.
-priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage) -> u32 {
+priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage, cms: [ColorMatrix]) -> u32 {
     sw_flush_objs(mut sw)
     let bpc: u64 = if img.bits_per_component > 0 { img.bits_per_component.to_u64() } else { 8 }
-    let cs = color_space_name(img.color_space)
+    let cs_owned = if cms.is_empty() || !img.palette.is_empty() {
+        color_space_name(img.color_space).clone()
+    } else {
+        sw_filter_color_space(mut sw, img.color_space, cms)
+    }
+    let cs = cs_owned
     let no_parts: Vec<Vec<u8>> = []
 
     match img.format {
@@ -4761,8 +4878,13 @@ priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage) -> 
                 db.push_str("[/Indexed /DeviceRGB ")
                 db.push_u64(hival)
                 db.push_str(" <")
-                for pi in 0..img.palette.len() {
-                    push_hex_u8(mut db, img.palette[pi])
+                let pi: u64 = 0
+                while pi + 2u64 < img.palette.len() {
+                    let pc = filter_color_through(Color.rgb(img.palette[pi], img.palette[pi + 1u64], img.palette[pi + 2u64]), cms)
+                    push_hex_u8(mut db, pc.r)
+                    push_hex_u8(mut db, pc.g)
+                    push_hex_u8(mut db, pc.b)
+                    pi += 3u64
                 }
                 db.push_str(">]")
             } else {
@@ -4787,6 +4909,74 @@ priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage) -> 
             sw_write_image_stream(mut sw, id, db.view_of(), img.data.view_of(), img.data_parts.view_of(), dmode)
             id
         }
+    }
+}
+
+priv fn filter_color_through(c: Color, cms: [ColorMatrix]) -> Color {
+    let out = c
+    for cm in cms {
+        out = cm.apply(out)
+    }
+    out
+}
+
+// The colour space that draws an image of colour space `cs` through the filter colour matrices
+// `cms`: a DeviceN (Separation for gray) space of made-up colorants, so every viewer and
+// printer uses its alternate DeviceRGB with a PostScript calculator tint transform that turns
+// the samples to RGB and applies each matrix (clamped after each, like Chrome). The image
+// samples are not decoded: a JPEG stays a JPEG.
+priv fn sw_filter_color_space(mut sw: StreamingPdfWriter, cs: ImageColorSpace, cms: [ColorMatrix]) -> str {
+    let code = std.bytes.Bytes.with_capacity(256u64 + cms.len() * 320u64)
+    code.push_str("{ ")
+    let n_in: u64 = match cs {
+        ImageColorSpace.DeviceGray => {
+            code.push_str("dup dup ")
+            1u64
+        }
+        ImageColorSpace.DeviceRGB => 3u64
+        ImageColorSpace.DeviceCMYK => {
+            // r = (1 - c)(1 - k), g = (1 - m)(1 - k), b = (1 - y)(1 - k)
+            code.push_str("1 exch sub 4 1 roll 1 exch sub 3 index mul 4 1 roll 1 exch sub 2 index mul 4 1 roll 1 exch sub 1 index mul exch pop 3 1 roll ")
+            4u64
+        }
+    }
+    for ci in 0..cms.len() {
+        let m = cms[ci].m
+        // r g b -> r g b r' g' b' -> r' g' b', each clamped to 0..1
+        let idx: [u64; 9] = [2, 2, 1, 3, 3, 2, 4, 4, 3]
+        for row in 0..3u64 {
+            for col in 0..3u64 {
+                code.push_u64(idx[row * 3u64 + col])
+                code.push_str(" index ")
+                push_num_6(mut code, m[row * 4u64 + col])
+                code.push_str(if col == 0u64 { " mul " } else { " mul add " })
+            }
+            push_num_6(mut code, m[row * 4u64 + 3u64])
+            code.push_str(" add ")
+        }
+        code.push_str("6 3 roll pop pop pop ")
+        // Type 4 has no min / max; the last matrix is clamped by /Range.
+        if ci + 1u64 < cms.len() {
+            for _ in 0..3u64 {
+                code.push_str("dup 0 lt { pop 0 } if dup 1 gt { pop 1 } if 3 1 roll ")
+            }
+        }
+    }
+    code.push_str("}")
+    let fd = std.bytes.Bytes.with_capacity(96u64)
+    fd.push_str("/FunctionType 4 /Domain [")
+    for _ in 0..n_in {
+        fd.push_str(" 0 1")
+    }
+    fd.push_str(" ] /Range [0 1 0 1 0 1]")
+    let no_parts: Vec<Vec<u8>> = []
+    let fn_id = pdf_alloc_id(mut sw.w)
+    sw_write_stream_parts(mut sw, fn_id, fd.view_of(), code.view_of(), no_parts.view_of(), false)
+    let fid = fn_id.to_u64()
+    match cs {
+        ImageColorSpace.DeviceGray => "[/Separation /BloodpdfGray /DeviceRGB $fid 0 R]"
+        ImageColorSpace.DeviceRGB => "[/DeviceN [/BloodpdfR /BloodpdfG /BloodpdfB] /DeviceRGB $fid 0 R]"
+        ImageColorSpace.DeviceCMYK => "[/DeviceN [/BloodpdfC /BloodpdfM /BloodpdfY /BloodpdfK] /DeviceRGB $fid 0 R]"
     }
 }
 
@@ -4856,13 +5046,26 @@ priv fn sw_emit_fonts_and_images(
             img.svg_cmds = []
             continue
         }
+        let no_cms: Vec<ColorMatrix> = []
         let obj_id = if registered_image_slot(named, img) is .Some(k) {
-            sw_emit_image_xobject(mut sw, named[k].image)
+            sw_emit_image_xobject(mut sw, named[k].image, no_cms.view_of())
         } else {
-            sw_emit_image_xobject(mut sw, img)
+            sw_emit_image_xobject(mut sw, img, no_cms.view_of())
         }
         img_res_ids.push(img.id)
         img_obj_ids.push(obj_id)
+        // The image as filters draw it (written while its data is at hand)
+        for vi in 0..sw.w.image_variants.len() {
+            if sw.w.image_variants[vi].base != img.id { continue }
+            let cms = sw.w.image_variants[vi].cms.clone()
+            let v_id = if registered_image_slot(named, img) is .Some(k) {
+                sw_emit_image_xobject(mut sw, named[k].image, cms.view_of())
+            } else {
+                sw_emit_image_xobject(mut sw, img, cms.view_of())
+            }
+            img_res_ids.push(sw.w.image_variants[vi].name)
+            img_obj_ids.push(v_id)
+        }
         img.data = []
         img.alpha = []
         img.data_parts = []
@@ -5009,6 +5212,8 @@ pub fn write_pdf_compressed_with_named(
     let pages_room: u64 = 65536u64
     for pg in pages {
         pages_room += pg.stream_bytes.len() + 1024u64
+        // Filtered images are written with the images, before the pages that draw them.
+        register_image_variants_in(mut sw.w, pg.fallback_commands.view_of())
     }
     let (font_res_ids, font_obj_ids, img_res_ids, img_obj_ids) = sw_emit_fonts_and_images(
         mut sw,

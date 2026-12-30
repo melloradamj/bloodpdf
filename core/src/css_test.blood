@@ -3177,3 +3177,52 @@ test "css: text-decoration inherit takes the parent's lines" {
     assert !css_test_sty(st, tree, "c").text_underline
     assert !css_test_sty(st, tree, "d").text_underline
 }
+
+test "css reads filter, mix-blend-mode, isolation and background-blend-mode" {
+    let html = """
+        <html><head><style>
+        #a { filter: grayscale(50%) drop-shadow(1px 2px red) opacity(.5) }
+        #b { filter: sepia(1); filter: grayscale(-1) }
+        #c { filter: blur(0) brightness() hue-rotate(0.25turn) }
+        #d { mix-blend-mode: plus-lighter; isolation: isolate; background-blend-mode: multiply, screen }
+        #e { mix-blend-mode: difference; mix-blend-mode: bogus; -webkit-filter: invert(1) }
+        #f { filter: blur(3px) url(#x); background-blend-mode: plus-lighter }
+        #g { filter: }
+        </style></head><body>
+        <div id="a">a</div><div id="b">b</div><div id="c">c</div><div id="d">d</div><div id="e">e</div><div id="f">f</div><div id="g">g</div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(tree.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let a = css_test_sty(st, tree, "a")
+    assert a.filters.len() == 3
+    assert a.paint_fx == 0u8
+    let gray_r = if a.filters[0] is FilterOp.Matrix { cm } { cm.m[0] } else { -1.0 }
+    assert css_test_approx(gray_r, 0.2126 + 0.7874 * 0.5)
+    let sh_ok = if a.filters[1] is FilterOp.DropShadow { shadow } { css_test_approx(shadow.offset_y, 1.5) && shadow.color == Color.rgb(255, 0, 0) } else { false }
+    assert sh_ok
+    let op_ok = if a.filters[2] is FilterOp.Opacity { alpha } { css_test_approx(alpha, 0.5) } else { false }
+    assert op_ok
+    // An invalid value leaves the declaration before it.
+    let b = css_test_sty(st, tree, "b")
+    assert b.filters.len() == 1
+    let c = css_test_sty(st, tree, "c")
+    assert c.filters.len() == 2
+    assert c.paint_fx == 0u8
+    let hue_g = if c.filters[1] is FilterOp.Matrix { cm } { cm.m[4] } else { -1.0 }
+    assert css_test_approx(hue_g, 0.213 + 0.143)
+    let d = css_test_sty(st, tree, "d")
+    assert d.blend_mode == BLEND_PLUS_LIGHTER
+    assert (d.paint_fx & FX_ISOLATE) != 0u8
+    assert bg_blend_of(d, 0u64) == 1u8 && bg_blend_of(d, 1u64) == 2u8 && bg_blend_of(d, 2u64) == 1u8
+    let e = css_test_sty(st, tree, "e")
+    assert e.blend_mode == 10u8
+    let inv = if e.filters.len() == 1 && e.filters[0] is FilterOp.Matrix { cm } { css_test_approx(cm.m[0], -1.0) && css_test_approx(cm.m[3], 1.0) } else { false }
+    assert inv
+    let f = css_test_sty(st, tree, "f")
+    assert f.filters.is_empty()
+    assert f.paint_fx == (FX_FILTER_BLUR | FX_FILTER_URL)
+    assert f.bg_blend == 0u32
+    let g = css_test_sty(st, tree, "g")
+    assert g.filters.is_empty() && g.paint_fx == 0u8
+}

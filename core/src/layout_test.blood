@@ -3023,6 +3023,36 @@ test "goldmine inline BiDi: bdi isolate, bdo override, dir=auto" {
     assert auto_runs[0].x > 100.0
 }
 
+test "layout multi-column breaks a block before its last line when only its end border misses the column" {
+    // Blink stretches balanced columns until the next line fits, not the
+    // border below it; the block then breaks before its last line (an
+    // orphan) instead of moving whole to the next column.
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .mc { width: 210pt; columns: 2; column-gap: 10pt; font-size: 8pt; line-height: 10pt; margin-bottom: 20pt; }
+      .mc div { margin: 0 0 6pt 0; }
+      .e div { border-bottom: 1pt solid #888; }
+    </style></head><body>
+      <div id="mc1" class="mc e"><div>a1<br>a2</div><div id="b2">b1<br>b2</div><div>c1<br>c2</div></div>
+      <div id="mc2" class="mc"><div>a1<br>a2</div><div id="d2">b1<br>b2</div><div>c1<br>c2</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let mc1 = lt_must_id(lo, "mc1")
+    let r1: Vec<Rect> = []
+    lt_collect_lines(mc1, mut r1)
+    assert lt_count_lines_at_x(r1.view_of(), mc1.rect.x) == 3u32
+    assert lt_count_lines_at_x(r1.view_of(), mc1.rect.x + 110.0) == 3u32
+    assert lt_approx(lt_must_id(lo, "b2").rect.x, mc1.rect.x, 0.5)
+    // Without the border the two-line block is kept whole (orphans).
+    let mc2 = lt_must_id(lo, "mc2")
+    let r2: Vec<Rect> = []
+    lt_collect_lines(mc2, mut r2)
+    assert lt_count_lines_at_x(r2.view_of(), mc2.rect.x) == 4u32
+    assert lt_count_lines_at_x(r2.view_of(), mc2.rect.x + 110.0) == 2u32
+}
+
 test "goldmine pre-wrap hanging trailing spaces justify & multicol orphans/widows" {
     // 1. white-space: pre-wrap + text-align: justify matches white-space: normal line widths
     let html_pw = "<div id=\"pw\" style=\"width:120pt;font-size:10pt;white-space:pre-wrap;text-align:justify;\">one two three four five six seven eight nine ten</div><div id=\"nm\" style=\"width:120pt;font-size:10pt;white-space:normal;text-align:justify;\">one two three four five six seven eight nine ten</div>"

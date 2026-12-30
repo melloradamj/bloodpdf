@@ -7584,6 +7584,9 @@ priv const MC_NO_BREAK: u64 = 0xFFFFFFFFFFFFFFFFu64
 // like Blink, but only in columns at least four times as tall as the group
 // (`rep_ts`, `rep_bs`): the header moves the content after the break down by
 // `rep_t`, the footer ends this column `rep_b` lower (see mc_brk_at).
+// The break after a block that ends with lines and block-end padding or
+// border records where its last line ends (`lb`, else -1) and that run of
+// lines (`lrun`): see mc_fill_at.
 @derive(Copy)
 priv struct McBreak {
     b: f64
@@ -7600,6 +7603,8 @@ priv struct McBreak {
     rep_ts: f32
     rep_b: f32
     rep_bs: f32
+    lb: f32
+    lrun: u32
 }
 
 // A run of lines (the lines of one paragraph): its extent, length, orphans,
@@ -7633,7 +7638,7 @@ priv struct McPos {
 priv fn mc_brk(b: f64, t: f64, appeal: u8, elastic: bool) -> McBreak {
     McBreak {
         b, t, appeal, elastic, run: 0u32, k: 0u32, n: 0u32, orphans: 0u32, widows: 0u32
-        forced: false, rep_t: 0.0f32, rep_ts: 0.0f32, rep_b: 0.0f32, rep_bs: 0.0f32
+        forced: false, rep_t: 0.0f32, rep_ts: 0.0f32, rep_b: 0.0f32, rep_bs: 0.0f32, lb: -1.0f32, lrun: 0u32
     }
 }
 
@@ -7772,6 +7777,8 @@ priv fn mc_collect_breaks(
     let run_start: u64 = 0
     let run_end: u64 = 0
     for i in 0..n {
+        let end_lb: f64 = -1.0
+        let end_lrun: u32 = 0u32
         let is_line = boxes[i].kind == BoxKind.TextLine
         if is_line && (i == 0u64 || boxes[i - 1u64].kind != BoxKind.TextLine) {
             run_start = i
@@ -7805,6 +7812,15 @@ priv fn mc_collect_breaks(
                 boxes[i].children.view_of(), styles, edges, extras, std.num.max(1u64, cs.orphans.to_u64()),
                 std.num.max(1u64, cs.widows.to_u64()), ccap, depth + 1u32, boxes[i].style_id, mut out, mut solids, mut runs,
             )
+            let kids_e = boxes[i].children.view_of()
+            let last_kid = kids_e[kids_e.len() - 1u64]
+            let last_bot = last_kid.rect.y + last_kid.rect.h
+            if cs.height.is_auto() && last_kid.kind == BoxKind.TextLine
+                && boxes[i].rect.y + boxes[i].rect.h > last_bot + MC_EPS
+            {
+                end_lb = last_bot
+                end_lrun = runs.len().to_u32()
+            }
             if !avoid && !cs.height.is_auto() {
                 // A fixed-height block can break in the space below its content.
                 let e = edges.edges[boxes[i].edges_id.to_u64()]
@@ -7858,6 +7874,10 @@ priv fn mc_collect_breaks(
                 }
             }
             br.appeal = appeal
+            if end_lrun > 0u32 && !br.forced {
+                br.lb = end_lb.to_f32()
+                br.lrun = end_lrun
+            }
             mc_push_break(mut out, br)
         }
     }
@@ -8083,6 +8103,28 @@ priv fn mc_fill_at(breaks: [McBreak], start: McPos, flow_end: f64, h: f64, max_c
             }
             j = j + 1u64
         }
+        // Like Blink: when a block's last line fits in the column but its
+        // block-end padding or border does not, the block breaks inside, at
+        // its own best break between lines, even when a break before the
+        // block would be better (orphans, widows).
+        if j < nb && breaks[j].lrun > 0u32 && breaks[j].lb.to_f64() <= limit + MC_EPS {
+            let ib: u64 = MC_NO_BREAK
+            let ia: u8 = 0u8
+            for q in k..j {
+                if breaks[q].run == breaks[j].lrun && breaks[q].b > s + MC_EPS {
+                    let ap = mc_appeal(breaks[q], col)
+                    if ib == MC_NO_BREAK || ap >= ia {
+                        ib = q
+                        ia = ap
+                    }
+                }
+            }
+            if ib != MC_NO_BREAK {
+                best = ib
+                best_pos = breaks[ib].b
+                best_appeal = ia
+            }
+        }
         let sh = 0.0
         if best == MC_NO_BREAK {
             best = k
@@ -8101,7 +8143,10 @@ priv fn mc_fill_at(breaks: [McBreak], start: McPos, flow_end: f64, h: f64, max_c
                 let m = best + 1u64
                 while m < nb {
                     if breaks[m].b > limit + MC_EPS && mc_appeal(breaks[m], col) >= want {
-                        nxt = breaks[m].b
+                        // Blink stretches the columns by what the first line
+                        // that did not fit needs, not by the padding or border
+                        // after it.
+                        nxt = if breaks[m].lrun > 0u32 && breaks[m].lb.to_f64() > limit + MC_EPS { breaks[m].lb.to_f64() } else { breaks[m].b }
                         break
                     }
                     m = m + 1u64

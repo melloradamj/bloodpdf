@@ -701,6 +701,28 @@ test "paginate margin box wraps long text into stacked lines inside the box" {
     }
 }
 
+test "paginate margin box text breaks after a hyphen like body text" {
+    // "aaaaaaaaaaaaaaa-bbbbbbbbbbbbbbb" is wider than the 140pt box, each half is not: Chrome
+    // breaks the line after the hyphen (as "e-" / "mail" in a long footer); the box broke only
+    // at spaces, so the whole word went to the next line or overflowed.
+    let html = """
+    <html><head><style>
+      @page {
+        size: 200pt 300pt;
+        margin: 40pt 30pt;
+        @top-left { content: "aaaaaaaaaaaaaaa-bbbbbbbbbbbbbbb"; font-size: 10pt; vertical-align: top; }
+      }
+    </style></head><body><p>x</p></body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let head = pt_page_runs_in_band(out.pages[0], 0.0, 40.0)
+    assert head.len() == 2u64
+    assert head[0].text == "aaaaaaaaaaaaaaa-"
+    assert head[1].text == "bbbbbbbbbbbbbbb"
+    assert head[1].y > head[0].y
+    assert head[0].x + head[0].width <= 170.0 + 0.01
+}
+
 test "paginate margin box inherits the root style and honours text-align and vertical-align" {
     let fonts = FontRegistry.new()
     assert pt_mb_fonts(mut fonts)

@@ -1781,6 +1781,42 @@ test "a streamed table wider than the page is shrunk to fit like the whole-docum
     assert streamed_late.page_count == whole_late.page_count
 }
 
+// A long table-layout: fixed table whose narrow last column gets a word wider than the column
+// and than what is left of the page in one row (`cell`), in a body with overflow-wrap:
+// break-word, with and without an explicit <body> (only the explicit one streams the rows).
+priv fn engine_test_fixed_break_word_table(with_body: bool, cell: str) -> str {
+    let s = "<!DOCTYPE html><html><head><style>body{margin:0;overflow-wrap:break-word} table{width:100%;table-layout:fixed;border-collapse:collapse} td{padding:4px} .sku{width:60px}</style></head>"
+    if with_body { s.push("<body>") }
+    s.push("<table><thead><tr><th>Item</th><th class=\"sku\">Code</th></tr></thead><tbody>")
+    for i in 0..200u64 {
+        let c = if i == 3u64 { cell } else { "FL-001" }
+        s.push("<tr><td>description words for row $i</td><td>$c</td></tr>")
+    }
+    s.push("</tbody></table><p>end</p>")
+    if with_body { s.push("</body>") }
+    s.push("</html>")
+    s
+}
+
+test "a streamed fixed-layout table whose long words wrap in their column is not shrunk" {
+    // overflow-wrap: break-word breaks the URL inside the 60px column, so it passes no page edge:
+    // the streamed rows' predicted overflow (min-content past the column) shrank the page to 75%
+    // where the whole-document path and Chrome print at 100%.
+    let opts = RenderOptions.default()
+    let url = "https://example.com/a/very/long/path/that/does/not/wrap/easily"
+    let whole = render_html_to_pdf(engine_test_fixed_break_word_table(false, url), opts)
+    let streamed = render_html_to_pdf(engine_test_fixed_break_word_table(true, url), opts)
+    assert whole.warnings.is_empty()
+    assert streamed.warnings.is_empty()
+    assert streamed.page_count == whole.page_count
+    // content that cannot wrap still passes the column and the page edge on both paths
+    let nowrap = "<span style=\"white-space:nowrap\">$url/and/keeps/going/much/further/than/the/page/is/wide</span>"
+    let whole_nw = render_html_to_pdf(engine_test_fixed_break_word_table(false, nowrap), opts)
+    let streamed_nw = render_html_to_pdf(engine_test_fixed_break_word_table(true, nowrap), opts)
+    assert whole_nw.warnings.len() == 1u64 && whole_nw.warnings[0].starts_with("info: content wider than page: shrunk to")
+    assert streamed_nw.warnings.len() == 1u64 && streamed_nw.warnings[0] == whole_nw.warnings[0]
+}
+
 test "the measuring pass runs only for enough table rows and hands the input back" {
     // Fewer than one batch of <tr> start tags: one pass straight from the owned input
     let few = std.bytes.Bytes.new()

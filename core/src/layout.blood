@@ -16300,6 +16300,56 @@ priv struct TableCellColContrib {
     // Right padding and border inside min_w: content reaches min_w - right_inset from the
     // cell's left border edge.
     right_inset: f64
+    // How far the cell's content reaches past its left border edge however narrow its column
+    // (min_w - right_inset, or 0 for content that wraps anywhere: cell_content_wraps_anywhere).
+    ink_w: f64
+}
+
+// Does a ::before / ::after style (if any) generate a box?
+priv fn pseudo_has_content(state: LayoutState, sid: Option<u32>) -> bool {
+    let .Some(ps) = sid else { return false }
+    let st = state.styled.pool.styles[ps.to_u64()]
+    st.has_content && st.display != Display.None
+}
+
+// Does the content of element `node_id` wrap to any width (down to one character): may all its
+// text break between any two characters (overflow-wrap: break-word / anywhere or word-break:
+// break-all, in a white-space that wraps lines), with nothing in it that is as wide as it is
+// whatever the width (no pictures, SVG, form controls, set widths, generated content, or boxes
+// other than block and inline ones)? Laid out in a column narrower than its min-content (a
+// table-layout: fixed column), such content breaks inside its words to stay in the column
+// (CSS Text 3 §5.5) instead of passing its edge.
+priv fn cell_content_wraps_anywhere(state: LayoutState, node_id: u32, depth: u32) -> bool {
+    if depth > 48u32 {
+        return false
+    }
+    let sid = state.styled.node_style_id(node_id)
+    let s = state.styled.pool.styles[sid.to_u64()]
+    if s.display == Display.None || (depth > 0u32 && (s.position == Position.Absolute || s.position == Position.Fixed)) {
+        return true
+    }
+    let tag = state.dom.node_tag(node_id)
+    let wraps = s.white_space == WhiteSpace.Normal || s.white_space == WhiteSpace.PreWrap
+        || s.white_space == WhiteSpace.PreLine || s.white_space == WhiteSpace.BreakSpaces
+    let boxed = s.display == Display.Inline || s.display == Display.Block || s.display == Display.ListItem
+        || (depth == 0u32 && s.display == Display.TableCell)
+    if !wraps || !(s.overflow_wrap_break || s.word_break_all) || !boxed
+        || (depth > 0u32 && !s.width.is_auto()) || s.min_width.resolve(0.0) > 0.0
+        || tag == "img" || is_svg_tag(tag, state.dom.nodes[node_id.to_u64()].is_svg) || is_form_control_tag(tag)
+        || pseudo_has_content(state, state.styled.before_style_id(node_id))
+        || pseudo_has_content(state, state.styled.after_style_id(node_id))
+    {
+        return false
+    }
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        let kind = state.dom.nodes[cid.to_u64()].kind
+        if kind == NodeKind.Element && !is_skipped_tag(state.dom.node_tag(cid)) && !cell_content_wraps_anywhere(state, cid, depth + 1u32) {
+            return false
+        }
+        cid = state.dom.next_sibling(cid)
+    }
+    true
 }
 
 priv fn table_cell_col_contrib(
@@ -16335,7 +16385,8 @@ priv fn table_cell_col_contrib(
     let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim)
     let pad_r = resolve_padding(cs, avail_cols_w).right
     let right_inset = pad_r + (if is_collapse { 0.5 * cell_br } else { cell_br })
-    TableCellColContrib { pct, fixed, min_w: cell_min, max_w: cell_max, right_inset }
+    let ink_w = if cell_content_wraps_anywhere(state, cell.node_id, 0u32) { 0.0 } else { cell_min - right_inset }
+    TableCellColContrib { pct, fixed, min_w: cell_min, max_w: cell_max, right_inset, ink_w }
 }
 
 // A spanning cell's min / max widths beyond what its columns already have go to its auto columns.
@@ -16410,7 +16461,7 @@ priv fn measure_section_cols(
                 }
                 col_min[c] = std.f64.max(col_min[c], k.min_w)
                 col_max[c] = std.f64.max(col_max[c], k.max_w)
-                col_ink[c] = std.f64.max(col_ink[c], k.min_w - k.right_inset)
+                col_ink[c] = std.f64.max(col_ink[c], k.ink_w)
             }
         }
         let hint_idx: Option<u64> = if sections[si].node_id is .Some(sec_nid) {
@@ -16514,7 +16565,7 @@ pub fn lazy_table_measure_rows(
             if cell.colspan == 1u16 {
                 hint.col_min[c0] = std.f64.max(hint.col_min[c0], k.min_w)
                 hint.col_max[c0] = std.f64.max(hint.col_max[c0], k.max_w)
-                hint.col_ink[c0] = std.f64.max(hint.col_ink[c0], k.min_w - k.right_inset)
+                hint.col_ink[c0] = std.f64.max(hint.col_ink[c0], k.ink_w)
                 if k.pct > 0.0 {
                     if hint.col_pct[c0] <= 0.0 { hint.col_pct[c0] = k.pct }
                 } else if k.fixed > 0.0 {

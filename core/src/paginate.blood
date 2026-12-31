@@ -9029,7 +9029,13 @@ priv fn mb_measure(
     w
 }
 
-// Breaks one hard line of the box's text at spaces so each line fits `max_w`
+// A line may break after the "-" at `k` of the word cps[ws..we]: not word-initially, and not
+// before another "-" or U+2060 WORD JOINER (as body text, layout_hyphen_breaks_after).
+priv fn mb_hyphen_breaks_after(cps: [u32], ws: u64, k: u64, we: u64) -> bool {
+    k > ws && k + 1u64 < we && cps[k] == 45u32 && cps[k + 1u64] != 45u32 && cps[k + 1u64] != 0x2060u32
+}
+
+// Breaks one hard line of the box's text at spaces and after hyphens so each line fits `max_w`
 // (a block container's normal wrapping; a word wider than the box stays on its own line).
 priv fn mb_wrap_line(
     fonts: FontRegistry,
@@ -9065,19 +9071,30 @@ priv fn mb_wrap_line(
         while i < n && cps[i] != 32u32 {
             i += 1u64
         }
-        let ww = mb_measure(fonts, primary, mb, families, font_size, cps.view_of(), ws, i)
-        if has_word && line_w + space_w + ww > max_w + 0.01 {
-            out.push(mb_cps_str(cps.view_of(), line_s, line_e))
-            line_s = ws
-            line_w = ww
-        } else if has_word {
-            line_w += space_w + ww
-        } else {
-            line_s = ws
-            line_w = ww
-            has_word = true
+        // The word's pieces: it may also break after a hyphen, as body text does
+        // (mb_hyphen_breaks_after), with nothing between the pieces.
+        let ps = ws
+        while ps < i {
+            let pe = ps + 1u64
+            while pe < i && !mb_hyphen_breaks_after(cps.view_of(), ws, pe - 1u64, i) {
+                pe += 1u64
+            }
+            let gap = if ps == ws { space_w } else { 0.0 }
+            let pw = mb_measure(fonts, primary, mb, families, font_size, cps.view_of(), ps, pe)
+            if has_word && line_w + gap + pw > max_w + 0.01 {
+                out.push(mb_cps_str(cps.view_of(), line_s, line_e))
+                line_s = ps
+                line_w = pw
+            } else if has_word {
+                line_w += gap + pw
+            } else {
+                line_s = ps
+                line_w = pw
+                has_word = true
+            }
+            line_e = pe
+            ps = pe
         }
-        line_e = i
     }
     if has_word {
         out.push(mb_cps_str(cps.view_of(), line_s, line_e))
